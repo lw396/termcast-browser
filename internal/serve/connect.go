@@ -44,6 +44,9 @@ func dialOrStartDaemon(ctx context.Context, cfg ConnectConfig) (net.Conn, error)
 	if err == nil {
 		return conn, nil
 	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
 	if !cfg.AutoStart {
 		return nil, fmt.Errorf("host daemon is not running at %s (autostart disabled): %w", cfg.SocketPath, err)
 	}
@@ -56,6 +59,8 @@ func dialOrStartDaemon(ctx context.Context, cfg ConnectConfig) (net.Conn, error)
 }
 
 func waitForDaemonSocket(ctx context.Context, cfg ConnectConfig, proc *os.Process) (net.Conn, error) {
+	defer func() { _ = proc.Release() }()
+
 	waitCtx, cancel := context.WithTimeout(ctx, cfg.StartTimeout)
 	defer cancel()
 
@@ -63,7 +68,6 @@ func waitForDaemonSocket(ctx context.Context, cfg ConnectConfig, proc *os.Proces
 	for {
 		conn, err := DialSocket(waitCtx, cfg.SocketPath)
 		if err == nil {
-			_ = proc.Release()
 			return conn, nil
 		}
 		lastErr = err
@@ -80,7 +84,6 @@ func waitForDaemonSocket(ctx context.Context, cfg ConnectConfig, proc *os.Proces
 		select {
 		case <-waitCtx.Done():
 			timer.Stop()
-			_ = proc.Release()
 			return nil, fmt.Errorf("timed out waiting for host daemon socket %s: %w", cfg.SocketPath, cmp.Or(lastErr, waitCtx.Err()))
 		case <-timer.C:
 		}

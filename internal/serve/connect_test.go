@@ -3,11 +3,9 @@ package serve
 import (
 	"context"
 	"io"
-	"net"
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -16,10 +14,9 @@ import (
 )
 
 func TestRunConnectNoAutostartFailsFast(t *testing.T) {
-	ctx := t.Context()
 	sockPath := filepath.Join(t.TempDir(), "missing.sock")
 
-	err := RunConnect(ctx, ConnectConfig{
+	err := RunConnect(t.Context(), ConnectConfig{
 		SocketPath: sockPath,
 		AutoStart:  false,
 		Stdin:      strings.NewReader(""),
@@ -33,6 +30,23 @@ func TestRunConnectNoAutostartFailsFast(t *testing.T) {
 	}
 }
 
+func TestRunConnectCanceledContextDoesNotAutostart(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	sockPath := filepath.Join(t.TempDir(), "canceled.sock")
+	err := RunConnect(ctx, ConnectConfig{
+		SocketPath: sockPath,
+		AutoStart:  true,
+		DaemonBin:  "/nonexistent-binary-must-not-run",
+		Stdin:      strings.NewReader(""),
+		Stdout:     io.Discard,
+	})
+	if err == nil {
+		t.Fatal("RunConnect(canceled) error = nil, want context.Canceled")
+	}
+}
+
 func TestRunConnectAutostartDetachedAndDoesNotHoldStdio(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping subprocess build test in short mode")
@@ -42,28 +56,35 @@ func TestRunConnectAutostartDetachedAndDoesNotHoldStdio(t *testing.T) {
 	defer cancel()
 
 	tmpDir := t.TempDir()
-	binPath := filepath.Join(tmpDir, "termcast-browser")
-	buildCmd := exec.CommandContext(ctx, "go", "build", "-o", binPath, "../..")
-	if out, err := buildCmd.CombinedOutput(); err != nil {
+	binPath := buildServeBinary(t, ctx, tmpDir)
+	sockPath := filepath.Join(tmpDir, "d.sock")
+	t.Cleanup(func() { killDaemonAtSocket(sockPath) })
+
+	proc := startConnectSubprocess(t, ctx, binPath, sockPath)
+	verifyHandshakeAndWorkspaceState(t, ctx, proc)
+	verifyCleanDisconnectWithoutFDLeak(t, proc)
+	verifyDaemonSurvivedDisconnect(t, ctx, sockPath)
+}
+
+type connectSubprocess struct {
+	cmd        *exec.Cmd
+	stdin      io.WriteCloser
+	stdout     io.ReadCloser
+	stderrDone chan []byte
+}
+
+func buildServeBinary(t *testing.T, ctx context.Context, dir string) string {
+	t.Helper()
+	binPath := filepath.Join(dir, "termcast-browser")
+	cmd := exec.CommandContext(ctx, "go", "build", "-o", binPath, "../..")
+	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("go build failed: %v\n%s", err, out)
 	}
+	return binPath
+}
 
-	sockPath := filepath.Join(tmpDir, "d.sock")
-	var daemonPID int
-	t.Cleanup(func() {
-		if daemonPID == 0 {
-			if c, err := DialSocket(context.Background(), sockPath); err == nil {
-				daemonPID = peerPID(c)
-				_ = c.Close()
-			}
-		}
-		if daemonPID > 0 {
-			_ = syscall.Kill(daemonPID, syscall.SIGTERM)
-		}
-	})
-
-	// Run `connect` as a child process with pipes attached to stdin/stdout/stderr,
-	// mirroring how sshd invokes `termcast-browser connect`.
+func startConnectSubprocess(t *testing.T, ctx context.Context, binPath, sockPath string) *connectSubprocess {
+	t.Helper()
 	cmd := exec.CommandContext(ctx, binPath, "connect", "--socket", sockPath)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -77,7 +98,6 @@ func TestRunConnectAutostartDetachedAndDoesNotHoldStdio(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StderrPipe() error = %v", err)
 	}
-
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("cmd.Start() error = %v", err)
 	}
@@ -87,42 +107,41 @@ func TestRunConnectAutostartDetachedAndDoesNotHoldStdio(t *testing.T) {
 		b, _ := io.ReadAll(stderr)
 		stderrDone <- b
 	}()
+	return &connectSubprocess{cmd: cmd, stdin: stdin, stdout: stdout, stderrDone: stderrDone}
+}
 
+func verifyHandshakeAndWorkspaceState(t *testing.T, ctx context.Context, proc *connectSubprocess) {
+	t.Helper()
 	rw := struct {
 		io.Reader
 		io.Writer
-	}{Reader: stdout, Writer: stdin}
+	}{Reader: proc.stdout, Writer: proc.stdin}
 
 	hello, err := transport.ClientHandshake(ctx, rw, protocol.ClientHello{
 		Version: protocol.Version,
 		Codecs:  []string{"h264"},
 	})
 	if err != nil {
-		t.Fatalf("ClientHandshake() over autostarted connect error = %v", err)
+		t.Fatalf("ClientHandshake() error = %v", err)
 	}
 	if hello.Version != protocol.Version || hello.Codec != "h264" {
 		t.Fatalf("ServerHello = %+v, want version=%d codec=h264", hello, protocol.Version)
 	}
 
-	sess := transport.NewStreamSession(stdout, stdin, nil)
+	sess := transport.NewStreamSession(proc.stdout, proc.stdin, nil)
+	defer sess.Close()
 	state, err := sess.RecvControl(ctx)
-	if err != nil {
-		t.Fatalf("RecvControl() initial workspace state error = %v", err)
+	if err != nil || state.Type != protocol.MessageTypeWorkspaceState {
+		t.Fatalf("initial control = %+v, err = %v", state, err)
 	}
-	if state.Type != protocol.MessageTypeWorkspaceState {
-		t.Fatalf("initial control type = %q, want %q", state.Type, protocol.MessageTypeWorkspaceState)
-	}
+}
 
-	// Simulate SSH disconnect by closing connect's stdin.
-	_ = sess.Close()
-	_ = stdin.Close()
+func verifyCleanDisconnectWithoutFDLeak(t *testing.T, proc *connectSubprocess) {
+	t.Helper()
+	_ = proc.stdin.Close()
 
-	// If detached Host Daemon accidentally inherited stdout/stderr FDs,
-	// stderrDone and cmd.Wait() would hang until context timeout!
 	waitDone := make(chan error, 1)
-	go func() {
-		waitDone <- cmd.Wait()
-	}()
+	go func() { waitDone <- proc.cmd.Wait() }()
 
 	select {
 	case err := <-waitDone:
@@ -130,53 +149,35 @@ func TestRunConnectAutostartDetachedAndDoesNotHoldStdio(t *testing.T) {
 			t.Fatalf("connect exited with error: %v", err)
 		}
 	case <-time.After(3 * time.Second):
-		t.Fatal("connect process hung on exit (detached daemon likely held stdio FDs)")
+		t.Fatal("connect process hung on exit (detached daemon held stdio FDs)")
 	}
 
 	select {
-	case errOut := <-stderrDone:
+	case errOut := <-proc.stderrDone:
 		if len(errOut) > 0 {
 			t.Fatalf("unexpected connect stderr: %s", errOut)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("stderr pipe did not reach EOF after connect exited (detached daemon held stderr FD)")
+		t.Fatal("stderr pipe did not reach EOF after connect exited")
 	}
+}
 
-	// Detached Host Daemon must still be alive and accept a new connection.
-	conn2, err := DialSocket(ctx, sockPath)
+func verifyDaemonSurvivedDisconnect(t *testing.T, ctx context.Context, sockPath string) {
+	t.Helper()
+	conn, err := DialSocket(ctx, sockPath)
 	if err != nil {
 		t.Fatalf("DialSocket() after viewer disconnect error = %v", err)
 	}
-	defer conn2.Close()
-	daemonPID = peerPID(conn2)
+	defer conn.Close()
 
-	hello2, err := transport.ClientHandshake(ctx, conn2, protocol.ClientHello{
+	hello, err := transport.ClientHandshake(ctx, conn, protocol.ClientHello{
 		Version: protocol.Version,
 		Codecs:  []string{"vp8"},
 	})
 	if err != nil {
 		t.Fatalf("second ClientHandshake() error = %v", err)
 	}
-	if hello2.Codec != "vp8" {
-		t.Fatalf("second ServerHello.Codec = %q, want vp8", hello2.Codec)
+	if hello.Codec != "vp8" {
+		t.Fatalf("second ServerHello.Codec = %q, want vp8", hello.Codec)
 	}
-}
-
-func peerPID(conn net.Conn) int {
-	uc, ok := conn.(*net.UnixConn)
-	if !ok {
-		return 0
-	}
-	raw, err := uc.SyscallConn()
-	if err != nil {
-		return 0
-	}
-	var pid int
-	_ = raw.Control(func(fd uintptr) {
-		cred, err := syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
-		if err == nil {
-			pid = int(cred.Pid)
-		}
-	})
-	return pid
 }

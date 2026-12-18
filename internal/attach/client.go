@@ -18,13 +18,6 @@ import (
 
 var ErrNotImplemented = errors.New("attach: not implemented")
 
-type ConnectedSession struct {
-	ServerHello protocol.ServerHello
-	Session     transport.Session
-}
-
-type SessionHandler func(ctx context.Context, sess *ConnectedSession) error
-
 type Config struct {
 	Host       string
 	SSHBin     string
@@ -32,7 +25,6 @@ type Config struct {
 	SocketPath string
 	Codec      media.Codec
 	Viewport   protocol.Viewport
-	OnSession  SessionHandler
 }
 
 type Client struct {
@@ -72,7 +64,6 @@ func (c *Client) Connect(ctx context.Context) (protocol.ServerHello, error) {
 
 	hello, err := c.performHandshake(ctx, pipe)
 	if err != nil {
-		_ = pipe.Close()
 		return protocol.ServerHello{}, err
 	}
 
@@ -98,19 +89,7 @@ func (c *Client) Run(ctx context.Context) error {
 			return err
 		}
 	}
-
-	c.mu.Lock()
-	sess := c.session
-	hello := c.serverHello
-	c.mu.Unlock()
-
-	if c.cfg.OnSession != nil {
-		return c.cfg.OnSession(ctx, &ConnectedSession{
-			ServerHello: hello,
-			Session:     sess,
-		})
-	}
-	return drainSession(ctx, sess)
+	return drainSession(ctx, c.Session())
 }
 
 func (c *Client) Close() error {
@@ -143,6 +122,7 @@ func (c *Client) performHandshake(ctx context.Context, pipe *ssh.Pipe) (protocol
 	}
 	hello, err := transport.ClientHandshake(ctx, pipeReadWriter{pipe: pipe}, req)
 	if err != nil {
+		_ = pipe.Close()
 		if stderr := strings.TrimSpace(pipe.Stderr()); stderr != "" {
 			return protocol.ServerHello{}, fmt.Errorf("handshake with %s failed: %w (ssh stderr: %s)", c.cfg.Host, err, stderr)
 		}

@@ -7,6 +7,7 @@ import (
 	"net"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/lw396/termcast-browser/internal/chrome"
 	"github.com/lw396/termcast-browser/internal/media"
@@ -17,6 +18,7 @@ import (
 const (
 	DefaultCDPProxyAddr = "127.0.0.1:9222"
 	DefaultQUICPort     = 0
+	handshakeTimeout    = 10 * time.Second
 )
 
 type ViewingSession struct {
@@ -43,6 +45,12 @@ type activeSession struct {
 	session transport.Session
 	cancel  context.CancelFunc
 	done    chan struct{}
+}
+
+func (a *activeSession) stop() {
+	a.cancel()
+	_ = a.session.Close()
+	<-a.done
 }
 
 type Daemon struct {
@@ -108,7 +116,9 @@ func (d *Daemon) Close() error {
 }
 
 func (d *Daemon) handleConnection(ctx context.Context, conn net.Conn) error {
-	res, err := transport.ServerHandshake(ctx, conn, d.negotiateHello)
+	handshakeCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+	res, err := transport.ServerHandshake(handshakeCtx, conn, d.negotiateHello)
+	cancel()
 	if err != nil {
 		return nil
 	}
@@ -150,18 +160,20 @@ func (d *Daemon) runViewingSession(ctx context.Context, res transport.HandshakeR
 		done:    make(chan struct{}),
 	}
 
-	if prev := d.swapActive(current); prev != nil {
-		prev.cancel()
-		_ = prev.session.Close()
-		<-prev.done
-	}
-
+	prev := d.swapActive(current)
 	defer func() {
 		cancel()
 		_ = sess.Close()
 		d.clearActive(current)
 		close(current.done)
 	}()
+
+	if prev != nil {
+		prev.stop()
+	}
+	if sessCtx.Err() != nil {
+		return
+	}
 
 	vs := &ViewingSession{
 		ClientHello: res.Client,
@@ -196,9 +208,7 @@ func (d *Daemon) closeActiveSession() {
 	if prev == nil {
 		return
 	}
-	prev.cancel()
-	_ = prev.session.Close()
-	<-prev.done
+	prev.stop()
 }
 
 func defaultViewingSessionLoop(ctx context.Context, vs *ViewingSession) error {

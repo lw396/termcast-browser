@@ -111,13 +111,17 @@ func watchHandshakeDeadline(ctx context.Context, conn any) func() {
 	if !ok {
 		return func() {}
 	}
+
+	fired := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
+		defer close(fired)
 		_ = d.SetDeadline(time.Now())
 	})
 	return func() {
 		if stop() {
 			return
 		}
+		<-fired
 		_ = d.SetDeadline(time.Time{})
 	}
 }

@@ -44,6 +44,7 @@ type IPCServer struct {
 
 	mu       sync.Mutex
 	listener net.Listener
+	lockFile *os.File
 	closed   atomic.Bool
 }
 
@@ -93,35 +94,47 @@ func (s *IPCServer) Close() error {
 
 	s.mu.Lock()
 	ln := s.listener
+	lockFile := s.lockFile
 	s.listener = nil
+	s.lockFile = nil
 	s.mu.Unlock()
 
-	if ln == nil {
-		return nil
+	var closeErr error
+	if ln != nil {
+		closeErr = ln.Close()
+		_ = os.Remove(s.socketPath)
 	}
-	err := ln.Close()
-	_ = os.Remove(s.socketPath)
-	return err
+	unlockSocketFile(lockFile)
+	return closeErr
 }
 
 func (s *IPCServer) listen(ctx context.Context) (net.Listener, error) {
-	if err := prepareSocketPath(s.socketPath); err != nil {
+	lockFile, err := lockSocketPath(s.socketPath)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := removeStaleSocket(s.socketPath); err != nil {
+		unlockSocketFile(lockFile)
 		return nil, err
 	}
 
 	var lc net.ListenConfig
 	ln, err := lc.Listen(ctx, "unix", s.socketPath)
 	if err != nil {
+		unlockSocketFile(lockFile)
 		return nil, fmt.Errorf("listen unix socket %s: %w", s.socketPath, err)
 	}
 	if err := os.Chmod(s.socketPath, 0o600); err != nil {
 		_ = ln.Close()
 		_ = os.Remove(s.socketPath)
+		unlockSocketFile(lockFile)
 		return nil, fmt.Errorf("chmod unix socket %s: %w", s.socketPath, err)
 	}
 
 	s.mu.Lock()
 	s.listener = ln
+	s.lockFile = lockFile
 	s.mu.Unlock()
 	s.readyOnce.Do(func() { close(s.ready) })
 	return ln, nil
@@ -130,8 +143,11 @@ func (s *IPCServer) listen(ctx context.Context) (net.Listener, error) {
 func (s *IPCServer) cleanupListener(ln net.Listener) {
 	s.mu.Lock()
 	owned := s.listener == ln
+	var lockFile *os.File
 	if owned {
 		s.listener = nil
+		lockFile = s.lockFile
+		s.lockFile = nil
 	}
 	s.mu.Unlock()
 
@@ -140,12 +156,10 @@ func (s *IPCServer) cleanupListener(ln net.Listener) {
 	}
 	_ = ln.Close()
 	_ = os.Remove(s.socketPath)
+	unlockSocketFile(lockFile)
 }
 
-func prepareSocketPath(socketPath string) error {
-	if err := os.MkdirAll(filepath.Dir(socketPath), 0o700); err != nil {
-		return fmt.Errorf("create socket dir: %w", err)
-	}
+func removeStaleSocket(socketPath string) error {
 	if _, err := os.Stat(socketPath); errors.Is(err, os.ErrNotExist) {
 		return nil
 	}

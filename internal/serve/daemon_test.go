@@ -2,6 +2,7 @@ package serve
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -30,32 +31,14 @@ func TestIPCServerLifecycleAndStaleSocketCleanup(t *testing.T) {
 			return nil
 		})
 	}()
-
-	select {
-	case <-srv.Ready():
-	case err := <-done:
-		t.Fatalf("Serve() exited before ready: %v", err)
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for IPCServer.Ready()")
-	}
+	waitReady(t, srv.Ready(), done)
 
 	dupSrv := NewIPCServer(sockPath)
 	if err := dupSrv.Serve(ctx, func(_ context.Context, _ net.Conn) error { return nil }); err == nil {
 		t.Fatal("second IPCServer.Serve() on active socket succeeded, want error")
 	}
 
-	conn, err := DialSocket(ctx, sockPath)
-	if err != nil {
-		t.Fatalf("DialSocket() error = %v", err)
-	}
-	buf := make([]byte, 2)
-	if _, err := conn.Read(buf); err != nil {
-		t.Fatalf("conn.Read() error = %v", err)
-	}
-	_ = conn.Close()
-	if string(buf) != "ok" {
-		t.Fatalf("read %q, want %q", string(buf), "ok")
-	}
+	assertSocketReply(t, ctx, sockPath, "ok")
 
 	cancel()
 	if err := <-done; err != nil {
@@ -68,108 +51,107 @@ func TestDaemonSessionPreemptionAndSurvivalAfterDisconnect(t *testing.T) {
 	defer cancel()
 
 	sockPath := filepath.Join(t.TempDir(), "d.sock")
-	var sessionCount int
-	var mu sync.Mutex
-
-	daemon, err := NewDaemon(DaemonConfig{
-		SocketPath: sockPath,
-		OnSession: func(sessCtx context.Context, vs *ViewingSession) error {
-			mu.Lock()
-			sessionCount++
-			id := sessionCount
-			mu.Unlock()
-
-			if err := vs.Session.SendControl(sessCtx, protocol.ControlMessage{
-				Type: protocol.MessageTypeWorkspaceState,
-				WorkspaceState: &protocol.WorkspaceState{
-					FocusedPageID: pageIDForSession(id),
-				},
-			}); err != nil {
-				return err
-			}
-			for {
-				msg, err := vs.Session.RecvControl(sessCtx)
-				if err != nil {
-					return err
-				}
-				if err := vs.Session.SendControl(sessCtx, msg); err != nil {
-					return err
-				}
-			}
-		},
-	})
-	if err != nil {
-		t.Fatalf("NewDaemon() error = %v", err)
-	}
-
-	daemonDone := make(chan error, 1)
-	go func() {
-		daemonDone <- daemon.Run(ctx)
-	}()
-	t.Cleanup(func() {
-		cancel()
-		<-daemonDone
-	})
-
-	select {
-	case <-daemon.Ready():
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for Daemon.Ready()")
-	}
+	startEchoDaemon(t, ctx, sockPath)
 
 	sess1, hello1 := dialAndHandshake(t, ctx, sockPath)
 	if hello1.Codec != "h264" {
 		t.Fatalf("viewer 1 codec = %q, want h264", hello1.Codec)
 	}
-	state1, err := sess1.RecvControl(ctx)
-	if err != nil || state1.WorkspaceState == nil || state1.WorkspaceState.FocusedPageID != "session-1" {
-		t.Fatalf("viewer 1 initial state = %+v, err = %v", state1, err)
-	}
+	assertFocusedPage(t, ctx, sess1, "session-1")
 
-	// Viewer 2 connects and smoothly preempts Viewer 1.
 	sess2, _ := dialAndHandshake(t, ctx, sockPath)
-	state2, err := sess2.RecvControl(ctx)
-	if err != nil || state2.WorkspaceState == nil || state2.WorkspaceState.FocusedPageID != "session-2" {
-		t.Fatalf("viewer 2 initial state = %+v, err = %v", state2, err)
-	}
-
-	// Viewer 1 must observe closed session promptly.
-	readCtx, readCancel := context.WithTimeout(ctx, 2*time.Second)
-	_, err = sess1.RecvControl(readCtx)
-	readCancel()
-	if err == nil {
-		t.Fatal("viewer 1 RecvControl() succeeded after preemption, want error")
-	}
+	assertFocusedPage(t, ctx, sess2, "session-2")
+	assertSessionClosed(t, ctx, sess1)
 	_ = sess1.Close()
 
-	// Viewer 2 disconnects; Host Daemon stays healthy for Viewer 3.
 	if err := sess2.Close(); err != nil {
 		t.Fatalf("sess2.Close() error = %v", err)
 	}
 
 	sess3, _ := dialAndHandshake(t, ctx, sockPath)
 	defer sess3.Close()
-	state3, err := sess3.RecvControl(ctx)
-	if err != nil || state3.WorkspaceState == nil || state3.WorkspaceState.FocusedPageID != "session-3" {
-		t.Fatalf("viewer 3 initial state = %+v, err = %v", state3, err)
+	assertFocusedPage(t, ctx, sess3, "session-3")
+	assertResizeEcho(t, ctx, sess3, 800, 600)
+}
+
+func startEchoDaemon(t *testing.T, ctx context.Context, sockPath string) {
+	t.Helper()
+	var mu sync.Mutex
+	var count int
+
+	daemon, err := NewDaemon(DaemonConfig{
+		SocketPath: sockPath,
+		OnSession: func(sessCtx context.Context, vs *ViewingSession) error {
+			mu.Lock()
+			count++
+			id := count
+			mu.Unlock()
+
+			return runEchoViewingSession(sessCtx, vs, fmt.Sprintf("session-%d", id))
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewDaemon() error = %v", err)
 	}
 
-	echoReq := protocol.ControlMessage{
-		Type:   protocol.MessageTypeResize,
-		Resize: &protocol.ResizeEvent{Width: 800, Height: 600},
+	done := make(chan error, 1)
+	runCtx, cancel := context.WithCancel(ctx)
+	go func() { done <- daemon.Run(runCtx) }()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	waitReady(t, daemon.Ready(), done)
+}
+
+func runEchoViewingSession(ctx context.Context, vs *ViewingSession, pageID string) error {
+	if err := vs.Session.SendControl(ctx, protocol.ControlMessage{
+		Type:           protocol.MessageTypeWorkspaceState,
+		WorkspaceState: &protocol.WorkspaceState{FocusedPageID: pageID},
+	}); err != nil {
+		return err
 	}
-	if err := sess3.SendControl(ctx, echoReq); err != nil {
-		t.Fatalf("viewer 3 SendControl() error = %v", err)
+	for {
+		msg, err := vs.Session.RecvControl(ctx)
+		if err != nil {
+			return err
+		}
+		if err := vs.Session.SendControl(ctx, msg); err != nil {
+			return err
+		}
 	}
-	echoResp, err := sess3.RecvControl(ctx)
-	if err != nil || echoResp.Resize == nil || echoResp.Resize.Width != 800 {
-		t.Fatalf("viewer 3 echo = %+v, err = %v", echoResp, err)
+}
+
+func waitReady(t *testing.T, ready <-chan struct{}, done <-chan error) {
+	t.Helper()
+	select {
+	case <-ready:
+	case err := <-done:
+		t.Fatalf("server exited before ready: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for server ready")
+	}
+}
+
+func assertSocketReply(t *testing.T, ctx context.Context, sockPath, want string) {
+	t.Helper()
+	conn, err := DialSocket(ctx, sockPath)
+	if err != nil {
+		t.Fatalf("DialSocket() error = %v", err)
+	}
+	defer conn.Close()
+
+	buf := make([]byte, len(want))
+	if _, err := conn.Read(buf); err != nil {
+		t.Fatalf("conn.Read() error = %v", err)
+	}
+	if string(buf) != want {
+		t.Fatalf("read %q, want %q", string(buf), want)
 	}
 }
 
 func dialAndHandshake(t *testing.T, ctx context.Context, sockPath string) (*transport.StreamSession, protocol.ServerHello) {
 	t.Helper()
-
 	conn, err := DialSocket(ctx, sockPath)
 	if err != nil {
 		t.Fatalf("DialSocket() error = %v", err)
@@ -185,6 +167,34 @@ func dialAndHandshake(t *testing.T, ctx context.Context, sockPath string) (*tran
 	return transport.NewStreamSession(conn, conn, conn), hello
 }
 
-func pageIDForSession(id int) string {
-	return "session-" + string(rune('0'+id))
+func assertFocusedPage(t *testing.T, ctx context.Context, sess transport.Session, want string) {
+	t.Helper()
+	msg, err := sess.RecvControl(ctx)
+	if err != nil || msg.WorkspaceState == nil || msg.WorkspaceState.FocusedPageID != want {
+		t.Fatalf("WorkspaceState = %+v, err = %v, want %q", msg, err, want)
+	}
+}
+
+func assertSessionClosed(t *testing.T, ctx context.Context, sess transport.Session) {
+	t.Helper()
+	readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if _, err := sess.RecvControl(readCtx); err == nil {
+		t.Fatal("RecvControl() succeeded on preempted session, want error")
+	}
+}
+
+func assertResizeEcho(t *testing.T, ctx context.Context, sess transport.Session, width, height int) {
+	t.Helper()
+	req := protocol.ControlMessage{
+		Type:   protocol.MessageTypeResize,
+		Resize: &protocol.ResizeEvent{Width: width, Height: height},
+	}
+	if err := sess.SendControl(ctx, req); err != nil {
+		t.Fatalf("SendControl() error = %v", err)
+	}
+	resp, err := sess.RecvControl(ctx)
+	if err != nil || resp.Resize == nil || resp.Resize.Width != width || resp.Resize.Height != height {
+		t.Fatalf("echo = %+v, err = %v, want %dx%d", resp, err, width, height)
+	}
 }

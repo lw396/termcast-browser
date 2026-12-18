@@ -14,135 +14,73 @@ import (
 	"github.com/lw396/termcast-browser/internal/protocol"
 )
 
-func TestHandshakeRoundTrip(t *testing.T) {
-	t.Run("negotiates version and codec", func(t *testing.T) {
-		ctx := t.Context()
-		clientConn, serverConn := net.Pipe()
-		t.Cleanup(func() {
-			_ = clientConn.Close()
-			_ = serverConn.Close()
+func TestHandshakeNegotiatesVersionAndCodec(t *testing.T) {
+	ctx := t.Context()
+	clientConn, serverConn := newPipePair(t)
+
+	var serverRes HandshakeResult
+	var serverErr error
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		serverRes, serverErr = ServerHandshake(ctx, serverConn, func(ch protocol.ClientHello) protocol.ServerHello {
+			return protocol.ServerHello{Version: protocol.Version, Codec: ch.Codecs[0]}
 		})
-
-		var serverRes HandshakeResult
-		var serverErr error
-		var wg sync.WaitGroup
-		wg.Go(func() {
-			serverRes, serverErr = ServerHandshake(ctx, serverConn, func(ch protocol.ClientHello) protocol.ServerHello {
-				return protocol.ServerHello{
-					Version: protocol.Version,
-					Codec:   ch.Codecs[0],
-				}
-			})
-		})
-
-		wantClient := protocol.ClientHello{
-			Version:  protocol.Version,
-			Viewport: protocol.Viewport{Width: 1280, Height: 720, DeviceScaleFactor: 2},
-			Codecs:   []string{"h264", "vp8"},
-		}
-		gotServer, err := ClientHandshake(ctx, clientConn, wantClient)
-		if err != nil {
-			t.Fatalf("ClientHandshake() error = %v", err)
-		}
-		wg.Wait()
-		if serverErr != nil {
-			t.Fatalf("ServerHandshake() error = %v", serverErr)
-		}
-
-		if gotServer.Version != protocol.Version || gotServer.Codec != "h264" {
-			t.Fatalf("ServerHello = %+v, want version=%d codec=h264", gotServer, protocol.Version)
-		}
-		if serverRes.Client.Viewport != wantClient.Viewport {
-			t.Fatalf("Client.Viewport = %+v, want %+v", serverRes.Client.Viewport, wantClient.Viewport)
-		}
 	})
 
-	t.Run("propagates server handshake rejection", func(t *testing.T) {
-		ctx := t.Context()
-		clientConn, serverConn := net.Pipe()
-		t.Cleanup(func() {
-			_ = clientConn.Close()
-			_ = serverConn.Close()
-		})
+	wantClient := protocol.ClientHello{
+		Version:  protocol.Version,
+		Viewport: protocol.Viewport{Width: 1280, Height: 720, DeviceScaleFactor: 2},
+		Codecs:   []string{"h264", "vp8"},
+	}
+	gotServer, err := ClientHandshake(ctx, clientConn, wantClient)
+	if err != nil {
+		t.Fatalf("ClientHandshake() error = %v", err)
+	}
+	wg.Wait()
+	if serverErr != nil {
+		t.Fatalf("ServerHandshake() error = %v", serverErr)
+	}
+	if gotServer.Version != protocol.Version || gotServer.Codec != "h264" {
+		t.Fatalf("ServerHello = %+v, want version=%d codec=h264", gotServer, protocol.Version)
+	}
+	if serverRes.Client.Viewport != wantClient.Viewport {
+		t.Fatalf("Client.Viewport = %+v, want %+v", serverRes.Client.Viewport, wantClient.Viewport)
+	}
+}
 
-		var serverErr error
-		var wg sync.WaitGroup
-		wg.Go(func() {
-			_, serverErr = ServerHandshake(ctx, serverConn, func(_ protocol.ClientHello) protocol.ServerHello {
-				return protocol.ServerHello{
-					Version: protocol.Version,
-					Error:   "unsupported protocol version",
-				}
-			})
-		})
+func TestHandshakePropagatesServerRejection(t *testing.T) {
+	ctx := t.Context()
+	clientConn, serverConn := newPipePair(t)
 
-		_, err := ClientHandshake(ctx, clientConn, protocol.ClientHello{Version: 99})
-		wg.Wait()
-		if err == nil {
-			t.Fatal("ClientHandshake() error = nil, want rejection error")
-		}
-		if serverErr == nil {
-			t.Fatal("ServerHandshake() error = nil, want rejection error")
-		}
+	var serverErr error
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		_, serverErr = ServerHandshake(ctx, serverConn, func(_ protocol.ClientHello) protocol.ServerHello {
+			return protocol.ServerHello{Version: protocol.Version, Error: "unsupported protocol version"}
+		})
 	})
+
+	_, clientErr := ClientHandshake(ctx, clientConn, protocol.ClientHello{Version: 99})
+	wg.Wait()
+	if clientErr == nil || serverErr == nil {
+		t.Fatalf("errors = (%v, %v), want both non-nil", clientErr, serverErr)
+	}
 }
 
 func TestStreamSessionControlAndVideo(t *testing.T) {
 	ctx := t.Context()
-	clientConn, serverConn := net.Pipe()
+	clientSess, serverSess := newHandshakedSessions(t, ctx)
 
-	var wg sync.WaitGroup
-	wg.Go(func() {
-		_, _ = ServerHandshake(ctx, serverConn, func(_ protocol.ClientHello) protocol.ServerHello {
-			return protocol.ServerHello{Version: protocol.Version, Codec: "h264"}
-		})
-	})
-
-	if _, err := ClientHandshake(ctx, clientConn, protocol.ClientHello{
-		Version: protocol.Version,
-		Codecs:  []string{"h264"},
-	}); err != nil {
-		t.Fatalf("ClientHandshake() error = %v", err)
-	}
-	wg.Wait()
-
-	clientSess := NewStreamSession(clientConn, clientConn, clientConn)
-	serverSess := NewStreamSession(serverConn, serverConn, serverConn)
-	t.Cleanup(func() {
-		_ = clientSess.Close()
-		_ = serverSess.Close()
-	})
-
-	wantCtrl := protocol.ControlMessage{
+	wantResize := protocol.ControlMessage{
 		Type:   protocol.MessageTypeResize,
 		Resize: &protocol.ResizeEvent{Width: 1024, Height: 768, DeviceScaleFactor: 1.5},
 	}
-	if err := clientSess.SendControl(ctx, wantCtrl); err != nil {
+	if err := clientSess.SendControl(ctx, wantResize); err != nil {
 		t.Fatalf("client SendControl() error = %v", err)
 	}
-	gotCtrl, err := serverSess.RecvControl(ctx)
-	if err != nil {
-		t.Fatalf("server RecvControl() error = %v", err)
-	}
-	if gotCtrl.Type != wantCtrl.Type || gotCtrl.Resize == nil || *gotCtrl.Resize != *wantCtrl.Resize {
-		t.Fatalf("server RecvControl() = %+v, want %+v", gotCtrl, wantCtrl)
-	}
-
-	wantState := protocol.ControlMessage{
-		Type: protocol.MessageTypeWorkspaceState,
-		WorkspaceState: &protocol.WorkspaceState{
-			FocusedPageID: "page-1",
-		},
-	}
-	if err := serverSess.SendControl(ctx, wantState); err != nil {
-		t.Fatalf("server SendControl() error = %v", err)
-	}
-	gotState, err := clientSess.RecvControl(ctx)
-	if err != nil {
-		t.Fatalf("client RecvControl() error = %v", err)
-	}
-	if gotState.WorkspaceState == nil || gotState.WorkspaceState.FocusedPageID != "page-1" {
-		t.Fatalf("client RecvControl() = %+v, want page-1", gotState)
+	gotResize, err := serverSess.RecvControl(ctx)
+	if err != nil || gotResize.Resize == nil || *gotResize.Resize != *wantResize.Resize {
+		t.Fatalf("server RecvControl() = %+v, err = %v", gotResize, err)
 	}
 
 	wantPkt := VideoPacket{
@@ -163,128 +101,105 @@ func TestStreamSessionControlAndVideo(t *testing.T) {
 	}
 }
 
-func TestStreamSessionVideoBackpressureDropsOldFrames(t *testing.T) {
-	t.Run("slow video receiver never blocks control messages", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
+func TestStreamSessionSlowReceiverDropsOldVideo(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 
-		clientConn, serverConn := net.Pipe()
-		clientSess := NewStreamSession(clientConn, clientConn, clientConn)
-		serverSess := NewStreamSession(serverConn, serverConn, serverConn)
-		t.Cleanup(func() {
-			_ = clientSess.Close()
-			_ = serverSess.Close()
-		})
-
-		const totalFrames = 64
-		for i := range totalFrames {
-			if err := serverSess.SendVideo(ctx, makeSeqPacket(i)); err != nil {
-				t.Fatalf("SendVideo(%d) error = %v", i, err)
-			}
-		}
-
-		wantCtrl := protocol.ControlMessage{
-			Type: protocol.MessageTypeNavigate,
-			Navigate: &protocol.NavigateEvent{
-				Action: protocol.NavigateURL,
-				URL:    "https://example.com",
-			},
-		}
-		if err := serverSess.SendControl(ctx, wantCtrl); err != nil {
-			t.Fatalf("SendControl() error = %v", err)
-		}
-
-		gotCtrl, err := clientSess.RecvControl(ctx)
-		if err != nil {
-			t.Fatalf("RecvControl() error = %v", err)
-		}
-		if gotCtrl.Navigate == nil || gotCtrl.Navigate.URL != "https://example.com" {
-			t.Fatalf("RecvControl() = %+v, want https://example.com", gotCtrl)
-		}
-
-		pkt, err := clientSess.RecvVideo(ctx)
-		if err != nil {
-			t.Fatalf("RecvVideo() error = %v", err)
-		}
-		seq := packetSeq(pkt)
-		if seq == 0 {
-			t.Fatalf("expected old video frames to be dropped under backpressure, got first frame seq=%d", seq)
-		}
+	clientConn, serverConn := newPipePair(t)
+	clientSess := NewStreamSession(clientConn, clientConn, clientConn)
+	serverSess := NewStreamSession(serverConn, serverConn, serverConn)
+	t.Cleanup(func() {
+		_ = clientSess.Close()
+		_ = serverSess.Close()
 	})
 
-	t.Run("slow writer drops queued old video and prioritizes control", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-
-		pr, pw := io.Pipe()
-		br, bw := io.Pipe()
-		gate := newGatedWriter(pw)
-		clientSess := NewStreamSession(pr, io.Discard, pr)
-		serverSess := NewStreamSession(br, gate, multiCloser{pw, bw})
-		t.Cleanup(func() {
-			gate.Release()
-			_ = clientSess.Close()
-			_ = serverSess.Close()
-		})
-
-		gate.Block()
-		for i := range 40 {
-			if err := serverSess.SendVideo(ctx, makeSeqPacket(i)); err != nil {
-				t.Fatalf("SendVideo(%d) error = %v", i, err)
-			}
+	for i := range 64 {
+		if err := serverSess.SendVideo(ctx, makeSeqPacket(i)); err != nil {
+			t.Fatalf("SendVideo(%d) error = %v", i, err)
 		}
+	}
+	if err := serverSess.SendControl(ctx, protocol.ControlMessage{
+		Type:     protocol.MessageTypeNavigate,
+		Navigate: &protocol.NavigateEvent{Action: protocol.NavigateURL, URL: "https://example.com"},
+	}); err != nil {
+		t.Fatalf("SendControl() error = %v", err)
+	}
 
-		ctrlSent := make(chan error, 1)
-		go func() {
-			ctrlSent <- serverSess.SendControl(ctx, protocol.ControlMessage{
-				Type:   protocol.MessageTypeTakeover,
-				Takeover: &protocol.TakeoverEvent{Space: "agent", Paused: true},
-			})
-		}()
+	gotCtrl, err := clientSess.RecvControl(ctx)
+	if err != nil || gotCtrl.Navigate == nil || gotCtrl.Navigate.URL != "https://example.com" {
+		t.Fatalf("RecvControl() = %+v, err = %v", gotCtrl, err)
+	}
 
-		// Give SendControl a brief moment to enqueue before releasing the writer.
-		gate.WaitBlocked(ctx)
+	pkt, err := clientSess.RecvVideo(ctx)
+	if err != nil {
+		t.Fatalf("RecvVideo() error = %v", err)
+	}
+	if seq := packetSeq(pkt); seq == 0 {
+		t.Fatalf("expected old video frames dropped under backpressure, got first seq=%d", seq)
+	}
+}
+
+func TestStreamSessionSlowWriterDropsOldVideoAndPrioritizesControl(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	pr, pw := io.Pipe()
+	br, bw := io.Pipe()
+	gate := newGatedWriter(pw)
+	clientSess := NewStreamSession(pr, io.Discard, pr)
+	serverSess := NewStreamSession(br, gate, multiCloser{pw, bw})
+	t.Cleanup(func() {
 		gate.Release()
-
-		if err := <-ctrlSent; err != nil {
-			t.Fatalf("SendControl() error = %v", err)
-		}
-
-		gotCtrl, err := clientSess.RecvControl(ctx)
-		if err != nil {
-			t.Fatalf("RecvControl() error = %v", err)
-		}
-		if gotCtrl.Takeover == nil || !gotCtrl.Takeover.Paused {
-			t.Fatalf("RecvControl() = %+v, want takeover paused=true", gotCtrl)
-		}
-
-		var receivedCount int
-		var lastSeq int
-		for {
-			readCtx, readCancel := context.WithTimeout(ctx, 100*time.Millisecond)
-			pkt, err := clientSess.RecvVideo(readCtx)
-			readCancel()
-			if errors.Is(err, context.DeadlineExceeded) {
-				break
-			}
-			if err != nil {
-				t.Fatalf("RecvVideo() error = %v", err)
-			}
-			receivedCount++
-			lastSeq = packetSeq(pkt)
-		}
-		if receivedCount == 0 || receivedCount >= 40 {
-			t.Fatalf("received %d video frames, want 0 < count < 40 (old frames dropped)", receivedCount)
-		}
-		if lastSeq != 39 {
-			t.Fatalf("last received video frame seq = %d, want 39", lastSeq)
-		}
+		_ = clientSess.Close()
+		_ = serverSess.Close()
 	})
+
+	gate.Block()
+	for i := range 40 {
+		if err := serverSess.SendVideo(ctx, makeSeqPacket(i)); err != nil {
+			t.Fatalf("SendVideo(%d) error = %v", i, err)
+		}
+	}
+
+	ctrlSent := make(chan error, 1)
+	go func() {
+		ctrlSent <- serverSess.SendControl(ctx, protocol.ControlMessage{
+			Type:     protocol.MessageTypeTakeover,
+			Takeover: &protocol.TakeoverEvent{Space: "agent", Paused: true},
+		})
+	}()
+
+	gate.WaitBlocked(ctx)
+	gate.Release()
+
+	if err := <-ctrlSent; err != nil {
+		t.Fatalf("SendControl() error = %v", err)
+	}
+	gotCtrl, err := clientSess.RecvControl(ctx)
+	if err != nil || gotCtrl.Takeover == nil || !gotCtrl.Takeover.Paused {
+		t.Fatalf("RecvControl() = %+v, err = %v", gotCtrl, err)
+	}
+
+	received, lastSeq := drainReceivedVideo(t, ctx, clientSess)
+	if received == 0 || received >= 40 || lastSeq != 39 {
+		t.Fatalf("received=%d lastSeq=%d, want 0<received<40 and lastSeq=39", received, lastSeq)
+	}
+}
+
+func TestStreamSessionSendVideoFailsWhenClosed(t *testing.T) {
+	clientConn, serverConn := newPipePair(t)
+	sess := NewStreamSession(clientConn, clientConn, clientConn)
+	_ = serverConn.Close()
+	_ = sess.Close()
+
+	if err := sess.SendVideo(t.Context(), makeSeqPacket(1)); err == nil {
+		t.Fatal("SendVideo() on closed session = nil, want error")
+	}
 }
 
 func TestStreamSessionDrainsBufferedControlOnEOF(t *testing.T) {
 	ctx := t.Context()
-	clientConn, serverConn := net.Pipe()
+	clientConn, serverConn := newPipePair(t)
 	clientSess := NewStreamSession(clientConn, clientConn, clientConn)
 	serverSess := NewStreamSession(serverConn, serverConn, serverConn)
 	t.Cleanup(func() {
@@ -293,28 +208,74 @@ func TestStreamSessionDrainsBufferedControlOnEOF(t *testing.T) {
 	})
 
 	if err := serverSess.SendControl(ctx, protocol.ControlMessage{
-		Type: protocol.MessageTypeNavigate,
-		Navigate: &protocol.NavigateEvent{
-			Action: protocol.NavigateReload,
-		},
+		Type:     protocol.MessageTypeNavigate,
+		Navigate: &protocol.NavigateEvent{Action: protocol.NavigateReload},
 	}); err != nil {
 		t.Fatalf("SendControl() error = %v", err)
 	}
-	if err := serverSess.Close(); err != nil {
-		t.Fatalf("server Close() error = %v", err)
-	}
+	_ = serverSess.Close()
 
 	got, err := clientSess.RecvControl(ctx)
-	if err != nil {
-		t.Fatalf("RecvControl() error = %v, want buffered message", err)
+	if err != nil || got.Navigate == nil || got.Navigate.Action != protocol.NavigateReload {
+		t.Fatalf("RecvControl() = %+v, err = %v", got, err)
 	}
-	if got.Navigate == nil || got.Navigate.Action != protocol.NavigateReload {
-		t.Fatalf("RecvControl() = %+v, want reload", got)
+	if _, err := clientSess.RecvControl(ctx); err == nil {
+		t.Fatal("second RecvControl() error = nil, want EOF/closed")
 	}
+}
 
-	_, err = clientSess.RecvControl(ctx)
-	if err == nil {
-		t.Fatal("second RecvControl() error = nil, want EOF/closed error")
+func newPipePair(t *testing.T) (net.Conn, net.Conn) {
+	t.Helper()
+	a, b := net.Pipe()
+	t.Cleanup(func() {
+		_ = a.Close()
+		_ = b.Close()
+	})
+	return a, b
+}
+
+func newHandshakedSessions(t *testing.T, ctx context.Context) (*StreamSession, *StreamSession) {
+	t.Helper()
+	clientConn, serverConn := newPipePair(t)
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		_, _ = ServerHandshake(ctx, serverConn, func(_ protocol.ClientHello) protocol.ServerHello {
+			return protocol.ServerHello{Version: protocol.Version, Codec: "h264"}
+		})
+	})
+	if _, err := ClientHandshake(ctx, clientConn, protocol.ClientHello{
+		Version: protocol.Version,
+		Codecs:  []string{"h264"},
+	}); err != nil {
+		t.Fatalf("ClientHandshake() error = %v", err)
+	}
+	wg.Wait()
+
+	clientSess := NewStreamSession(clientConn, clientConn, clientConn)
+	serverSess := NewStreamSession(serverConn, serverConn, serverConn)
+	t.Cleanup(func() {
+		_ = clientSess.Close()
+		_ = serverSess.Close()
+	})
+	return clientSess, serverSess
+}
+
+func drainReceivedVideo(t *testing.T, ctx context.Context, sess *StreamSession) (int, int) {
+	t.Helper()
+	var count, lastSeq int
+	for {
+		readCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+		pkt, err := sess.RecvVideo(readCtx)
+		cancel()
+		if errors.Is(err, context.DeadlineExceeded) {
+			return count, lastSeq
+		}
+		if err != nil {
+			t.Fatalf("RecvVideo() error = %v", err)
+		}
+		count++
+		lastSeq = packetSeq(pkt)
 	}
 }
 

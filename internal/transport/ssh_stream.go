@@ -64,7 +64,7 @@ func (s *StreamSession) SendVideo(ctx context.Context, pkt VideoPacket) error {
 	if len(pkt.Codec) > 255 {
 		return fmt.Errorf("video codec name too long: %d", len(pkt.Codec))
 	}
-	if err := ctx.Err(); err != nil {
+	if err := s.checkSendable(ctx); err != nil {
 		return err
 	}
 
@@ -74,46 +74,18 @@ func (s *StreamSession) SendVideo(ctx context.Context, pkt VideoPacket) error {
 		Timestamp: pkt.Timestamp,
 		KeyFrame:  pkt.KeyFrame,
 	}
-	for {
-		select {
-		case <-s.done:
-			return s.sessionErr()
-		case <-ctx.Done():
-			return ctx.Err()
-		case s.videoOut <- cloned:
-			return nil
-		default:
-			select {
-			case <-s.videoOut:
-			default:
-			}
-		}
-	}
+	return s.enqueueLatestVideo(ctx, s.videoOut, cloned)
 }
 
 func (s *StreamSession) RecvVideo(ctx context.Context) (VideoPacket, error) {
-	select {
-	case pkt := <-s.videoIn:
-		return pkt, nil
-	default:
-	}
-
-	select {
-	case pkt := <-s.videoIn:
-		return pkt, nil
-	case <-ctx.Done():
-		return VideoPacket{}, ctx.Err()
-	case <-s.done:
-		select {
-		case pkt := <-s.videoIn:
-			return pkt, nil
-		default:
-			return VideoPacket{}, s.sessionErr()
-		}
-	}
+	return s.recv(ctx, s.videoIn)
 }
 
 func (s *StreamSession) SendControl(ctx context.Context, msg protocol.ControlMessage) error {
+	if err := s.checkSendable(ctx); err != nil {
+		return err
+	}
+
 	payload, err := msg.Marshal()
 	if err != nil {
 		return fmt.Errorf("marshal control message: %w", err)
@@ -131,47 +103,21 @@ func (s *StreamSession) SendControl(ctx context.Context, msg protocol.ControlMes
 	case s.ctrlOut <- req:
 	}
 
-	select {
-	case err := <-req.done:
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-s.done:
-		select {
-		case err := <-req.done:
-			return err
-		default:
-			return s.sessionErr()
-		}
-	}
+	return s.waitControlWrite(ctx, req.done)
 }
 
 func (s *StreamSession) RecvControl(ctx context.Context) (protocol.ControlMessage, error) {
-	select {
-	case msg := <-s.ctrlIn:
-		return msg, nil
-	default:
-	}
-
-	select {
-	case msg := <-s.ctrlIn:
-		return msg, nil
-	case <-ctx.Done():
-		return protocol.ControlMessage{}, ctx.Err()
-	case <-s.done:
-		select {
-		case msg := <-s.ctrlIn:
-			return msg, nil
-		default:
-			return protocol.ControlMessage{}, s.sessionErr()
-		}
-	}
+	return s.recv(ctx, s.ctrlIn)
 }
 
 func (s *StreamSession) Close() error {
+	return s.closeWithErr(ErrSessionClosed)
+}
+
+func (s *StreamSession) closeWithErr(err error) error {
 	var closeErr error
 	s.closeOnce.Do(func() {
-		s.recordErr(ErrSessionClosed)
+		s.recordErr(err)
 		close(s.done)
 		if s.c != nil {
 			closeErr = s.c.Close()
@@ -180,14 +126,70 @@ func (s *StreamSession) Close() error {
 	return closeErr
 }
 
-func (s *StreamSession) fail(err error) {
-	s.closeOnce.Do(func() {
-		s.recordErr(err)
-		close(s.done)
-		if s.c != nil {
-			_ = s.c.Close()
+func (s *StreamSession) checkSendable(ctx context.Context) error {
+	select {
+	case <-s.done:
+		return s.sessionErr()
+	default:
+	}
+	return ctx.Err()
+}
+
+func (s *StreamSession) waitControlWrite(ctx context.Context, done <-chan error) error {
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.done:
+		select {
+		case err := <-done:
+			return err
+		default:
+			return s.sessionErr()
 		}
-	})
+	}
+}
+
+func (s *StreamSession) enqueueLatestVideo(ctx context.Context, ch chan VideoPacket, pkt VideoPacket) error {
+	for {
+		select {
+		case <-s.done:
+			return s.sessionErr()
+		case <-ctx.Done():
+			return ctx.Err()
+		case ch <- pkt:
+			return nil
+		default:
+			select {
+			case <-ch:
+			default:
+			}
+		}
+	}
+}
+
+func (s *StreamSession) recv[T any](ctx context.Context, ch <-chan T) (T, error) {
+	var zero T
+	select {
+	case item := <-ch:
+		return item, nil
+	default:
+	}
+
+	select {
+	case item := <-ch:
+		return item, nil
+	case <-ctx.Done():
+		return zero, ctx.Err()
+	case <-s.done:
+		select {
+		case item := <-ch:
+			return item, nil
+		default:
+			return zero, s.sessionErr()
+		}
+	}
 }
 
 func (s *StreamSession) recordErr(err error) {
@@ -213,11 +215,11 @@ func (s *StreamSession) readerLoop() {
 	for {
 		frame, err := readRawFrame(br)
 		if err != nil {
-			s.fail(err)
+			_ = s.closeWithErr(err)
 			return
 		}
 		if err := s.dispatchInbound(frame); err != nil {
-			s.fail(err)
+			_ = s.closeWithErr(err)
 			return
 		}
 	}
@@ -241,26 +243,10 @@ func (s *StreamSession) dispatchInbound(frame rawFrame) error {
 		if err != nil {
 			return err
 		}
-		s.pushInboundVideo(pkt)
+		_ = s.enqueueLatestVideo(context.Background(), s.videoIn, pkt)
 		return nil
 	default:
 		return fmt.Errorf("unknown frame type %d", frame.kind)
-	}
-}
-
-func (s *StreamSession) pushInboundVideo(pkt VideoPacket) {
-	for {
-		select {
-		case s.videoIn <- pkt:
-			return
-		case <-s.done:
-			return
-		default:
-			select {
-			case <-s.videoIn:
-			default:
-			}
-		}
 	}
 }
 
@@ -305,7 +291,7 @@ func (s *StreamSession) writeControlReq(bw *bufio.Writer, req controlWriteReq) b
 	err := writeBufferedFrame(bw, rawFrame{kind: frameTypeControl, payload: req.payload})
 	req.done <- err
 	if err != nil {
-		s.fail(err)
+		_ = s.closeWithErr(err)
 		return false
 	}
 	return true
@@ -314,11 +300,11 @@ func (s *StreamSession) writeControlReq(bw *bufio.Writer, req controlWriteReq) b
 func (s *StreamSession) writeVideoPkt(bw *bufio.Writer, pkt VideoPacket) bool {
 	payload, err := encodeVideoPacket(pkt)
 	if err != nil {
-		s.fail(err)
+		_ = s.closeWithErr(err)
 		return false
 	}
 	if err := writeBufferedFrame(bw, rawFrame{kind: frameTypeVideo, payload: payload}); err != nil {
-		s.fail(err)
+		_ = s.closeWithErr(err)
 		return false
 	}
 	return true
