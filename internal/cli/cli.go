@@ -8,16 +8,15 @@ import (
 )
 
 func Run(ctx context.Context, args []string) error {
-	out := os.Stdout
-	if out == nil {
-		out = os.Stdout
-	}
-
 	app := &cli.App{
-		Name:     "termcast-browser",
-		Usage:    "",
-		Writer:   out,
-		Commands: []*cli.Command{},
+		Name:   "termcast-browser",
+		Usage:  "Low-latency remote browser viewer and takeover inside your terminal",
+		Writer: os.Stdout,
+		Commands: []*cli.Command{
+			serveCommand(),
+			handshakeCommand(),
+			attachCommand(),
+		},
 	}
 	return app.RunContext(ctx, args)
 }

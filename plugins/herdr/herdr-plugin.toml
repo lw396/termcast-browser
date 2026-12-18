@@ -1,0 +1,8 @@
+# Herdr thin adapter plugin manifest for termcast-browser.
+# Intended responsibilities:
+#   - Open a side pane running `termcast-browser attach <host>` for the active remote host.
+#   - Verify Kitty Graphics Protocol (t=s) passthrough and optionally react to agent blocked state.
+
+name = "termcast-browser"
+version = "0.1.0"
+description = "Open a low-latency remote browser pane via termcast-browser"

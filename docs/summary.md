@@ -37,49 +37,93 @@
 
 ---
 
-## 3. 系统架构与数据流程图（Markdown / Mermaid）
+## 3. 目录结构与模块规划
 
-可直接复制到 `README.md` 或设计文档中渲染：
+### 3.1 仓库目录树
 
-```mermaid
-flowchart LR
-    subgraph Local["本地端 (Local Machine)"]
-        direction TB
-        AgentPane["主终端 Pane<br/>(Rex / Herdr / Ghostty)"]
-        Plugin["薄适配插件<br/>(Rex Lua / Herdr TOML)"]
-        Client["本地客户端<br/>termcast-browser attach &lt;host&gt;"]
-        BrowserPane["侧边浏览器 Pane<br/>(Kitty 图形 & 键盘协议)"]
-    end
+采用 Go 惯例的**扁平 `internal/` + 顶层 `plugins/`** 结构，按高内聚子系统划分模块边界：
 
-    subgraph Network["跨端传输层"]
-        direction TB
-        SSH["SSH 通道 (一次性信令)<br/>stdin/stdout 交换 SDP & 按需拉起"]
-        WebRTC["WebRTC UDP 直连<br/>ICEUDPMux 单固定端口 / Tailscale"]
-    end
-
-    subgraph Remote["远端无头服务器 (Remote Headless Linux)"]
-        direction TB
-        Server["远端服务<br/>termcast-browser serve (pion/webrtc)"]
-        Chrome["无头 Chrome / Chromium<br/>127.0.0.1:9222 (CDP)"]
-        Agent["AI Coding Agent<br/>(Playwright / agent-browser)"]
-    end
-
-    %% 1. 启动与信令链路
-    AgentPane -- "1. 快捷键触发" --> Plugin
-    Plugin -- "2. 读 Host 并发起握手" --> SSH
-    SSH -- "3. 拉起服务 / 交换 SDP" --> Server
-    Plugin -- "4. Split 侧边 Pane 并启动" --> Client
-
-    %% 2. 视频流与渲染链路
-    Chrome -- "画面帧捕获" --> Server
-    Server -- "H.264/VP8 帧间压缩流" --> WebRTC
-    WebRTC -- "低延迟 UDP 接收" --> Client
-    Client -- "解码 + POSIX 共享内存 (t=s)<br/>Kitty Graphics 贴图" --> BrowserPane
-
-    %% 3. Agent 操控与人工接管链路
-    Agent <-- "本机 CDP 9222<br/>自动化点击/DOM 抓取" --> Chrome
-    BrowserPane -- "Kitty Keyboard / SGR Mouse<br/>& SIGWINCH 尺寸变化" --> Client
-    Client -- "WebRTC DataChannel" --> WebRTC
-    WebRTC -- "输入事件 & 视口尺寸" --> Server
-    Server -- "CDP Input 注入 /<br/>Emulation 调整分辨率" --> Chrome
+```text
+termcast-browser/
+├── main.go                          # 进程入口与信号上下文 (SIGINT / SIGTERM)
+├── go.mod
+├── go.sum
+├── internal/
+│   ├── cli/                         # CLI 路由与参数解析 (urfave/cli/v2)
+│   │   ├── cli.go                   # App 定义与子命令注册
+│   │   ├── serve.go                 # `termcast-browser serve`
+│   │   ├── handshake.go             # `termcast-browser handshake`
+│   │   └── attach.go                # `termcast-browser attach <ssh-host>`
+│   │
+│   ├── protocol/                    # 跨端共享数据契约（零重依赖）
+│   │   ├── handshake.go             # HandshakeRequest / HandshakeResponse (SDP + 初始视口)
+│   │   └── control.go               # DataChannel 事件：MouseEvent / KeyEvent / ResizeEvent
+│   │
+│   ├── rtc/                         # WebRTC 传输层 (pion/webrtc)
+│   │   ├── server.go                # ICEUDPMux 单固定 UDP 端口管理、应答 Peer
+│   │   ├── client.go                # 本地端发起 Offer、建连 Peer
+│   │   └── session.go               # 统一的 Peer 会话封装（视频流 + DataChannel）
+│   │
+│   ├── media/                       # 视频编解码抽象层（H.264 / VP8）
+│   │   ├── frame.go                 # 原始像素帧 Frame（宽高、像素格式、时间戳）
+│   │   ├── encoder.go               # Encoder 接口（支持动态改分辨率 Reconfigure）
+│   │   └── decoder.go               # Decoder 接口（解码为原始像素帧供终端渲染）
+│   │
+│   ├── chrome/                      # 远端无头 Chrome 托管与 CDP 桥接
+│   │   ├── process.go               # 启动/守护 Chrome（127.0.0.1:9222 + --user-data-dir）
+│   │   ├── cdp.go                   # CDP 会话管理（页面目标附着、断线重连）
+│   │   ├── capture.go               # 画面帧采集流
+│   │   └── input.go                 # Input.dispatch* 输入注入 + Emulation.setDeviceMetricsOverride
+│   │
+│   ├── serve/                       # 远端服务编排（守护进程 + handshake 桥梁）
+│   │   ├── daemon.go                # 常驻服务：串联 chrome + media + rtc + 输入/尺寸响应
+│   │   ├── ipc.go                   # 本机 Unix Domain Socket 服务端/客户端
+│   │   └── handshake.go             # stdio 读写 SDP + 未启动时 detached 拉起 serve
+│   │
+│   ├── ssh/                         # 本地 SSH 信令通道
+│   │   └── handshake.go             # 调用系统 ssh 执行远端 handshake，复用 ~/.ssh/config
+│   │
+│   ├── term/                        # 本地终端协议与零拷贝渲染（跨 Linux / macOS）
+│   │   ├── terminal.go              # Raw mode、Alternate screen 进入与安全退出恢复
+│   │   ├── kitty_gfx.go             # Kitty Graphics Protocol (t=s) 帧贴图协议
+│   │   ├── shm_unix.go              # POSIX 共享内存 (shm_open / mmap / unlink)
+│   │   ├── input.go                 # Kitty Keyboard Protocol + SGR Mouse 事件解析
+│   │   └── winsize_unix.go          # SIGWINCH 监听 + TIOCGWINSZ 真实像素宽高读取
+│   │
+│   └── attach/                      # 本地客户端编排
+│       └── client.go                # 串联 term -> ssh -> rtc -> media，驱动渲染与交互循环
+│
+├── plugins/                         # 薄适配层（仅负责读 Host 与分屏唤起）
+│   ├── rex/                         # Rex Lua 插件（优先）
+│   └── herdr/                       # Herdr 插件
+│
+└── docs/
+    └── summary.md
 ```
+
+### 3.2 模块依赖方向与边界约束
+
+```text
+main
+ └── internal/cli
+      ├── internal/serve  ──┬── internal/chrome ──┐
+      │                     ├── internal/media    │
+      │                     └── internal/rtc ─────┼──► internal/protocol
+      └── internal/attach ──┬── internal/ssh  ────┤
+                            ├── internal/term ────┤
+                            ├── internal/media    │
+                            └── internal/rtc ─────┘
+```
+
+- **`protocol` 零重依赖**：位于依赖最底层，仅定义纯 Go 结构体与序列化契约，不引入 `pion` 或平台系统调用。
+- **能力模块横向解耦**：`chrome`、`media`、`rtc`、`ssh`、`term` 之间互不引用，仅由 `serve` 和 `attach` 两个顶层编排层组装，确保各模块可独立单元测试。
+- **编解码与平台差异隔离**：`media` 通过 `Encoder`/`Decoder` 接口隔离底层编解码实现；`term` 与 `serve` 通过 `*_unix.go` / `*_linux.go` / `*_darwin.go` 隔离 POSIX SHM、`TIOCGWINSZ` 与守护进程拉起等系统调用差异。
+
+### 3.3 关键架构约定
+
+- **`serve` 与 `handshake` 的职责分离**：两者同属单一 `termcast-browser` 二进制内的子命令，实现共同归属 `internal/serve`：
+  - `serve` 为远端常驻守护进程，独立于 SSH 生命周期存活，持续守护无头 Chrome（保障 AI Agent 的本机 CDP `9222` 不因人类断开而中断）并持有单端口 `ICEUDPMux`。
+  - `handshake` 为通过 `ssh <host> termcast-browser handshake` 触发的短命信令进程：从 `stdin` 读取本地 SDP Offer，经本机 Unix Domain Socket 转交 `serve` 获取 SDP Answer 后写入 `stdout` 并立即退出（SSH 通道随之关闭，后续流量全部走 WebRTC UDP 直连）。
+  - 若 `handshake` 发现 `serve` 尚未运行，则在后台以 detached 方式按需拉起 `serve` 并等待其 Unix Socket 就绪后再完成握手。
+- **本机 Unix Socket 路径**：默认优先使用 `$XDG_RUNTIME_DIR/termcast-browser.sock`，不可用时回退至 `/tmp/termcast-browser-<uid>.sock`，并支持通过 `--socket` 参数覆盖。
+- **会话管理策略**：初期 `serve` 按同一时刻服务单个活跃 `attach` 会话设计，新客户端接入时平滑接管旧会话，避免多端同时发送不同视口尺寸导致分辨率冲突。

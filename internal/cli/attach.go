@@ -1,0 +1,58 @@
+package cli
+
+import (
+	"fmt"
+
+	"github.com/lw396/termcast-browser/internal/attach"
+	"github.com/lw396/termcast-browser/internal/media"
+	"github.com/urfave/cli/v2"
+)
+
+func attachCommand() *cli.Command {
+	return &cli.Command{
+		Name:      "attach",
+		Usage:     "Connect to a remote host over SSH signaling and render Chrome in this terminal",
+		ArgsUsage: "<ssh-host>",
+		Flags:     attachFlags(),
+		Action:    runAttach,
+	}
+}
+
+func attachFlags() []cli.Flag {
+	return []cli.Flag{
+		&cli.StringFlag{
+			Name:  "ssh-bin",
+			Usage: "SSH executable to use for one-shot SDP signaling",
+			Value: "ssh",
+		},
+		&cli.StringFlag{
+			Name:  "remote-bin",
+			Usage: "Path to termcast-browser binary on the remote host",
+			Value: "termcast-browser",
+		},
+		&cli.StringFlag{
+			Name:  "socket",
+			Usage: "Override remote Unix Domain Socket path passed to handshake",
+		},
+		&cli.StringFlag{
+			Name:  "codec",
+			Usage: "Preferred video codec (h264 or vp8)",
+			Value: string(media.CodecH264),
+		},
+	}
+}
+
+func runAttach(c *cli.Context) error {
+	host := c.Args().First()
+	if host == "" {
+		return fmt.Errorf("missing required <ssh-host> argument")
+	}
+
+	return attach.Run(c.Context, attach.Config{
+		Host:       host,
+		SSHBin:     c.String("ssh-bin"),
+		RemoteBin:  c.String("remote-bin"),
+		SocketPath: c.String("socket"),
+		Codec:      media.Codec(c.String("codec")),
+	})
+}
