@@ -10,11 +10,11 @@ import (
 func Run(ctx context.Context, args []string) error {
 	app := &cli.App{
 		Name:   "termcast-browser",
-		Usage:  "Low-latency remote browser viewer and takeover inside your terminal",
+		Usage:  "Remote personal browser shared by human and AI agents inside your terminal",
 		Writer: os.Stdout,
 		Commands: []*cli.Command{
 			serveCommand(),
-			handshakeCommand(),
+			connectCommand(),
 			attachCommand(),
 		},
 	}

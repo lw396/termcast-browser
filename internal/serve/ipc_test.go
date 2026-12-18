@@ -27,3 +27,14 @@ func TestDefaultSocketPath(t *testing.T) {
 		}
 	})
 }
+
+func TestDefaultProfileDir(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", dir)
+
+	got := DefaultProfileDir()
+	want := filepath.Join(dir, "termcast-browser", "profile")
+	if got != want {
+		t.Fatalf("DefaultProfileDir() = %q, want %q", got, want)
+	}
+}

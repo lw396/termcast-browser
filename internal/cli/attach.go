@@ -11,7 +11,7 @@ import (
 func attachCommand() *cli.Command {
 	return &cli.Command{
 		Name:      "attach",
-		Usage:     "Connect to a remote host over SSH signaling and render Chrome in this terminal",
+		Usage:     "Open the remote Personal Browser in this terminal over SSH",
 		ArgsUsage: "<ssh-host>",
 		Flags:     attachFlags(),
 		Action:    runAttach,
@@ -22,7 +22,7 @@ func attachFlags() []cli.Flag {
 	return []cli.Flag{
 		&cli.StringFlag{
 			Name:  "ssh-bin",
-			Usage: "SSH executable to use for one-shot SDP signaling",
+			Usage: "SSH executable used to connect to the remote host",
 			Value: "ssh",
 		},
 		&cli.StringFlag{
@@ -32,7 +32,7 @@ func attachFlags() []cli.Flag {
 		},
 		&cli.StringFlag{
 			Name:  "socket",
-			Usage: "Override remote Unix Domain Socket path passed to handshake",
+			Usage: "Override remote Unix Domain Socket path passed to connect",
 		},
 		&cli.StringFlag{
 			Name:  "codec",

@@ -7,14 +7,14 @@ import (
 	"github.com/urfave/cli/v2"
 )
 
-func handshakeCommand() *cli.Command {
+func connectCommand() *cli.Command {
 	return &cli.Command{
-		Name:  "handshake",
-		Usage: "Exchange WebRTC SDP Offer/Answer over stdin/stdout with the local serve daemon",
+		Name:  "connect",
+		Usage: "Bridge SSH stdin/stdout to the local Host Daemon (autostarting it if needed)",
 		Flags: []cli.Flag{
 			&cli.StringFlag{
 				Name:  "socket",
-				Usage: "Local Unix Domain Socket path of the serve daemon",
+				Usage: "Local Unix Domain Socket path of the Host Daemon",
 				Value: serve.DefaultSocketPath(),
 			},
 			&cli.BoolFlag{
@@ -23,7 +23,7 @@ func handshakeCommand() *cli.Command {
 			},
 		},
 		Action: func(c *cli.Context) error {
-			return serve.RunHandshake(c.Context, serve.HandshakeConfig{
+			return serve.RunConnect(c.Context, serve.ConnectConfig{
 				SocketPath: c.String("socket"),
 				AutoStart:  !c.Bool("no-autostart"),
 				Stdin:      os.Stdin,

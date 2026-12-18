@@ -5,9 +5,13 @@ import json "encoding/json/v2"
 type MessageType string
 
 const (
-	MessageTypeMouse  MessageType = "mouse"
-	MessageTypeKey    MessageType = "key"
-	MessageTypeResize MessageType = "resize"
+	MessageTypeMouse          MessageType = "mouse"
+	MessageTypeKey            MessageType = "key"
+	MessageTypeResize         MessageType = "resize"
+	MessageTypeNavigate       MessageType = "navigate"
+	MessageTypeTab            MessageType = "tab"
+	MessageTypeTakeover       MessageType = "takeover"
+	MessageTypeWorkspaceState MessageType = "workspace_state"
 )
 
 type Modifiers uint8
@@ -69,11 +73,71 @@ type ResizeEvent struct {
 	DeviceScaleFactor float64 `json:"device_scale_factor,omitzero"`
 }
 
+type NavigateAction string
+
+const (
+	NavigateURL     NavigateAction = "url"
+	NavigateBack    NavigateAction = "back"
+	NavigateForward NavigateAction = "forward"
+	NavigateReload  NavigateAction = "reload"
+)
+
+type NavigateEvent struct {
+	Action NavigateAction `json:"action"`
+	URL    string         `json:"url,omitempty"`
+}
+
+type TabAction string
+
+const (
+	TabNew    TabAction = "new"
+	TabClose  TabAction = "close"
+	TabSelect TabAction = "select"
+)
+
+type TabEvent struct {
+	Action TabAction `json:"action"`
+	PageID string    `json:"page_id,omitempty"`
+	URL    string    `json:"url,omitempty"`
+}
+
+type TakeoverEvent struct {
+	Space  string `json:"space"`
+	Paused bool   `json:"paused"`
+}
+
+type WorkspaceKind string
+
+const (
+	WorkspaceUser  WorkspaceKind = "user"
+	WorkspaceAgent WorkspaceKind = "agent"
+)
+
+type PageSummary struct {
+	PageID      string        `json:"page_id"`
+	Space       string        `json:"space"`
+	Kind        WorkspaceKind `json:"kind"`
+	Title       string        `json:"title,omitempty"`
+	URL         string        `json:"url,omitempty"`
+	AgentPaused bool          `json:"agent_paused,omitzero"`
+	Width       int           `json:"width,omitzero"`
+	Height      int           `json:"height,omitzero"`
+}
+
+type WorkspaceState struct {
+	FocusedPageID string        `json:"focused_page_id,omitempty"`
+	Pages         []PageSummary `json:"pages,omitempty"`
+}
+
 type ControlMessage struct {
-	Type   MessageType  `json:"type"`
-	Mouse  *MouseEvent  `json:"mouse,omitzero"`
-	Key    *KeyEvent    `json:"key,omitzero"`
-	Resize *ResizeEvent `json:"resize,omitzero"`
+	Type           MessageType     `json:"type"`
+	Mouse          *MouseEvent     `json:"mouse,omitzero"`
+	Key            *KeyEvent       `json:"key,omitzero"`
+	Resize         *ResizeEvent    `json:"resize,omitzero"`
+	Navigate       *NavigateEvent  `json:"navigate,omitzero"`
+	Tab            *TabEvent       `json:"tab,omitzero"`
+	Takeover       *TakeoverEvent  `json:"takeover,omitzero"`
+	WorkspaceState *WorkspaceState `json:"workspace_state,omitzero"`
 }
 
 func (m ControlMessage) Marshal() ([]byte, error) {

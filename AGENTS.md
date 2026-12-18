@@ -2,9 +2,9 @@
 
 ## Project
 
-`termcast-browser` is a single Go binary for low-latency viewing and interactive takeover of a headless Chrome browser running on a remote Linux server, directly inside a local terminal. It uses one-shot SSH (`stdin`/`stdout`) for SDP signaling and direct WebRTC UDP (`ICEUDPMux` single fixed port) for H.264/VP8 video and input events, while keeping local CDP (`127.0.0.1:9222`) open for AI coding agents (Playwright / `agent-browser`).
+`termcast-browser` is a single Go binary providing a remote **Personal Browser** (stock headless Chrome with a persistent profile) shared by a human user and AI coding agents, rendered and controlled directly inside a local terminal. A **Host Daemon** exposes a thin CDP proxy (`127.0.0.1:9222`) that isolates **User Space** and **Agent Space** tabs while sharing logins and cookies; the **Viewer** connects automatically over an SSH `stdin`/`stdout` compressed video/control stream (Phase 1) with an optional `quic-go` UDP fast-path (Phase 2).
 
-For full requirements, module layout, and architecture conventions, read `docs/summary.md`.
+For full requirements, module layout, and architecture conventions, read `docs/summary.md`, `GLOSSARY.md`, and `docs/adr/`.
 
 ## Coding standards
 

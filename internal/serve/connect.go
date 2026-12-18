@@ -6,7 +6,7 @@ import (
 	"io"
 )
 
-type HandshakeConfig struct {
+type ConnectConfig struct {
 	SocketPath string
 	AutoStart  bool
 	DaemonArgs []string
@@ -14,7 +14,7 @@ type HandshakeConfig struct {
 	Stdout     io.Writer
 }
 
-func RunHandshake(_ context.Context, cfg HandshakeConfig) error {
+func RunConnect(_ context.Context, cfg ConnectConfig) error {
 	cfg.SocketPath = cmp.Or(cfg.SocketPath, DefaultSocketPath())
 	return ErrNotImplemented
 }

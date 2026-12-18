@@ -6,57 +6,68 @@ import (
 
 	"github.com/lw396/termcast-browser/internal/chrome"
 	"github.com/lw396/termcast-browser/internal/media"
-	"github.com/lw396/termcast-browser/internal/rtc"
+	"github.com/lw396/termcast-browser/internal/transport"
 )
 
 const (
-	DefaultUDPPort = 45678
-	DefaultCDPAddr = "127.0.0.1:9222"
+	DefaultCDPProxyAddr = "127.0.0.1:9222"
+	DefaultQUICPort     = 0
 )
 
 type DaemonConfig struct {
-	SocketPath  string
-	ListenAddr  string
-	UDPPort     int
-	CDPAddr     string
-	UserDataDir string
-	ChromeBin   string
-	NAT1To1IPs  []string
-	Codec       media.Codec
+	SocketPath     string
+	CDPProxyAddr   string
+	ExternalCDPURL string
+	UserDataDir    string
+	ChromeBin      string
+	QUICListenAddr string
+	QUICPort       int
+	Codec          media.Codec
 }
 
 type Daemon struct {
 	cfg     DaemonConfig
 	browser *chrome.Process
-	rtc     *rtc.Server
+	proxy   *chrome.Proxy
 	ipc     *IPCServer
+	quic    *transport.QUICServer
 }
 
 func NewDaemon(cfg DaemonConfig) (*Daemon, error) {
 	cfg.SocketPath = cmp.Or(cfg.SocketPath, DefaultSocketPath())
-	cfg.UDPPort = cmp.Or(cfg.UDPPort, DefaultUDPPort)
-	cfg.CDPAddr = cmp.Or(cfg.CDPAddr, DefaultCDPAddr)
+	cfg.CDPProxyAddr = cmp.Or(cfg.CDPProxyAddr, DefaultCDPProxyAddr)
+	cfg.UserDataDir = cmp.Or(cfg.UserDataDir, DefaultProfileDir())
 	cfg.Codec = cmp.Or(cfg.Codec, media.CodecH264)
 
-	rtcServer, err := rtc.NewServer(rtc.ServerConfig{
-		ListenAddr: cfg.ListenAddr,
-		UDPPort:    cfg.UDPPort,
-		NAT1To1IPs: cfg.NAT1To1IPs,
-	})
-	if err != nil {
-		return nil, err
+	d := &Daemon{
+		cfg: cfg,
+		proxy: chrome.NewProxy(chrome.ProxyConfig{
+			ListenAddr:   cfg.CDPProxyAddr,
+			UpstreamAddr: cfg.ExternalCDPURL,
+			DefaultSpace: "agent",
+		}),
+		ipc: NewIPCServer(cfg.SocketPath),
 	}
 
-	return &Daemon{
-		cfg: cfg,
-		browser: chrome.NewProcess(chrome.ProcessConfig{
+	if cfg.ExternalCDPURL == "" {
+		d.browser = chrome.NewProcess(chrome.ProcessConfig{
 			Binary:      cfg.ChromeBin,
-			CDPAddr:     cfg.CDPAddr,
 			UserDataDir: cfg.UserDataDir,
-		}),
-		rtc: rtcServer,
-		ipc: NewIPCServer(cfg.SocketPath),
-	}, nil
+		})
+	}
+
+	if cfg.QUICPort > 0 {
+		q, err := transport.NewQUICServer(transport.QUICServerConfig{
+			ListenAddr: cfg.QUICListenAddr,
+			UDPPort:    cfg.QUICPort,
+		})
+		if err != nil {
+			return nil, err
+		}
+		d.quic = q
+	}
+
+	return d, nil
 }
 
 func (d *Daemon) Run(_ context.Context) error {

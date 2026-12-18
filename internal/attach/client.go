@@ -6,9 +6,9 @@ import (
 	"errors"
 
 	"github.com/lw396/termcast-browser/internal/media"
-	"github.com/lw396/termcast-browser/internal/rtc"
 	"github.com/lw396/termcast-browser/internal/ssh"
 	"github.com/lw396/termcast-browser/internal/term"
+	"github.com/lw396/termcast-browser/internal/transport"
 )
 
 var ErrNotImplemented = errors.New("attach: not implemented")
@@ -23,10 +23,11 @@ type Config struct {
 
 type Client struct {
 	cfg     Config
-	rtc     *rtc.Client
-	sshCfg  ssh.HandshakeConfig
+	sshCfg  ssh.ConnectConfig
+	session transport.Session
 	decoder media.Decoder
 	term    *term.Terminal
+	topBar  *term.TopBar
 }
 
 func NewClient(cfg Config) *Client {
@@ -36,10 +37,7 @@ func NewClient(cfg Config) *Client {
 
 	return &Client{
 		cfg: cfg,
-		rtc: rtc.NewClient(rtc.ClientConfig{
-			PreferredCodecs: []string{string(cfg.Codec)},
-		}),
-		sshCfg: ssh.HandshakeConfig{
+		sshCfg: ssh.ConnectConfig{
 			Host:       cfg.Host,
 			SSHBin:     cfg.SSHBin,
 			RemoteBin:  cfg.RemoteBin,

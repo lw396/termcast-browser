@@ -9,7 +9,7 @@ import (
 func serveCommand() *cli.Command {
 	return &cli.Command{
 		Name:   "serve",
-		Usage:  "Run the remote daemon managing headless Chrome and WebRTC streaming",
+		Usage:  "Run the remote Host Daemon managing the Personal Browser and CDP proxy",
 		Flags:  serveFlags(),
 		Action: runServe,
 	}
@@ -19,35 +19,36 @@ func serveFlags() []cli.Flag {
 	return []cli.Flag{
 		&cli.StringFlag{
 			Name:  "socket",
-			Usage: "Local Unix Domain Socket path for handshake IPC",
+			Usage: "Local Unix Domain Socket path for Viewer session IPC",
 			Value: serve.DefaultSocketPath(),
 		},
 		&cli.StringFlag{
-			Name:  "listen",
-			Usage: "UDP bind address for WebRTC ICEUDPMux",
-			Value: "0.0.0.0",
-		},
-		&cli.IntFlag{
-			Name:  "udp-port",
-			Usage: "Fixed UDP port for WebRTC ICEUDPMux",
-			Value: serve.DefaultUDPPort,
+			Name:  "cdp-addr",
+			Usage: "Local host:port exposed by the CDP proxy for AI agents",
+			Value: serve.DefaultCDPProxyAddr,
 		},
 		&cli.StringFlag{
-			Name:  "cdp-addr",
-			Usage: "Local host:port exposed by headless Chrome for CDP",
-			Value: serve.DefaultCDPAddr,
+			Name:  "cdp-url",
+			Usage: "Attach to an already running external Chrome CDP endpoint instead of launching one",
 		},
 		&cli.StringFlag{
 			Name:  "user-data-dir",
-			Usage: "Persistent Chrome --user-data-dir directory",
+			Usage: "Persistent Personal Browser --user-data-dir directory",
+			Value: serve.DefaultProfileDir(),
 		},
 		&cli.StringFlag{
 			Name:  "chrome-bin",
 			Usage: "Path to Chrome/Chromium executable (auto-detected if empty)",
 		},
-		&cli.StringSliceFlag{
-			Name:  "nat-ip",
-			Usage: "Optional advertised NAT 1:1 / Tailscale IP(s) for ICE candidates",
+		&cli.StringFlag{
+			Name:  "quic-listen",
+			Usage: "Optional UDP bind address for Phase 2 QUIC fast-path",
+			Value: "0.0.0.0",
+		},
+		&cli.IntFlag{
+			Name:  "quic-port",
+			Usage: "Optional fixed UDP port for Phase 2 QUIC fast-path (0 disables QUIC)",
+			Value: serve.DefaultQUICPort,
 		},
 		&cli.StringFlag{
 			Name:  "codec",
@@ -59,13 +60,13 @@ func serveFlags() []cli.Flag {
 
 func runServe(c *cli.Context) error {
 	return serve.RunDaemon(c.Context, serve.DaemonConfig{
-		SocketPath:  c.String("socket"),
-		ListenAddr:  c.String("listen"),
-		UDPPort:     c.Int("udp-port"),
-		CDPAddr:     c.String("cdp-addr"),
-		UserDataDir: c.String("user-data-dir"),
-		ChromeBin:   c.String("chrome-bin"),
-		NAT1To1IPs:  c.StringSlice("nat-ip"),
-		Codec:       media.Codec(c.String("codec")),
+		SocketPath:     c.String("socket"),
+		CDPProxyAddr:   c.String("cdp-addr"),
+		ExternalCDPURL: c.String("cdp-url"),
+		UserDataDir:    c.String("user-data-dir"),
+		ChromeBin:      c.String("chrome-bin"),
+		QUICListenAddr: c.String("quic-listen"),
+		QUICPort:       c.Int("quic-port"),
+		Codec:          media.Codec(c.String("codec")),
 	})
 }

@@ -4,11 +4,20 @@ import "testing"
 
 func TestControlMessageRoundTrip(t *testing.T) {
 	orig := ControlMessage{
-		Type: MessageTypeResize,
-		Resize: &ResizeEvent{
-			Width:             1280,
-			Height:            720,
-			DeviceScaleFactor: 2,
+		Type: MessageTypeWorkspaceState,
+		WorkspaceState: &WorkspaceState{
+			FocusedPageID: "page-1",
+			Pages: []PageSummary{
+				{
+					PageID: "page-1",
+					Space:  "user",
+					Kind:   WorkspaceUser,
+					Title:  "Example",
+					URL:    "https://example.com",
+					Width:  1280,
+					Height: 800,
+				},
+			},
 		},
 	}
 
@@ -25,10 +34,10 @@ func TestControlMessageRoundTrip(t *testing.T) {
 	if got.Type != orig.Type {
 		t.Fatalf("Type = %q, want %q", got.Type, orig.Type)
 	}
-	if got.Resize == nil || *got.Resize != *orig.Resize {
-		t.Fatalf("Resize = %+v, want %+v", got.Resize, orig.Resize)
+	if got.WorkspaceState == nil || got.WorkspaceState.FocusedPageID != "page-1" {
+		t.Fatalf("WorkspaceState = %+v, want FocusedPageID=page-1", got.WorkspaceState)
 	}
-	if got.Mouse != nil || got.Key != nil {
-		t.Fatalf("expected nil Mouse and Key, got Mouse=%+v Key=%+v", got.Mouse, got.Key)
+	if len(got.WorkspaceState.Pages) != 1 || got.WorkspaceState.Pages[0] != orig.WorkspaceState.Pages[0] {
+		t.Fatalf("Pages = %+v, want %+v", got.WorkspaceState.Pages, orig.WorkspaceState.Pages)
 	}
 }
