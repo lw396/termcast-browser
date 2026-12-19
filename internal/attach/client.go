@@ -107,14 +107,28 @@ func (c *Client) Run(ctx context.Context) error {
 	}
 	defer dec.Close()
 
+	renderer, _ := c.initRenderer(ctx)
+	defer renderer.Close()
+
+	return runViewerLoop(ctx, c.Session(), dec, renderer)
+}
+
+func (c *Client) initRenderer(ctx context.Context) (*term.Renderer, []byte) {
+	in := c.cfg.Stdin
+	if in == nil {
+		in = os.Stdin
+	}
 	out := c.cfg.Stdout
 	if out == nil {
 		out = os.Stdout
 	}
-	renderer := term.NewRenderer(out)
-	defer renderer.Close()
 
-	return runViewerLoop(ctx, c.Session(), dec, renderer)
+	renderer := term.NewRenderer(out)
+	res, err := renderer.Probe(ctx, in)
+	if err != nil {
+		return renderer, nil
+	}
+	return renderer, res.Prefetched
 }
 
 func (c *Client) Close() error {
