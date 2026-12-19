@@ -174,6 +174,8 @@ func (c *Client) Run(ctx context.Context) error {
 		in:         probeRes.Input,
 		prefetched: probeRes.Prefetched,
 		winSrc:     winSrc,
+		canvasW:    c.cfg.Viewport.Width,
+		canvasH:    c.cfg.Viewport.Height,
 	}
 	rt.setCols(initialWS.Cols)
 	return rt.run(ctx)
@@ -317,6 +319,13 @@ type viewerRuntime struct {
 	winSrc        WinSizeSource
 	termCols      atomic.Int64
 	exitRequested atomic.Bool
+
+	stateMu     sync.Mutex
+	canvasW     int
+	canvasH     int
+	focusedPage protocol.PageSummary
+	lastFrame   *media.Frame
+	renderMu    sync.Mutex
 }
 
 func (v *viewerRuntime) setCols(cols int) {
@@ -381,10 +390,55 @@ func (v *viewerRuntime) pumpControlFromServer(ctx context.Context) error {
 			return err
 		}
 		if msg.Type == protocol.MessageTypeWorkspaceState && msg.WorkspaceState != nil {
-			v.topBar.SetState(*msg.WorkspaceState)
-			_ = v.topBar.Render(v.cols())
+			v.applyWorkspaceState(*msg.WorkspaceState)
 		}
 	}
+}
+
+func (v *viewerRuntime) applyWorkspaceState(state protocol.WorkspaceState) {
+	v.topBar.SetState(state)
+	_ = v.topBar.Render(v.cols())
+
+	var nextFocused protocol.PageSummary
+	for _, p := range state.Pages {
+		if p.PageID == state.FocusedPageID {
+			nextFocused = p
+			break
+		}
+	}
+
+	v.stateMu.Lock()
+	if v.focusedPage.PageID != nextFocused.PageID {
+		v.lastFrame = nil
+	}
+	v.focusedPage = nextFocused
+	srcW, srcH := 0, 0
+	if v.lastFrame != nil {
+		srcW, srcH = v.lastFrame.Width, v.lastFrame.Height
+	}
+	tr := v.currentTransformLocked(srcW, srcH)
+	v.stateMu.Unlock()
+
+	v.parser.SetCanvasTransform(tr)
+}
+
+func (v *viewerRuntime) currentTransformLocked(srcW, srcH int) term.CanvasTransform {
+	if v.focusedPage.Kind != protocol.WorkspaceAgent || v.canvasW <= 0 || v.canvasH <= 0 {
+		return term.CanvasTransform{}
+	}
+	fw := cmp.Or(srcW, v.focusedPage.Width)
+	fh := cmp.Or(srcH, v.focusedPage.Height)
+	if fw <= 0 || fh <= 0 {
+		return term.CanvasTransform{}
+	}
+	return term.ComputeAspectFit(term.AspectFitInput{
+		SrcW:    fw,
+		SrcH:    fh,
+		CanvasW: v.canvasW,
+		CanvasH: v.canvasH,
+		PageW:   cmp.Or(v.focusedPage.Width, fw),
+		PageH:   cmp.Or(v.focusedPage.Height, fh),
+	})
 }
 
 func (v *viewerRuntime) watchResize(ctx context.Context) {
@@ -407,6 +461,7 @@ func (v *viewerRuntime) watchResize(ctx context.Context) {
 			if vp.Width <= 0 || vp.Height <= 0 {
 				continue
 			}
+			v.handleCanvasResize(vp)
 			_ = v.sess.SendControl(ctx, protocol.ControlMessage{
 				Type: protocol.MessageTypeResize,
 				Resize: &protocol.ResizeEvent{
@@ -416,6 +471,27 @@ func (v *viewerRuntime) watchResize(ctx context.Context) {
 				},
 			})
 		}
+	}
+}
+
+func (v *viewerRuntime) handleCanvasResize(vp protocol.Viewport) {
+	v.stateMu.Lock()
+	v.canvasW = vp.Width
+	v.canvasH = vp.Height
+	var rerender *media.Frame
+	srcW, srcH := 0, 0
+	if v.lastFrame != nil {
+		srcW, srcH = v.lastFrame.Width, v.lastFrame.Height
+		if v.focusedPage.Kind == protocol.WorkspaceAgent {
+			rerender = v.lastFrame
+		}
+	}
+	tr := v.currentTransformLocked(srcW, srcH)
+	v.stateMu.Unlock()
+
+	v.parser.SetCanvasTransform(tr)
+	if rerender != nil {
+		_ = v.renderDecodedFrame(rerender)
 	}
 }
 
@@ -510,6 +586,10 @@ func (v *viewerRuntime) handleTopBarMouse(ctx context.Context, m term.MouseCellE
 	case term.TopBarActionReload:
 		v.exitAddressFocusIfNeeded()
 		return v.sendNavigate(ctx, protocol.NavigateEvent{Action: protocol.NavigateReload})
+	case term.TopBarActionTogglePause:
+		v.exitAddressFocusIfNeeded()
+		paused := v.topBar.IsSpacePaused(act.Space)
+		return v.sendTakeover(ctx, protocol.TakeoverEvent{Space: act.Space, Paused: !paused})
 	default:
 		return nil
 	}
@@ -537,6 +617,13 @@ func (v *viewerRuntime) handleShortcut(ctx context.Context, sc term.ShortcutKind
 		if prevID := v.topBar.AdjacentPageID(-1); prevID != "" {
 			return v.sendTab(ctx, protocol.TabEvent{Action: protocol.TabSelect, PageID: prevID})
 		}
+	case term.ShortcutTogglePause:
+		focused, ok := v.topBar.FocusedPage()
+		if !ok || focused.Kind != protocol.WorkspaceAgent {
+			return nil
+		}
+		space := cmp.Or(focused.Space, "agent")
+		return v.sendTakeover(ctx, protocol.TakeoverEvent{Space: space, Paused: !focused.AgentPaused})
 	}
 	return nil
 }
@@ -609,6 +696,13 @@ func (v *viewerRuntime) sendTab(ctx context.Context, evt protocol.TabEvent) erro
 	})
 }
 
+func (v *viewerRuntime) sendTakeover(ctx context.Context, evt protocol.TakeoverEvent) error {
+	return v.sess.SendControl(ctx, protocol.ControlMessage{
+		Type:     protocol.MessageTypeTakeover,
+		Takeover: &evt,
+	})
+}
+
 type inputChunk struct {
 	data []byte
 	err  error
@@ -658,11 +752,37 @@ func (v *viewerRuntime) renderVideoStream(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if err := v.renderer.RenderRGBA(frame.Width, frame.Height, frame.Data); err != nil {
+		if err := v.renderDecodedFrame(frame); err != nil {
 			return err
 		}
-		_ = v.topBar.PlaceCursor()
 	}
+}
+
+func (v *viewerRuntime) renderDecodedFrame(frame *media.Frame) error {
+	v.renderMu.Lock()
+	defer v.renderMu.Unlock()
+
+	v.stateMu.Lock()
+	v.lastFrame = frame
+	tr := v.currentTransformLocked(frame.Width, frame.Height)
+	v.stateMu.Unlock()
+
+	v.parser.SetCanvasTransform(tr)
+
+	width, height, data := frame.Width, frame.Height, frame.Data
+	if tr.Active() {
+		scaled := term.ScaleAspectFitRGBA(term.RGBAImage{
+			Width:  frame.Width,
+			Height: frame.Height,
+			Data:   frame.Data,
+		}, tr)
+		width, height, data = scaled.Width, scaled.Height, scaled.Data
+	}
+	if err := v.renderer.RenderRGBA(width, height, data); err != nil {
+		return err
+	}
+	_ = v.topBar.PlaceCursor()
+	return nil
 }
 
 func isExpectedClose(ctx context.Context, err error) bool {

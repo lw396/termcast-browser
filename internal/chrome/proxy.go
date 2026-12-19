@@ -3,8 +3,8 @@ package chrome
 import (
 	"cmp"
 	"context"
-	json "encoding/json/v2"
 	"encoding/json/jsontext"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -83,6 +84,8 @@ type Proxy struct {
 	pages         map[string]*trackedPage
 	hiddenTargets map[string]struct{}
 	pausedSpaces  map[string]bool
+	nextWatchID   atomic.Int64
+	stateWatchers map[int64]chan protocol.WorkspaceState
 }
 
 func NewProxy(cfg ProxyConfig) *Proxy {
@@ -96,6 +99,7 @@ func NewProxy(cfg ProxyConfig) *Proxy {
 		pages:         make(map[string]*trackedPage),
 		hiddenTargets: make(map[string]struct{}),
 		pausedSpaces:  make(map[string]bool),
+		stateWatchers: make(map[int64]chan protocol.WorkspaceState),
 	}
 }
 
@@ -123,6 +127,9 @@ func (p *Proxy) SetUpstream(addr string) {
 		p.focusedPageID = ""
 	}
 	p.mu.Unlock()
+	if changed {
+		p.notifyState()
+	}
 }
 
 func (p *Proxy) RegisterUserPage(targetID string) {
@@ -132,6 +139,9 @@ func (p *Proxy) RegisterUserPage(targetID string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if existing, ok := p.pages[targetID]; ok {
+		if existing.kind == protocol.WorkspaceAgent {
+			return
+		}
 		existing.space = userSpaceName
 		existing.kind = protocol.WorkspaceUser
 	} else {
@@ -148,17 +158,57 @@ func (p *Proxy) RegisterUserPage(targetID string) {
 	}
 }
 
+func (p *Proxy) IsAgentPage(targetID string) bool {
+	if targetID == "" {
+		return false
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	pg, ok := p.pages[targetID]
+	return ok && pg.kind == protocol.WorkspaceAgent
+}
+
+func (p *Proxy) AgentPages() []protocol.PageSummary {
+	state := p.WorkspaceState()
+	var out []protocol.PageSummary
+	for _, pg := range state.Pages {
+		if pg.Kind == protocol.WorkspaceAgent {
+			out = append(out, pg)
+		}
+	}
+	return out
+}
+
+func (p *Proxy) WatchState() (<-chan protocol.WorkspaceState, func()) {
+	id := p.nextWatchID.Add(1)
+	ch := make(chan protocol.WorkspaceState, 1)
+
+	p.mu.Lock()
+	p.stateWatchers[id] = ch
+	p.mu.Unlock()
+
+	return ch, func() {
+		p.mu.Lock()
+		delete(p.stateWatchers, id)
+		p.mu.Unlock()
+	}
+}
+
 func (p *Proxy) UnregisterPage(targetID string) {
 	if targetID == "" {
 		return
 	}
 	p.mu.Lock()
+	_, existed := p.pages[targetID]
 	delete(p.pages, targetID)
 	delete(p.hiddenTargets, targetID)
 	if p.focusedPageID == targetID {
 		p.focusedPageID = ""
 	}
 	p.mu.Unlock()
+	if existed {
+		p.notifyState()
+	}
 }
 
 func (p *Proxy) SetFocusedPage(targetID string) {
@@ -173,12 +223,16 @@ func (p *Proxy) SetAgentPaused(space string, paused bool) error {
 		return errors.New("chrome: cannot pause User Space")
 	}
 	p.mu.Lock()
+	prev := p.pausedSpaces[resolved]
 	if paused {
 		p.pausedSpaces[resolved] = true
 	} else {
 		delete(p.pausedSpaces, resolved)
 	}
 	p.mu.Unlock()
+	if prev != paused {
+		p.notifyState()
+	}
 	return nil
 }
 
@@ -192,7 +246,10 @@ func (p *Proxy) IsAgentPaused(space string) bool {
 func (p *Proxy) WorkspaceState() protocol.WorkspaceState {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
+	return p.workspaceStateLocked()
+}
 
+func (p *Proxy) workspaceStateLocked() protocol.WorkspaceState {
 	tracked := make([]*trackedPage, 0, len(p.pages))
 	for _, pg := range p.pages {
 		tracked = append(tracked, pg)
@@ -215,6 +272,24 @@ func (p *Proxy) WorkspaceState() protocol.WorkspaceState {
 	return protocol.WorkspaceState{
 		FocusedPageID: p.focusedPageID,
 		Pages:         pages,
+	}
+}
+
+func (p *Proxy) notifyState() {
+	p.mu.RLock()
+	if len(p.stateWatchers) == 0 {
+		p.mu.RUnlock()
+		return
+	}
+	snap := p.workspaceStateLocked()
+	watchers := make([]chan protocol.WorkspaceState, 0, len(p.stateWatchers))
+	for _, ch := range p.stateWatchers {
+		watchers = append(watchers, ch)
+	}
+	p.mu.RUnlock()
+
+	for _, ch := range watchers {
+		publishLatestState(ch, snap)
 	}
 }
 
@@ -475,23 +550,37 @@ func (p *Proxy) registerAgentPage(space string, meta targetMeta) {
 		return
 	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	delete(p.hiddenTargets, meta.targetID)
+	changed := false
 	if existing, ok := p.pages[meta.targetID]; ok {
-		existing.space = space
-		existing.kind = protocol.WorkspaceAgent
-		existing.title = cmp.Or(meta.title, existing.title)
-		existing.url = cmp.Or(meta.url, existing.url)
-		return
+		if existing.space != space || existing.kind != protocol.WorkspaceAgent {
+			existing.space = space
+			existing.kind = protocol.WorkspaceAgent
+			changed = true
+		}
+		if meta.title != "" && existing.title != meta.title {
+			existing.title = meta.title
+			changed = true
+		}
+		if meta.url != "" && existing.url != meta.url {
+			existing.url = meta.url
+			changed = true
+		}
+	} else {
+		p.nextOrder++
+		p.pages[meta.targetID] = &trackedPage{
+			pageID: meta.targetID,
+			space:  space,
+			kind:   protocol.WorkspaceAgent,
+			title:  meta.title,
+			url:    meta.url,
+			order:  p.nextOrder,
+		}
+		changed = true
 	}
-	p.nextOrder++
-	p.pages[meta.targetID] = &trackedPage{
-		pageID: meta.targetID,
-		space:  space,
-		kind:   protocol.WorkspaceAgent,
-		title:  meta.title,
-		url:    meta.url,
-		order:  p.nextOrder,
+	p.mu.Unlock()
+	if changed {
+		p.notifyState()
 	}
 }
 
@@ -500,16 +589,21 @@ func (p *Proxy) updateTargetMeta(meta targetMeta) {
 		return
 	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	pg, ok := p.pages[meta.targetID]
-	if !ok {
-		return
+	changed := false
+	if ok {
+		if meta.title != "" && pg.title != meta.title {
+			pg.title = meta.title
+			changed = true
+		}
+		if meta.url != "" && pg.url != meta.url {
+			pg.url = meta.url
+			changed = true
+		}
 	}
-	if meta.title != "" {
-		pg.title = meta.title
-	}
-	if meta.url != "" {
-		pg.url = meta.url
+	p.mu.Unlock()
+	if changed {
+		p.notifyState()
 	}
 }
 

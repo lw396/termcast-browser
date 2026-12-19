@@ -236,3 +236,49 @@ func TestTopBarURLNormalizationAndAdjacentPage(t *testing.T) {
 		}
 	}
 }
+
+func TestTopBarMultiAgentSpaceFocusedAndPauseState(t *testing.T) {
+	var out bytes.Buffer
+	bar := term.NewTopBar(&out)
+	bar.SetState(protocol.WorkspaceState{
+		FocusedPageID: "a1",
+		Pages: []protocol.PageSummary{
+			{PageID: "u1", Space: "user", Kind: protocol.WorkspaceUser, Title: "Docs", URL: "https://user.test"},
+			{PageID: "a1", Space: "agent", Kind: protocol.WorkspaceAgent, Title: "Task 1", URL: "https://a1.test", AgentPaused: false},
+			{PageID: "a2", Space: "research", Kind: protocol.WorkspaceAgent, Title: "Task 2", URL: "https://a2.test", AgentPaused: true},
+		},
+	})
+
+	focused, ok := bar.FocusedPage()
+	if !ok || focused.PageID != "a1" || focused.Kind != protocol.WorkspaceAgent || focused.Space != "agent" {
+		t.Fatalf("FocusedPage() = %+v, ok=%v, want agent page a1", focused, ok)
+	}
+	if bar.IsSpacePaused("agent") {
+		t.Fatal("IsSpacePaused(agent) = true, want false")
+	}
+	if !bar.IsSpacePaused("research") {
+		t.Fatal("IsSpacePaused(research) = false, want true")
+	}
+
+	if err := bar.Render(100); err != nil {
+		t.Fatalf("Render() error = %v", err)
+	}
+	rendered := out.String()
+	for _, want := range []string{"Docs", "[agent] Task 1", "[research] [P]", "[agent:LIVE]"} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("rendered topbar missing %q: %q", want, rendered)
+		}
+	}
+
+	var foundLiveToggle bool
+	for col := 1; col <= 100; col++ {
+		act := bar.HitTest(col, 2)
+		if act.Kind == term.TopBarActionTogglePause && act.Space == "agent" {
+			foundLiveToggle = true
+			break
+		}
+	}
+	if !foundLiveToggle {
+		t.Fatal("expected clickable TogglePause badge for live Agent Space on row 2")
+	}
+}

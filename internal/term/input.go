@@ -59,12 +59,13 @@ type InputEvent struct {
 }
 
 type InputParser struct {
-	mu         sync.Mutex
-	buf        []byte
-	winSize    WinSize
-	topBarRows int
-	inPaste    bool
-	pasteBuf   bytes.Buffer
+	mu              sync.Mutex
+	buf             []byte
+	winSize         WinSize
+	topBarRows      int
+	canvasTransform CanvasTransform
+	inPaste         bool
+	pasteBuf        bytes.Buffer
 }
 
 type parseResult struct {
@@ -87,6 +88,12 @@ func (p *InputParser) SetWinSize(ws WinSize) {
 func (p *InputParser) SetTopBarRows(rows int) {
 	p.mu.Lock()
 	p.topBarRows = max(0, rows)
+	p.mu.Unlock()
+}
+
+func (p *InputParser) SetCanvasTransform(tr CanvasTransform) {
+	p.mu.Lock()
+	p.canvasTransform = tr
 	p.mu.Unlock()
 }
 
@@ -270,6 +277,14 @@ func (p *InputParser) parseSGRMouse(consumed int, body string, final byte) parse
 
 	x, y := p.cellToCoords(px, py)
 	evt := buildMouseEvent(sgrMouseInput{pb: pb, final: final, x: x, y: y})
+	if p.canvasTransform.Active() {
+		pt := p.canvasTransform.CanvasToPage(evt.X, evt.Y)
+		if !pt.Inside && (evt.Action == protocol.MouseDown || evt.Action == protocol.MouseWheel) {
+			return parseResult{consumed: consumed}
+		}
+		evt.X = pt.X
+		evt.Y = pt.Y
+	}
 	return parseResult{
 		consumed: consumed,
 		event: &InputEvent{

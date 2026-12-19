@@ -302,12 +302,19 @@ func (d *Daemon) serveBrowserSession(ctx context.Context, vs *ViewingSession) er
 
 func (d *Daemon) attachAndStream(ctx context.Context, vs *ViewingSession, cdpAddr string) error {
 	client := chrome.NewClient(cdpAddr)
+	if d.proxy != nil {
+		client.SetExcludeInitialTarget(d.proxy.IsAgentPage)
+	}
 	if err := client.Connect(ctx); err != nil {
 		return fmt.Errorf("%w: %v", errBrowserDisconnected, err)
 	}
 	defer client.Close()
 
-	d.proxy.RegisterUserPage(client.FocusedPageID())
+	if d.proxy != nil {
+		d.proxy.RegisterUserPage(client.FocusedPageID())
+		d.proxy.SetFocusedPage(client.FocusedPageID())
+		client.SyncAgentPages(d.proxy.AgentPages())
+	}
 
 	if err := applyInitialViewport(ctx, client, vs.ClientHello.Viewport); err != nil {
 		return fmt.Errorf("%w: %v", errBrowserDisconnected, err)
@@ -329,7 +336,7 @@ func (d *Daemon) attachAndStream(ctx context.Context, vs *ViewingSession, cdpAdd
 	}
 	defer enc.Close()
 
-	return d.streamSession(ctx, vs.Session, client, enc)
+	return d.streamSession(ctx, vs.Session, sessionControl{client: client, enc: enc})
 }
 
 func applyInitialViewport(ctx context.Context, client *chrome.Client, vp protocol.Viewport) error {
@@ -343,23 +350,36 @@ func applyInitialViewport(ctx context.Context, client *chrome.Client, vp protoco
 	})
 }
 
-func (d *Daemon) streamSession(ctx context.Context, sess transport.Session, client *chrome.Client, enc media.Encoder) error {
+type sessionControl struct {
+	client *chrome.Client
+	enc    media.Encoder
+}
+
+func (d *Daemon) streamSession(ctx context.Context, sess transport.Session, ctrl sessionControl) error {
 	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	frames, err := client.StartCapture(streamCtx)
+	frames, err := ctrl.client.StartCapture(streamCtx)
 	if err != nil {
 		return fmt.Errorf("%w: %v", errBrowserDisconnected, err)
 	}
 
-	stateCh, unsubState := client.WatchState()
+	stateCh, unsubState := ctrl.client.WatchState()
 	defer unsubState()
+
+	var proxyStateCh <-chan protocol.WorkspaceState
+	if d.proxy != nil {
+		var unsubProxy func()
+		proxyStateCh, unsubProxy = d.proxy.WatchState()
+		defer unsubProxy()
+		ctrl.client.SyncAgentPages(d.proxy.AgentPages())
+	}
 
 	var browserDropped atomic.Bool
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		select {
-		case <-client.Done():
+		case <-ctrl.client.Done():
 			browserDropped.Store(true)
 			cancel()
 		case <-streamCtx.Done():
@@ -369,13 +389,18 @@ func (d *Daemon) streamSession(ctx context.Context, sess transport.Session, clie
 	wg.Go(func() {
 		d.pumpWorkspaceStates(streamCtx, sess, stateCh)
 	})
+	if proxyStateCh != nil {
+		wg.Go(func() {
+			d.pumpProxyStates(streamCtx, ctrl.client, proxyStateCh)
+		})
+	}
 
 	videoErrCh := make(chan error, 1)
 	wg.Go(func() {
-		videoErrCh <- pumpCapturedFrames(streamCtx, sess, frames, enc)
+		videoErrCh <- pumpCapturedFrames(streamCtx, sess, frames, ctrl.enc)
 	})
 
-	ctrlErr := pumpControlMessages(streamCtx, sess, client, enc)
+	ctrlErr := d.pumpControlMessages(streamCtx, sess, ctrl)
 	cancel()
 	wg.Wait()
 
@@ -420,13 +445,13 @@ func pumpCapturedFrames(ctx context.Context, sess transport.Session, frames <-ch
 	}
 }
 
-func pumpControlMessages(ctx context.Context, sess transport.Session, client *chrome.Client, enc media.Encoder) error {
+func (d *Daemon) pumpControlMessages(ctx context.Context, sess transport.Session, ctrl sessionControl) error {
 	for {
 		msg, err := sess.RecvControl(ctx)
 		if err != nil {
 			return err
 		}
-		if err := handleControlMessage(ctx, msg, client, enc); err != nil {
+		if err := d.handleControlMessage(ctx, msg, ctrl); err != nil {
 			if errors.Is(err, chrome.ErrClientClosed) {
 				return fmt.Errorf("%w: %v", errBrowserDisconnected, err)
 			}
@@ -437,39 +462,51 @@ func pumpControlMessages(ctx context.Context, sess transport.Session, client *ch
 	}
 }
 
-func handleControlMessage(ctx context.Context, msg protocol.ControlMessage, client *chrome.Client, enc media.Encoder) error {
+func (d *Daemon) handleControlMessage(ctx context.Context, msg protocol.ControlMessage, ctrl sessionControl) error {
 	switch msg.Type {
 	case protocol.MessageTypeMouse:
 		if msg.Mouse == nil {
 			return nil
 		}
-		return client.DispatchMouse(ctx, *msg.Mouse)
+		return ctrl.client.DispatchMouse(ctx, *msg.Mouse)
 	case protocol.MessageTypeKey:
 		if msg.Key == nil {
 			return nil
 		}
-		return client.DispatchKey(ctx, *msg.Key)
+		return ctrl.client.DispatchKey(ctx, *msg.Key)
 	case protocol.MessageTypeResize:
 		if msg.Resize == nil || msg.Resize.Width <= 0 || msg.Resize.Height <= 0 {
 			return nil
 		}
-		if err := client.SetViewport(ctx, *msg.Resize); err != nil {
-			return err
-		}
-		return enc.Reconfigure(msg.Resize.Width, msg.Resize.Height)
+		return d.handleResizeControl(ctx, ctrl, *msg.Resize)
 	case protocol.MessageTypeNavigate:
 		if msg.Navigate == nil {
 			return nil
 		}
-		return handleNavigateControl(ctx, client, *msg.Navigate)
+		return handleNavigateControl(ctx, ctrl.client, *msg.Navigate)
 	case protocol.MessageTypeTab:
 		if msg.Tab == nil {
 			return nil
 		}
-		return handleTabControl(ctx, client, *msg.Tab)
+		return d.handleTabControl(ctx, ctrl, *msg.Tab)
+	case protocol.MessageTypeTakeover:
+		if msg.Takeover == nil || d.proxy == nil {
+			return nil
+		}
+		return d.proxy.SetAgentPaused(msg.Takeover.Space, msg.Takeover.Paused)
 	default:
 		return nil
 	}
+}
+
+func (d *Daemon) handleResizeControl(ctx context.Context, ctrl sessionControl, evt protocol.ResizeEvent) error {
+	if err := ctrl.client.SetViewport(ctx, evt); err != nil {
+		return err
+	}
+	if focused, ok := ctrl.client.FocusedPage(); ok && focused.Kind == protocol.WorkspaceAgent {
+		return nil
+	}
+	return ctrl.enc.Reconfigure(evt.Width, evt.Height)
 }
 
 func handleNavigateControl(ctx context.Context, client *chrome.Client, evt protocol.NavigateEvent) error {
@@ -487,18 +524,66 @@ func handleNavigateControl(ctx context.Context, client *chrome.Client, evt proto
 	}
 }
 
-func handleTabControl(ctx context.Context, client *chrome.Client, evt protocol.TabEvent) error {
+func (d *Daemon) handleTabControl(ctx context.Context, ctrl sessionControl, evt protocol.TabEvent) error {
 	switch evt.Action {
 	case protocol.TabNew:
-		_, err := client.NewTab(ctx, evt.URL)
-		return err
+		pageID, err := ctrl.client.NewTab(ctx, evt.URL)
+		if err != nil {
+			return err
+		}
+		if d.proxy != nil {
+			d.proxy.RegisterUserPage(pageID)
+		}
+		return reconfigureForFocusedPage(ctrl)
 	case protocol.TabClose:
-		return client.CloseTab(ctx, evt.PageID)
+		targetID := cmp.Or(evt.PageID, ctrl.client.FocusedPageID())
+		if err := ctrl.client.CloseTab(ctx, targetID); err != nil {
+			return err
+		}
+		if d.proxy != nil {
+			d.proxy.UnregisterPage(targetID)
+		}
+		return reconfigureForFocusedPage(ctrl)
 	case protocol.TabSelect:
-		return client.SelectPage(ctx, evt.PageID)
+		if err := ctrl.client.SelectPage(ctx, evt.PageID); err != nil {
+			return err
+		}
+		return reconfigureForFocusedPage(ctrl)
 	default:
 		return nil
 	}
+}
+
+func reconfigureForFocusedPage(ctrl sessionControl) error {
+	focused, ok := ctrl.client.FocusedPage()
+	if !ok || focused.Width <= 0 || focused.Height <= 0 {
+		return nil
+	}
+	return ctrl.enc.Reconfigure(focused.Width, focused.Height)
+}
+
+func (d *Daemon) pumpProxyStates(ctx context.Context, client *chrome.Client, states <-chan protocol.WorkspaceState) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case state, ok := <-states:
+			if !ok {
+				return
+			}
+			client.SyncAgentPages(agentPagesFromState(state))
+		}
+	}
+}
+
+func agentPagesFromState(state protocol.WorkspaceState) []protocol.PageSummary {
+	var out []protocol.PageSummary
+	for _, p := range state.Pages {
+		if p.Kind == protocol.WorkspaceAgent {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func (d *Daemon) pumpWorkspaceStates(ctx context.Context, sess transport.Session, states <-chan protocol.WorkspaceState) {
@@ -511,6 +596,9 @@ func (d *Daemon) pumpWorkspaceStates(ctx context.Context, sess transport.Session
 				return
 			}
 			d.registerUserPages(state)
+			if d.proxy != nil {
+				d.proxy.SetFocusedPage(state.FocusedPageID)
+			}
 			if err := sendWorkspaceState(ctx, sess, state); err != nil {
 				return
 			}
