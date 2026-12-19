@@ -2,12 +2,17 @@ package serve
 
 import (
 	"context"
+	json "encoding/json/v2"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -91,6 +96,7 @@ func TestDaemonStreamsRealBrowserVideoToSession(t *testing.T) {
 	sockPath := filepath.Join(t.TempDir(), "browser.sock")
 	startBrowserDaemon(t, ctx, DaemonConfig{
 		SocketPath:    sockPath,
+		CDPProxyAddr:  "127.0.0.1:0",
 		UserDataDir:   filepath.Join(t.TempDir(), "profile"),
 		InitialURL:    pageSrv.URL,
 		InitialWidth:  320,
@@ -127,6 +133,7 @@ func TestDaemonExternalCDPURLAttachesAndPreservesBrowser(t *testing.T) {
 	sockPath := filepath.Join(t.TempDir(), "external.sock")
 	stopDaemon := startBrowserDaemon(t, ctx, DaemonConfig{
 		SocketPath:     sockPath,
+		CDPProxyAddr:   "127.0.0.1:0",
 		ExternalCDPURL: external.BrowserWSURL(),
 	})
 
@@ -139,6 +146,152 @@ func TestDaemonExternalCDPURLAttachesAndPreservesBrowser(t *testing.T) {
 	if err := syscall.Kill(externalPID, 0); err != nil {
 		t.Fatalf("external browser pid %d was killed when Host Daemon stopped: %v", externalPID, err)
 	}
+}
+
+func TestDaemonCDPProxyExposesIsolatedAgentSpaceAndTracksBrowserRestart(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real Chrome daemon CDP proxy test in short mode")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	pageSrv := startSolidColorPage(t, "#2040e0")
+	userDataDir := filepath.Join(t.TempDir(), "profile")
+	sockPath := filepath.Join(t.TempDir(), "proxy.sock")
+
+	daemon, err := NewDaemon(DaemonConfig{
+		SocketPath:    sockPath,
+		CDPProxyAddr:  "127.0.0.1:0",
+		UserDataDir:   userDataDir,
+		InitialURL:    pageSrv.URL,
+		InitialWidth:  320,
+		InitialHeight: 240,
+	})
+	if err != nil {
+		t.Fatalf("NewDaemon() error = %v", err)
+	}
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- daemon.Run(runCtx) }()
+	t.Cleanup(func() {
+		runCancel()
+		<-done
+	})
+	waitReady(t, daemon.Ready(), done)
+
+	proxyBase := "http://" + daemon.CDPProxyAddr()
+	version1 := fetchProxyJSONMap(t, proxyBase+"/json/version")
+	ws1, _ := version1["webSocketDebuggerUrl"].(string)
+	if !strings.HasPrefix(ws1, "ws://"+daemon.CDPProxyAddr()+"/devtools/browser/") {
+		t.Fatalf("initial /json/version ws = %q, want proxy prefix", ws1)
+	}
+
+	// User Space page must be hidden from default Agent Space even before any Viewer attaches.
+	list := fetchProxyJSONList(t, proxyBase+"/json/list")
+	if countPageTargets(list) != 0 {
+		t.Fatalf("initial /json/list exposed User Space pages: %v", list)
+	}
+
+	// Crash the managed Chrome process and verify Host Daemon updates CDP proxy upstream automatically.
+	chromePID := findProcessByArg(t, userDataDir)
+	if err := syscall.Kill(chromePID, syscall.SIGKILL); err != nil {
+		t.Fatalf("SIGKILL chrome pid %d: %v", chromePID, err)
+	}
+
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		version2, ok := tryFetchProxyJSONMap(proxyBase + "/json/version")
+		if ok {
+			ws2, _ := version2["webSocketDebuggerUrl"].(string)
+			if ws2 != "" && ws2 != ws1 {
+				return
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("CDP proxy did not switch to restarted Chrome upstream (still %q)", ws1)
+}
+
+func fetchProxyJSONMap(t *testing.T, targetURL string) map[string]any {
+	t.Helper()
+	m, ok := tryFetchProxyJSONMap(targetURL)
+	if !ok {
+		t.Fatalf("GET %s failed", targetURL)
+	}
+	return m
+}
+
+func tryFetchProxyJSONMap(targetURL string) (map[string]any, bool) {
+	resp, err := http.Get(targetURL)
+	if err != nil {
+		return nil, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, false
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, false
+	}
+	var m map[string]any
+	if err := json.Unmarshal(body, &m); err != nil {
+		return nil, false
+	}
+	return m, true
+}
+
+func fetchProxyJSONList(t *testing.T, targetURL string) []map[string]any {
+	t.Helper()
+	resp, err := http.Get(targetURL)
+	if err != nil {
+		t.Fatalf("GET %s error = %v", targetURL, err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read %s error = %v", targetURL, err)
+	}
+	var list []map[string]any
+	if err := json.Unmarshal(body, &list); err != nil {
+		t.Fatalf("decode %s error = %v", targetURL, err)
+	}
+	return list
+}
+
+func countPageTargets(list []map[string]any) int {
+	n := 0
+	for _, item := range list {
+		if typ, _ := item["type"].(string); typ == "" || typ == "page" {
+			n++
+		}
+	}
+	return n
+}
+
+func findProcessByArg(t *testing.T, needle string) int {
+	t.Helper()
+	out, err := exec.Command("ps", "-eo", "pid=,args=").Output()
+	if err != nil {
+		t.Fatalf("ps error = %v", err)
+	}
+	for line := range strings.SplitSeq(string(out), "\n") {
+		if !strings.Contains(line, needle) || strings.Contains(line, "--type=") {
+			continue
+		}
+		trimmed := strings.TrimSpace(line)
+		pidStr, _, ok := strings.Cut(trimmed, " ")
+		if !ok {
+			continue
+		}
+		if pid, err := strconv.Atoi(pidStr); err == nil && pid > 0 {
+			return pid
+		}
+	}
+	t.Fatalf("could not find chrome browser process containing %q", needle)
+	return 0
 }
 
 func startSolidColorPage(t *testing.T, hexColor string) *httptest.Server {

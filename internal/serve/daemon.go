@@ -118,12 +118,26 @@ func (d *Daemon) Ready() <-chan struct{} {
 	return d.ipc.Ready()
 }
 
+func (d *Daemon) CDPProxyAddr() string {
+	return d.proxy.Addr()
+}
+
+func (d *Daemon) Proxy() *chrome.Proxy {
+	return d.proxy
+}
+
 func (d *Daemon) Run(ctx context.Context) error {
 	if d.browser != nil {
 		if err := d.browser.Start(ctx); err != nil {
 			return fmt.Errorf("start personal browser: %w", err)
 		}
 		defer d.browser.Close()
+
+		stopProxy, err := d.startCDPProxy(ctx)
+		if err != nil {
+			return err
+		}
+		defer stopProxy()
 	}
 	defer d.closeActiveSession()
 	return d.ipc.Serve(ctx, d.handleConnection)
@@ -131,10 +145,66 @@ func (d *Daemon) Run(ctx context.Context) error {
 
 func (d *Daemon) Close() error {
 	d.closeActiveSession()
+	if d.proxy != nil {
+		_ = d.proxy.Close()
+	}
 	if d.browser != nil {
 		_ = d.browser.Close()
 	}
 	return d.ipc.Close()
+}
+
+func (d *Daemon) startCDPProxy(ctx context.Context) (func(), error) {
+	d.syncProxyUpstream()
+
+	proxyCtx, cancel := context.WithCancel(ctx)
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- d.proxy.Serve(proxyCtx)
+	}()
+
+	select {
+	case <-d.proxy.Ready():
+	case err := <-serveDone:
+		cancel()
+		return nil, fmt.Errorf("start cdp proxy: %w", err)
+	case <-ctx.Done():
+		cancel()
+		<-serveDone
+		return nil, ctx.Err()
+	}
+
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		d.watchProxyUpstream(proxyCtx)
+	}()
+
+	return func() {
+		cancel()
+		_ = d.proxy.Close()
+		<-watchDone
+		<-serveDone
+	}, nil
+}
+
+func (d *Daemon) syncProxyUpstream() {
+	if d.proxy == nil || d.browser == nil {
+		return
+	}
+	d.proxy.SetUpstream(cmp.Or(d.browser.BrowserWSURL(), d.browser.CDPAddr()))
+}
+
+func (d *Daemon) watchProxyUpstream(ctx context.Context) {
+	for {
+		changed := d.browser.Changed()
+		select {
+		case <-ctx.Done():
+			return
+		case <-changed:
+			d.syncProxyUpstream()
+		}
+	}
 }
 
 func (d *Daemon) handleConnection(ctx context.Context, conn net.Conn) error {
@@ -236,6 +306,8 @@ func (d *Daemon) attachAndStream(ctx context.Context, vs *ViewingSession, cdpAdd
 		return fmt.Errorf("%w: %v", errBrowserDisconnected, err)
 	}
 	defer client.Close()
+
+	d.proxy.RegisterUserPage(client.FocusedPageID())
 
 	if err := sendInitialWorkspaceState(ctx, vs.Session, client.FocusedPageID()); err != nil {
 		return err

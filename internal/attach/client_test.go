@@ -62,6 +62,7 @@ func TestAttachAutostartsRemoteHostDaemon(t *testing.T) {
 	defer cancel()
 
 	t.Setenv("XDG_DATA_HOME", filepath.Join(t.TempDir(), "xdg-data"))
+	t.Setenv("TERMCAST_CDP_ADDR", "127.0.0.1:0")
 
 	env := newAttachTestEnv(t, ctx)
 	t.Cleanup(func() { killDaemonAtSocket(env.sockPath) })
@@ -124,6 +125,7 @@ func startBrowserDaemonForAttach(t *testing.T, ctx context.Context, sockPath, pa
 	t.Helper()
 	daemon, err := serve.NewDaemon(serve.DaemonConfig{
 		SocketPath:    sockPath,
+		CDPProxyAddr:  "127.0.0.1:0",
 		UserDataDir:   filepath.Join(t.TempDir(), "profile"),
 		InitialURL:    pageURL,
 		InitialWidth:  320,

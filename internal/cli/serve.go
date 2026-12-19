@@ -23,9 +23,10 @@ func serveFlags() []cli.Flag {
 			Value: serve.DefaultSocketPath(),
 		},
 		&cli.StringFlag{
-			Name:  "cdp-addr",
-			Usage: "Local host:port exposed by the CDP proxy for AI agents",
-			Value: serve.DefaultCDPProxyAddr,
+			Name:    "cdp-addr",
+			Usage:   "Local host:port exposed by the CDP proxy for AI agents",
+			Value:   serve.DefaultCDPProxyAddr,
+			EnvVars: []string{"TERMCAST_CDP_ADDR"},
 		},
 		&cli.StringFlag{
 			Name:  "cdp-url",
