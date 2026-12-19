@@ -222,7 +222,7 @@ func (c *Client) Reload(ctx context.Context) error {
 
 func (c *Client) NewTab(ctx context.Context, targetURL string) (string, error) {
 	targetURL = cmp.Or(targetURL, "about:blank")
-	targetID, err := c.createPageTarget(ctx, targetURL)
+	targetID, err := c.createPageTarget(ctx, "about:blank")
 	if err != nil {
 		return "", err
 	}
@@ -245,8 +245,18 @@ func (c *Client) NewTab(ctx context.Context, targetURL string) (string, error) {
 		Method: "Target.activateTarget",
 		Params: map[string]any{"targetId": targetID},
 	})
+	if targetURL != "about:blank" {
+		if _, err := c.call(ctx, cdpRequest{
+			Method:    "Page.navigate",
+			SessionID: sessionID,
+			Params:    map[string]any{"url": targetURL},
+		}); err != nil {
+			return "", err
+		}
+	}
 	c.notifyFocus(sessionID)
 	c.notifyState()
+	go c.refreshSessionMetadata(sessionID)
 	return targetID, nil
 }
 

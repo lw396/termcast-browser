@@ -699,6 +699,7 @@ func TestDaemonHandlesNavigationMultiTabAndPushesWorkspaceState(t *testing.T) {
 	sockPath := filepath.Join(t.TempDir(), "multitab.sock")
 	startBrowserDaemon(t, ctx, DaemonConfig{
 		SocketPath:    sockPath,
+		CDPProxyAddr:  "127.0.0.1:0",
 		UserDataDir:   filepath.Join(t.TempDir(), "profile"),
 		InitialURL:    srv.URL + "/red",
 		InitialWidth:  320,

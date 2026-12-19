@@ -329,7 +329,7 @@ func (d *Daemon) attachAndStream(ctx context.Context, vs *ViewingSession, cdpAdd
 	}
 	defer enc.Close()
 
-	return streamSession(ctx, vs.Session, client, enc)
+	return d.streamSession(ctx, vs.Session, client, enc)
 }
 
 func applyInitialViewport(ctx context.Context, client *chrome.Client, vp protocol.Viewport) error {
@@ -343,7 +343,7 @@ func applyInitialViewport(ctx context.Context, client *chrome.Client, vp protoco
 	})
 }
 
-func streamSession(ctx context.Context, sess transport.Session, client *chrome.Client, enc media.Encoder) error {
+func (d *Daemon) streamSession(ctx context.Context, sess transport.Session, client *chrome.Client, enc media.Encoder) error {
 	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -367,7 +367,7 @@ func streamSession(ctx context.Context, sess transport.Session, client *chrome.C
 	})
 
 	wg.Go(func() {
-		pumpWorkspaceStates(streamCtx, sess, stateCh)
+		d.pumpWorkspaceStates(streamCtx, sess, stateCh)
 	})
 
 	videoErrCh := make(chan error, 1)
@@ -501,7 +501,7 @@ func handleTabControl(ctx context.Context, client *chrome.Client, evt protocol.T
 	}
 }
 
-func pumpWorkspaceStates(ctx context.Context, sess transport.Session, states <-chan protocol.WorkspaceState) {
+func (d *Daemon) pumpWorkspaceStates(ctx context.Context, sess transport.Session, states <-chan protocol.WorkspaceState) {
 	for {
 		select {
 		case <-ctx.Done():
@@ -510,9 +510,21 @@ func pumpWorkspaceStates(ctx context.Context, sess transport.Session, states <-c
 			if !ok {
 				return
 			}
+			d.registerUserPages(state)
 			if err := sendWorkspaceState(ctx, sess, state); err != nil {
 				return
 			}
+		}
+	}
+}
+
+func (d *Daemon) registerUserPages(state protocol.WorkspaceState) {
+	if d.proxy == nil {
+		return
+	}
+	for _, p := range state.Pages {
+		if p.Kind == protocol.WorkspaceUser && p.PageID != "" {
+			d.proxy.RegisterUserPage(p.PageID)
 		}
 	}
 }
