@@ -132,48 +132,22 @@ func TestRendererProbeSelectsSHMAndPreservesInterleavedInput(t *testing.T) {
 	if _, err := os.Stat("/dev/shm"); err != nil {
 		t.Skip("/dev/shm unavailable on this platform")
 	}
-
-	inR, inW := io.Pipe()
-	outR, outW := io.Pipe()
-	defer inR.Close()
-	defer inW.Close()
-	defer outR.Close()
-	defer outW.Close()
+	p := newProbePipes(t)
 
 	var probedSHMPath string
 	doneResponder := make(chan error, 1)
 	go func() {
 		defer close(doneResponder)
-		chunk, err := readSingleKittyAPC(outR)
-		if err != nil {
-			doneResponder <- err
-			return
-		}
-		if chunk.params["a"] != "q" || chunk.params["t"] != "s" {
-			doneResponder <- io.ErrUnexpectedEOF
-			return
-		}
-		nameBytes, err := base64.StdEncoding.DecodeString(chunk.payload)
-		if err != nil {
-			doneResponder <- err
-			return
-		}
-		probedSHMPath = filepath.Join("/dev/shm", strings.TrimPrefix(string(nameBytes), "/"))
-		if data, err := os.ReadFile(probedSHMPath); err != nil || len(data) != 4 {
-			doneResponder <- os.ErrNotExist
-			return
-		}
-		// Interleave early user input and split the Kitty response across writes.
-		_, _ = inW.Write([]byte("hi\x1b[A\x1b_Gi=" + chunk.params["i"] + ";"))
-		time.Sleep(5 * time.Millisecond)
-		_, _ = inW.Write([]byte("OK\x1b\\!"))
+		path, err := respondSHMProbeWithEarlyInput(p.outR, p.inW)
+		probedSHMPath = path
+		doneResponder <- err
 	}()
 
-	r := term.NewRenderer(outW)
+	r := term.NewRenderer(p.outW)
 	r.SetProbeTimeout(200 * time.Millisecond)
 	t.Cleanup(func() { _ = r.Close() })
 
-	res, err := r.Probe(t.Context(), inR)
+	res, err := r.Probe(t.Context(), p.inR)
 	if err != nil {
 		t.Fatalf("Probe() error = %v", err)
 	}
@@ -191,49 +165,65 @@ func TestRendererProbeSelectsSHMAndPreservesInterleavedInput(t *testing.T) {
 	}
 }
 
-func TestRendererProbeFallsBackFromSHMToFile(t *testing.T) {
+type probePipes struct {
+	inR  io.Reader
+	inW  io.Writer
+	outR io.Reader
+	outW io.Writer
+}
+
+func newProbePipes(t *testing.T) probePipes {
+	t.Helper()
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
-	defer inR.Close()
-	defer inW.Close()
-	defer outR.Close()
-	defer outW.Close()
+	t.Cleanup(func() {
+		_ = inR.Close()
+		_ = inW.Close()
+		_ = outR.Close()
+		_ = outW.Close()
+	})
+	return probePipes{inR: inR, inW: inW, outR: outR, outW: outW}
+}
+
+func respondSHMProbeWithEarlyInput(outR io.Reader, inW io.Writer) (string, error) {
+	chunk, err := readSingleKittyAPC(outR)
+	if err != nil {
+		return "", err
+	}
+	if chunk.params["a"] != "q" || chunk.params["t"] != "s" {
+		return "", io.ErrUnexpectedEOF
+	}
+	nameBytes, err := base64.StdEncoding.DecodeString(chunk.payload)
+	if err != nil {
+		return "", err
+	}
+	shmPath := filepath.Join("/dev/shm", strings.TrimPrefix(string(nameBytes), "/"))
+	if data, err := os.ReadFile(shmPath); err != nil || len(data) != 4 {
+		return shmPath, os.ErrNotExist
+	}
+	_, _ = inW.Write([]byte("hi\x1b[A\x1b_Gi=" + chunk.params["i"] + ";"))
+	time.Sleep(5 * time.Millisecond)
+	_, _ = inW.Write([]byte("OK\x1b\\!"))
+	return shmPath, nil
+}
+
+func TestRendererProbeFallsBackFromSHMToFile(t *testing.T) {
+	p := newProbePipes(t)
 
 	var probedFilePath string
 	doneResponder := make(chan error, 1)
 	go func() {
 		defer close(doneResponder)
-		for range 2 {
-			chunk, err := readSingleKittyAPC(outR)
-			if err != nil {
-				doneResponder <- err
-				return
-			}
-			switch chunk.params["t"] {
-			case "s":
-				_, _ = inW.Write([]byte("\x1b_Gi=" + chunk.params["i"] + ";ENOSYS\x1b\\"))
-			case "f":
-				pathBytes, err := base64.StdEncoding.DecodeString(chunk.payload)
-				if err != nil {
-					doneResponder <- err
-					return
-				}
-				probedFilePath = string(pathBytes)
-				if data, err := os.ReadFile(probedFilePath); err != nil || len(data) != 4 {
-					doneResponder <- os.ErrNotExist
-					return
-				}
-				_, _ = inW.Write([]byte("\x1b_Gi=" + chunk.params["i"] + ";OK\x1b\\"))
-				return
-			}
-		}
+		path, err := respondSHMFailThenFileOK(p.outR, p.inW)
+		probedFilePath = path
+		doneResponder <- err
 	}()
 
-	r := term.NewRenderer(outW)
+	r := term.NewRenderer(p.outW)
 	r.SetProbeTimeout(200 * time.Millisecond)
 	t.Cleanup(func() { _ = r.Close() })
 
-	res, err := r.Probe(t.Context(), inR)
+	res, err := r.Probe(t.Context(), p.inR)
 	if err != nil {
 		t.Fatalf("Probe() error = %v", err)
 	}
@@ -248,113 +238,108 @@ func TestRendererProbeFallsBackFromSHMToFile(t *testing.T) {
 	}
 }
 
-func TestRendererProbeFallsBackToInlineAndKeepsEarlyInputOnTimeout(t *testing.T) {
-	t.Run("explicit errors", func(t *testing.T) {
-		inR, inW := io.Pipe()
-		outR, outW := io.Pipe()
-		defer inR.Close()
-		defer inW.Close()
-		defer outR.Close()
-		defer outW.Close()
-
-		go func() {
-			for range 2 {
-				chunk, err := readSingleKittyAPC(outR)
-				if err != nil {
-					return
-				}
-				_, _ = inW.Write([]byte("\x1b_Gi=" + chunk.params["i"] + ";ENOSYS\x1b\\"))
+func respondSHMFailThenFileOK(outR io.Reader, inW io.Writer) (string, error) {
+	for range 2 {
+		chunk, err := readSingleKittyAPC(outR)
+		if err != nil {
+			return "", err
+		}
+		if chunk.params["t"] == "s" {
+			_, _ = inW.Write([]byte("\x1b_Gi=" + chunk.params["i"] + ";ENOSYS\x1b\\"))
+			continue
+		}
+		if chunk.params["t"] == "f" {
+			pathBytes, err := base64.StdEncoding.DecodeString(chunk.payload)
+			if err != nil {
+				return "", err
 			}
-		}()
+			p := string(pathBytes)
+			if data, err := os.ReadFile(p); err != nil || len(data) != 4 {
+				return p, os.ErrNotExist
+			}
+			_, _ = inW.Write([]byte("\x1b_Gi=" + chunk.params["i"] + ";OK\x1b\\"))
+			return p, nil
+		}
+	}
+	return "", io.ErrUnexpectedEOF
+}
 
-		r := term.NewRenderer(outW)
-		r.SetProbeTimeout(200 * time.Millisecond)
-		t.Cleanup(func() { _ = r.Close() })
+func TestRendererProbeFallsBackToInlineAndKeepsEarlyInputOnTimeout(t *testing.T) {
+	t.Run("explicit errors", testProbeExplicitErrorsFallback)
+	t.Run("timeout preserves typed keys", testProbeTimeoutPreservesTypedKeys)
+	t.Run("nil reader", testProbeNilReaderFallback)
+	t.Run("pipe timeout continuation preserves subsequent writes", testProbePipeTimeoutContinuation)
+}
 
-		res, err := r.Probe(t.Context(), inR)
-		if err != nil {
-			t.Fatalf("Probe() error = %v", err)
+func testProbeExplicitErrorsFallback(t *testing.T) {
+	p := newProbePipes(t)
+	go func() {
+		for range 2 {
+			chunk, err := readSingleKittyAPC(p.outR)
+			if err != nil {
+				return
+			}
+			_, _ = p.inW.Write([]byte("\x1b_Gi=" + chunk.params["i"] + ";ENOSYS\x1b\\"))
 		}
-		if res.Mode != term.GraphicsModeInline {
-			t.Fatalf("Probe mode = %q, want %q", res.Mode, term.GraphicsModeInline)
-		}
-	})
+	}()
+	r := term.NewRenderer(p.outW)
+	r.SetProbeTimeout(200 * time.Millisecond)
+	t.Cleanup(func() { _ = r.Close() })
+	res, err := r.Probe(t.Context(), p.inR)
+	if err != nil || res.Mode != term.GraphicsModeInline {
+		t.Fatalf("Probe() = (%q, %v), want inline", res.Mode, err)
+	}
+}
 
-	t.Run("timeout preserves typed keys", func(t *testing.T) {
-		inR, inW, err := os.Pipe()
-		if err != nil {
-			t.Fatalf("os.Pipe() error = %v", err)
-		}
-		defer inR.Close()
-		defer inW.Close()
+func testProbeTimeoutPreservesTypedKeys(t *testing.T) {
+	inR, inW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe() error = %v", err)
+	}
+	defer inR.Close()
+	defer inW.Close()
+	if _, err := inW.Write([]byte("q\x1b")); err != nil {
+		t.Fatalf("Write() error = %v", err)
+	}
+	var out bytes.Buffer
+	r := term.NewRenderer(&out)
+	r.SetProbeTimeout(35 * time.Millisecond)
+	t.Cleanup(func() { _ = r.Close() })
+	res, err := r.Probe(t.Context(), inR)
+	if err != nil || res.Mode != term.GraphicsModeInline || string(res.Prefetched) != "q\x1b" {
+		t.Fatalf("Probe() = (%q, %q, %v), want inline + q\\x1b", res.Mode, string(res.Prefetched), err)
+	}
+}
 
-		if _, err := inW.Write([]byte("q\x1b")); err != nil {
-			t.Fatalf("Write() error = %v", err)
-		}
+func testProbeNilReaderFallback(t *testing.T) {
+	var out bytes.Buffer
+	res, err := term.NewRenderer(&out).Probe(t.Context(), nil)
+	if err != nil || res.Mode != term.GraphicsModeInline {
+		t.Fatalf("Probe(nil) = (%q, %v), want inline", res.Mode, err)
+	}
+}
 
-		var out bytes.Buffer
-		r := term.NewRenderer(&out)
-		r.SetProbeTimeout(35 * time.Millisecond)
-		t.Cleanup(func() { _ = r.Close() })
+func testProbePipeTimeoutContinuation(t *testing.T) {
+	inR, inW := io.Pipe()
+	defer inR.Close()
+	defer inW.Close()
+	var out bytes.Buffer
+	r := term.NewRenderer(&out)
+	r.SetProbeTimeout(25 * time.Millisecond)
+	t.Cleanup(func() { _ = r.Close() })
 
-		res, err := r.Probe(t.Context(), inR)
-		if err != nil {
-			t.Fatalf("Probe() error = %v", err)
-		}
-		if res.Mode != term.GraphicsModeInline {
-			t.Fatalf("Probe mode = %q, want %q", res.Mode, term.GraphicsModeInline)
-		}
-		if string(res.Prefetched) != "q\x1b" {
-			t.Fatalf("Prefetched = %q, want %q", string(res.Prefetched), "q\x1b")
-		}
-	})
-
-	t.Run("nil reader", func(t *testing.T) {
-		var out bytes.Buffer
-		r := term.NewRenderer(&out)
-		res, err := r.Probe(t.Context(), nil)
-		if err != nil {
-			t.Fatalf("Probe(nil) error = %v", err)
-		}
-		if res.Mode != term.GraphicsModeInline {
-			t.Fatalf("Probe(nil) mode = %q, want %q", res.Mode, term.GraphicsModeInline)
-		}
-	})
-
-	t.Run("pipe timeout continuation preserves subsequent writes", func(t *testing.T) {
-		inR, inW := io.Pipe()
-		defer inR.Close()
-		defer inW.Close()
-
-		var out bytes.Buffer
-		r := term.NewRenderer(&out)
-		r.SetProbeTimeout(25 * time.Millisecond)
-		t.Cleanup(func() { _ = r.Close() })
-
-		res, err := r.Probe(t.Context(), inR)
-		if err != nil {
-			t.Fatalf("Probe() error = %v", err)
-		}
-		if res.Mode != term.GraphicsModeInline {
-			t.Fatalf("Probe mode = %q, want %q", res.Mode, term.GraphicsModeInline)
-		}
-		if res.Input == nil {
-			t.Fatal("Probe().Input = nil, want continuation reader")
-		}
-
-		go func() {
-			_, _ = io.WriteString(inW, "hello-world")
-			_ = inW.Close()
-		}()
-
-		got, err := io.ReadAll(res.Input)
-		if err != nil {
-			t.Fatalf("io.ReadAll(res.Input) error = %v", err)
-		}
-		if string(got) != "hello-world" {
-			t.Fatalf("continuation read = %q, want %q", string(got), "hello-world")
-		}
-	})
+	res, err := r.Probe(t.Context(), inR)
+	if err != nil || res.Mode != term.GraphicsModeInline || res.Input == nil {
+		t.Fatalf("Probe() = (%+v, %v), want inline with continuation reader", res, err)
+	}
+	go func() {
+		_, _ = io.WriteString(inW, "hello-world")
+		_ = inW.Close()
+	}()
+	got, err := io.ReadAll(res.Input)
+	if err != nil || string(got) != "hello-world" {
+		t.Fatalf("continuation read = (%q, %v), want hello-world", string(got), err)
+	}
 }
 
 func TestRendererSHMModeStreamsViaRingPoolAndUnlinksOnClose(t *testing.T) {
@@ -377,58 +362,11 @@ func TestRendererSHMModeStreamsViaRingPoolAndUnlinksOnClose(t *testing.T) {
 		if err := r.RenderRGBA(d[0], d[1], rgba); err != nil {
 			t.Fatalf("frame %d RenderRGBA() error = %v", i, err)
 		}
-
-		raw := out.String()
-		if !strings.HasPrefix(raw, "\x1b[?2026h") || !strings.HasSuffix(raw, "\x1b[?2026l") {
-			t.Fatalf("frame %d missing sync output wrapper: %q", i, raw)
-		}
-
-		chunks := extractKittyAPCs(t, raw)
-		if i == 0 && len(chunks) != 1 {
-			t.Fatalf("frame 0 chunk count = %d, want 1", len(chunks))
-		}
-		if i > 0 && len(chunks) != 2 {
-			t.Fatalf("frame %d chunk count = %d, want 2 (transmit + delete prev)", i, len(chunks))
-		}
-
-		tx := chunks[0]
-		if tx.params["a"] != "T" || tx.params["t"] != "s" || tx.params["f"] != "32" || tx.params["p"] != "1" || tx.params["C"] != "1" || tx.params["q"] != "2" {
-			t.Fatalf("frame %d unexpected params: %v", i, tx.params)
-		}
-		if tx.params["s"] != strconv.Itoa(d[0]) || tx.params["v"] != strconv.Itoa(d[1]) {
-			t.Fatalf("frame %d dims = %sx%s, want %dx%d", i, tx.params["s"], tx.params["v"], d[0], d[1])
-		}
-
-		nameBytes, err := base64.StdEncoding.DecodeString(tx.payload)
-		if err != nil {
-			t.Fatalf("frame %d decode shm name: %v", i, err)
-		}
-		shmName := string(nameBytes)
+		shmName, nextID := verifyRenderedSHMFrame(t, out.String(), shmFrameCheck{
+			idx: i, dims: d, rgba: rgba, prevID: prevID,
+		})
 		seenSHMNames = append(seenSHMNames, shmName)
-
-		shmPath := filepath.Join("/dev/shm", strings.TrimPrefix(shmName, "/"))
-		gotRGBA, err := os.ReadFile(shmPath)
-		if err != nil {
-			t.Fatalf("frame %d ReadFile(%s) error = %v", i, shmPath, err)
-		}
-		if !bytes.Equal(gotRGBA, rgba) {
-			t.Fatalf("frame %d shm RGBA mismatch", i)
-		}
-		// Simulate terminal unlinking consumed SHM objects on early frames.
-		if i < 4 {
-			_ = os.Remove(shmPath)
-		}
-
-		if i > 0 {
-			del := chunks[1]
-			if del.params["a"] != "d" || del.params["d"] != "I" || del.params["i"] != prevID {
-				t.Fatalf("frame %d delete params = %v, want a=d,d=I,i=%s", i, del.params, prevID)
-			}
-			if tx.params["i"] == prevID {
-				t.Fatalf("frame %d reused active image id %s instead of alternating", i, prevID)
-			}
-		}
-		prevID = tx.params["i"]
+		prevID = nextID
 	}
 
 	out.Reset()
@@ -446,6 +384,55 @@ func TestRendererSHMModeStreamsViaRingPoolAndUnlinksOnClose(t *testing.T) {
 	}
 }
 
+type shmFrameCheck struct {
+	idx    int
+	dims   [2]int
+	rgba   []byte
+	prevID string
+}
+
+func verifyRenderedSHMFrame(t *testing.T, raw string, chk shmFrameCheck) (string, string) {
+	t.Helper()
+	if !strings.HasPrefix(raw, "\x1b[?2026h") || !strings.HasSuffix(raw, "\x1b[?2026l") {
+		t.Fatalf("frame %d missing sync output wrapper: %q", chk.idx, raw)
+	}
+	chunks := extractKittyAPCs(t, raw)
+	wantChunks := 2
+	if chk.idx == 0 {
+		wantChunks = 1
+	}
+	if len(chunks) != wantChunks {
+		t.Fatalf("frame %d chunk count = %d, want %d", chk.idx, len(chunks), wantChunks)
+	}
+	tx := chunks[0]
+	if tx.params["a"] != "T" || tx.params["t"] != "s" || tx.params["f"] != "32" || tx.params["p"] != "1" || tx.params["C"] != "1" || tx.params["q"] != "2" {
+		t.Fatalf("frame %d unexpected params: %v", chk.idx, tx.params)
+	}
+	if tx.params["s"] != strconv.Itoa(chk.dims[0]) || tx.params["v"] != strconv.Itoa(chk.dims[1]) {
+		t.Fatalf("frame %d dims = %sx%s, want %dx%d", chk.idx, tx.params["s"], tx.params["v"], chk.dims[0], chk.dims[1])
+	}
+	nameBytes, err := base64.StdEncoding.DecodeString(tx.payload)
+	if err != nil {
+		t.Fatalf("frame %d decode shm name: %v", chk.idx, err)
+	}
+	shmName := string(nameBytes)
+	shmPath := filepath.Join("/dev/shm", strings.TrimPrefix(shmName, "/"))
+	gotRGBA, err := os.ReadFile(shmPath)
+	if err != nil || !bytes.Equal(gotRGBA, chk.rgba) {
+		t.Fatalf("frame %d shm RGBA mismatch (err=%v)", chk.idx, err)
+	}
+	if chk.idx < 4 {
+		_ = os.Remove(shmPath)
+	}
+	if chk.idx > 0 {
+		del := chunks[1]
+		if del.params["a"] != "d" || del.params["d"] != "I" || del.params["i"] != chk.prevID || tx.params["i"] == chk.prevID {
+			t.Fatalf("frame %d delete/id mismatch: del=%v tx=%v prev=%s", chk.idx, del.params, tx.params, chk.prevID)
+		}
+	}
+	return shmName, tx.params["i"]
+}
+
 func TestRendererFileModeStreamsViaTempFilesAndCleansUpOnClose(t *testing.T) {
 	var out bytes.Buffer
 	r := term.NewRenderer(&out)
@@ -459,36 +446,12 @@ func TestRendererFileModeStreamsViaTempFilesAndCleansUpOnClose(t *testing.T) {
 		if err := r.RenderRGBA(4, 3, rgba); err != nil {
 			t.Fatalf("frame %d RenderRGBA() error = %v", i, err)
 		}
-		raw := out.String()
-		if !strings.HasPrefix(raw, "\x1b[?2026h") || !strings.HasSuffix(raw, "\x1b[?2026l") {
-			t.Fatalf("frame %d missing sync output wrapper", i)
-		}
-		chunks := extractKittyAPCs(t, raw)
-		tx := chunks[0]
-		if tx.params["a"] != "T" || tx.params["t"] != "f" || tx.params["f"] != "32" {
-			t.Fatalf("frame %d unexpected params: %v", i, tx.params)
-		}
-		pathBytes, err := base64.StdEncoding.DecodeString(tx.payload)
-		if err != nil {
-			t.Fatalf("frame %d decode temp path: %v", i, err)
-		}
-		filePath := string(pathBytes)
-		paths = append(paths, filePath)
-
-		got, err := os.ReadFile(filePath)
-		if err != nil {
-			t.Fatalf("frame %d ReadFile(%s) error = %v", i, filePath, err)
-		}
-		if !bytes.Equal(got, rgba) {
-			t.Fatalf("frame %d temp file RGBA mismatch", i)
-		}
+		paths = append(paths, verifyRenderedTempFileFrame(t, out.String(), rgba))
 	}
 
-	// Oldest temp file should have been evicted once ring rotated past capacity.
 	if _, err := os.Stat(paths[0]); !os.IsNotExist(err) {
 		t.Fatalf("oldest temp file %s was not evicted during ring rotation", paths[0])
 	}
-
 	if err := r.Close(); err != nil {
 		t.Fatalf("Close() error = %v", err)
 	}
@@ -497,10 +460,30 @@ func TestRendererFileModeStreamsViaTempFilesAndCleansUpOnClose(t *testing.T) {
 			t.Fatalf("temp file %s leaked after Close(), err = %v", p, err)
 		}
 	}
-	tempDir := filepath.Dir(paths[len(paths)-1])
-	if _, err := os.Stat(tempDir); !os.IsNotExist(err) {
-		t.Fatalf("temp dir %s leaked after Close(), err = %v", tempDir, err)
+	if tempDir := filepath.Dir(paths[len(paths)-1]); func() bool { _, err := os.Stat(tempDir); return !os.IsNotExist(err) }() {
+		t.Fatalf("temp dir %s leaked after Close()", tempDir)
 	}
+}
+
+func verifyRenderedTempFileFrame(t *testing.T, raw string, wantRGBA []byte) string {
+	t.Helper()
+	if !strings.HasPrefix(raw, "\x1b[?2026h") || !strings.HasSuffix(raw, "\x1b[?2026l") {
+		t.Fatalf("missing sync output wrapper")
+	}
+	tx := extractKittyAPCs(t, raw)[0]
+	if tx.params["a"] != "T" || tx.params["t"] != "f" || tx.params["f"] != "32" {
+		t.Fatalf("unexpected params: %v", tx.params)
+	}
+	pathBytes, err := base64.StdEncoding.DecodeString(tx.payload)
+	if err != nil {
+		t.Fatalf("decode temp path: %v", err)
+	}
+	filePath := string(pathBytes)
+	got, err := os.ReadFile(filePath)
+	if err != nil || !bytes.Equal(got, wantRGBA) {
+		t.Fatalf("temp file %s RGBA mismatch (err=%v)", filePath, err)
+	}
+	return filePath
 }
 
 func TestRendererInlineModeAlternatesImageIDsAndCleansPreviousOnResize(t *testing.T) {

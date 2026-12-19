@@ -53,7 +53,6 @@ func TestBuildArgs(t *testing.T) {
 }
 
 func TestConnectStreamsStdioViaSSHBinSeam(t *testing.T) {
-	ctx := t.Context()
 	tmpDir := t.TempDir()
 	argsFile := filepath.Join(tmpDir, "args.txt")
 	helperPath := filepath.Join(tmpDir, "fake-ssh.sh")
@@ -63,11 +62,8 @@ func TestConnectStreamsStdioViaSSHBinSeam(t *testing.T) {
 		t.Fatalf("WriteFile(fake-ssh) error = %v", err)
 	}
 
-	pipe, err := Connect(ctx, ConnectConfig{
-		Host:       "remote-dev",
-		SSHBin:     helperPath,
-		RemoteBin:  "/usr/local/bin/termcast-browser",
-		SocketPath: "/tmp/test.sock",
+	pipe, err := Connect(t.Context(), ConnectConfig{
+		Host: "remote-dev", SSHBin: helperPath, RemoteBin: "/usr/local/bin/termcast-browser", SocketPath: "/tmp/test.sock",
 	})
 	if err != nil {
 		t.Fatalf("Connect() error = %v", err)
@@ -80,15 +76,9 @@ func TestConnectStreamsStdioViaSSHBinSeam(t *testing.T) {
 	if err := pipe.Stdin.Close(); err != nil {
 		t.Fatalf("Stdin.Close() error = %v", err)
 	}
-
-	got, err := io.ReadAll(pipe.Stdout)
-	if err != nil {
-		t.Fatalf("ReadAll(Stdout) error = %v", err)
+	if got, err := io.ReadAll(pipe.Stdout); err != nil || string(got) != string(payload) {
+		t.Fatalf("Stdout = (%q, %v), want %q", got, err, payload)
 	}
-	if string(got) != string(payload) {
-		t.Fatalf("echoed bytes = %q, want %q", got, payload)
-	}
-
 	if err := pipe.Close(); err != nil {
 		t.Fatalf("pipe.Close() error = %v", err)
 	}

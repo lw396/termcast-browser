@@ -205,7 +205,7 @@ func (e *FFmpegEncoder) startLocked(width, height int) error {
 		e.proc = nil
 	}
 
-	args := buildEncoderArgs(e.cfg, e.spec, width, height)
+	args := e.buildEncoderArgs(width, height)
 	proc, err := startFFmpegProc("encoder", e.bin, args)
 	if err != nil {
 		return err
@@ -245,7 +245,8 @@ func (e *FFmpegEncoder) readEncodedFrameLocked() (codedFrame, error) {
 	return coded, nil
 }
 
-func buildEncoderArgs(cfg EncoderConfig, spec codecSpec, width, height int) []string {
+func (e *FFmpegEncoder) buildEncoderArgs(width, height int) []string {
+	cfg := e.cfg
 	args := []string{
 		"-hide_banner",
 		"-loglevel", "error",
@@ -281,7 +282,7 @@ func buildEncoderArgs(cfg EncoderConfig, spec codecSpec, width, height int) []st
 			"-g", strconv.Itoa(cfg.FPS),
 		)
 	}
-	return append(args, "-flush_packets", "1", "-f", spec.container, "pipe:1")
+	return append(args, "-flush_packets", "1", "-f", e.spec.container, "pipe:1")
 }
 
 func startFFmpegProc(role, bin string, args []string) (*ffmpegProc, error) {

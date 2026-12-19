@@ -256,6 +256,29 @@ local function normalize_bin(bin)
   error("termcast-browser: bin must be a non-empty string or argv table", 0)
 end
 
+local function resolve_split_label(label, host)
+  if type(label) == "function" then
+    label = label(host)
+  end
+  if type(label) ~= "string" or trim(label) == "" then
+    return "browser:" .. host
+  end
+  return label
+end
+
+local function append_attach_argv(argv, spec, host)
+  for _, part in ipairs(normalize_bin(spec.bin)) do
+    argv[#argv + 1] = part
+  end
+  argv[#argv + 1] = "attach"
+  if type(spec.attach_args) == "table" then
+    for _, extra in ipairs(spec.attach_args) do
+      argv[#argv + 1] = tostring(extra)
+    end
+  end
+  argv[#argv + 1] = host
+end
+
 function M.build_split_command(spec)
   spec = spec or {}
   local block_id = trim(spec.block_id)
@@ -269,19 +292,7 @@ function M.build_split_command(spec)
 
   local rex_bin = trim(spec.rex_bin)
   if rex_bin == "" then rex_bin = DEFAULT_REX_BIN end
-  local ratio = normalize_ratio(spec.ratio)
-  local label = spec.label
-  if type(label) == "function" then
-    label = label(host)
-  end
-  if type(label) ~= "string" or trim(label) == "" then
-    label = "browser:" .. host
-  end
-
-  local argv = {
-    rex_bin,
-    "split",
-  }
+  local argv = { rex_bin, "split" }
   local session_id = trim(spec.session_id)
   if session_id ~= "" then
     argv[#argv + 1] = "--session"
@@ -292,31 +303,21 @@ function M.build_split_command(spec)
   argv[#argv + 1] = "--split"
   argv[#argv + 1] = "right"
   argv[#argv + 1] = "--ratio"
-  argv[#argv + 1] = tostring(ratio)
+  argv[#argv + 1] = tostring(normalize_ratio(spec.ratio))
   argv[#argv + 1] = "--label"
-  argv[#argv + 1] = label
+  argv[#argv + 1] = resolve_split_label(spec.label, host)
   if spec.focus == false then
     argv[#argv + 1] = "--focus=false"
   end
   argv[#argv + 1] = "--"
-
-  for _, part in ipairs(normalize_bin(spec.bin)) do
-    argv[#argv + 1] = part
-  end
-  argv[#argv + 1] = "attach"
-  if type(spec.attach_args) == "table" then
-    for _, extra in ipairs(spec.attach_args) do
-      argv[#argv + 1] = tostring(extra)
-    end
-  end
-  argv[#argv + 1] = host
+  append_attach_argv(argv, spec, host)
   return argv
 end
 
-local function rex_cli_json(exec_fn, rex_bin, ...)
-  local argv = { rex_bin }
-  for _, part in ipairs({ ... }) do argv[#argv + 1] = part end
-  local res = exec_fn(argv, { timeout = 10 })
+local function rex_cli_json(run, cli_args)
+  local argv = { run.rex_bin }
+  for _, part in ipairs(cli_args) do argv[#argv + 1] = part end
+  local res = run.exec_fn(argv, { timeout = 10 })
   if type(res) ~= "table" or not res.ok then
     return nil
   end
@@ -328,13 +329,14 @@ local function rex_cli_json(exec_fn, rex_bin, ...)
   return decoded
 end
 
-local function list_blocks(exec_fn, rex_bin, session_id)
-  local data
-  if session_id ~= nil and session_id ~= "" then
-    data = rex_cli_json(exec_fn, rex_bin, "block", "ls", "--session", session_id, "--json")
-  else
-    data = rex_cli_json(exec_fn, rex_bin, "block", "ls", "--json")
+local function list_blocks(run)
+  local cli_args = { "block", "ls" }
+  if run.session_id ~= "" then
+    cli_args[#cli_args + 1] = "--session"
+    cli_args[#cli_args + 1] = run.session_id
   end
+  cli_args[#cli_args + 1] = "--json"
+  local data = rex_cli_json(run, cli_args)
   if type(data) == "table" and type(data.blocks) == "table" then
     return data.blocks
   end
@@ -350,12 +352,12 @@ local function resolve_session_id(ctx, args, opts)
   return trim(getenv("REX_SESSION"))
 end
 
-local function resolve_block_id(ctx, args, opts, exec_fn, rex_bin, session_id)
-  local getenv = opts.getenv or os.getenv
-  local explicit = (type(args) == "table" and trim(args.block_id)) or ""
+local function resolve_block_id(run)
+  local getenv = run.opts.getenv or os.getenv
+  local explicit = (type(run.args) == "table" and trim(run.args.block_id)) or ""
   if explicit ~= "" then return explicit end
 
-  local ctx_id = (type(ctx) == "table" and trim(ctx.block_id)) or ""
+  local ctx_id = (type(run.ctx) == "table" and trim(run.ctx.block_id)) or ""
   if ctx_id ~= "" then return ctx_id end
 
   local env_id = trim(getenv("REX_BLOCK"))
@@ -365,7 +367,7 @@ local function resolve_block_id(ctx, args, opts, exec_fn, rex_bin, session_id)
     error("termcast-browser: not running inside a Rex terminal (set REX_BLOCK or trigger from a Rex pane).", 0)
   end
 
-  local blocks = list_blocks(exec_fn, rex_bin, session_id)
+  local blocks = list_blocks(run)
   if blocks ~= nil then
     for _, block in ipairs(blocks) do
       if block.creator_name == TERMINAL and block.placement == "placed" and trim(block.block_id) ~= "" then
@@ -376,23 +378,27 @@ local function resolve_block_id(ctx, args, opts, exec_fn, rex_bin, session_id)
   error("termcast-browser: no active Rex terminal pane found.", 0)
 end
 
-local function fetch_process_info(block_id, session_id, opts, exec_fn, rex_bin)
-  if not opts.use_cli
+local function fetch_process_info(run)
+  if not run.opts.use_cli
     and type(rex) == "table"
     and type(rex.block) == "table"
     and type(rex.block.call) == "function"
   then
-    local call_args = { block_id = block_id }
-    if session_id ~= nil and session_id ~= "" then
-      call_args.session_id = session_id
+    local call_args = { block_id = run.block_id }
+    if run.session_id ~= "" then
+      call_args.session_id = run.session_id
     end
     local ok, info = pcall(rex.block.call, TERMINAL, "process", call_args)
     if ok and type(info) == "table" then return info end
   end
-  if session_id ~= nil and session_id ~= "" then
-    return rex_cli_json(exec_fn, rex_bin, "block", "call", "process", "--session", session_id, "--block", block_id)
+  local cli_args = { "block", "call", "process" }
+  if run.session_id ~= "" then
+    cli_args[#cli_args + 1] = "--session"
+    cli_args[#cli_args + 1] = run.session_id
   end
-  return rex_cli_json(exec_fn, rex_bin, "block", "call", "process", "--block", block_id)
+  cli_args[#cli_args + 1] = "--block"
+  cli_args[#cli_args + 1] = run.block_id
+  return rex_cli_json(run, cli_args)
 end
 
 local function endpoint_to_ssh_host(host_detail)
@@ -428,20 +434,20 @@ function M.resolve_remote_host(block_host_id, server_label, hosts_payload)
   return nil
 end
 
-local function resolve_remote_rex_host(ctx, block_id, session_id, exec_fn, rex_bin)
-  local server_label = (type(ctx) == "table" and trim(ctx.server)) or ""
+local function resolve_remote_rex_host(run)
+  local server_label = (type(run.ctx) == "table" and trim(run.ctx.server)) or ""
   local block_host_id = ""
-  local blocks = list_blocks(exec_fn, rex_bin, session_id)
+  local blocks = list_blocks(run)
   if blocks ~= nil then
     for _, block in ipairs(blocks) do
-      if block.block_id == block_id then
+      if block.block_id == run.block_id then
         block_host_id = trim(block.host_id)
         break
       end
     end
   end
   if block_host_id == "" and server_label == "" then return nil end
-  local hosts = rex_cli_json(exec_fn, rex_bin, "hosts", "--json")
+  local hosts = rex_cli_json(run, { "hosts", "--json" })
   return M.resolve_remote_host(block_host_id, server_label, hosts)
 end
 
@@ -460,67 +466,73 @@ local function prompt_for_host()
   return text, true
 end
 
-function M.open(ctx, args, opts)
+local function build_run_context(ctx, args, opts)
   ctx = ctx or {}
   args = args or {}
   opts = opts or {}
-
-  local exec_fn = opts.exec or default_exec
   local rex_bin = trim(opts.rex_bin)
   if rex_bin == "" then rex_bin = DEFAULT_REX_BIN end
+  local run = {
+    ctx = ctx,
+    args = args,
+    opts = opts,
+    exec_fn = opts.exec or default_exec,
+    rex_bin = rex_bin,
+    session_id = resolve_session_id(ctx, args, opts),
+  }
+  run.block_id = resolve_block_id(run)
+  return run
+end
 
-  local session_id = resolve_session_id(ctx, args, opts)
-  local block_id = resolve_block_id(ctx, args, opts, exec_fn, rex_bin, session_id)
+local function resolve_target_host(run)
+  local host = trim(run.args.host)
+  if host ~= "" then return host, false end
 
-  local host = trim(args.host)
-  if host == "" then
-    local proc_info = fetch_process_info(block_id, session_id, opts, exec_fn, rex_bin)
-    local read_fn = opts.read_cmdline or function(pid) return default_read_cmdline(pid, exec_fn) end
-    host = M.extract_ssh_destination(proc_info, read_fn) or ""
-  end
-  if host == "" then
-    host = resolve_remote_rex_host(ctx, block_id, session_id, exec_fn, rex_bin) or ""
-  end
-  if host == "" and opts.prompt_on_missing == true then
+  local proc_info = fetch_process_info(run)
+  local read_fn = run.opts.read_cmdline or function(pid) return default_read_cmdline(pid, run.exec_fn) end
+  host = M.extract_ssh_destination(proc_info, read_fn) or ""
+  if host ~= "" then return host, false end
+
+  host = resolve_remote_rex_host(run) or ""
+  if host ~= "" then return host, false end
+
+  if run.opts.prompt_on_missing == true then
     local prompted, handled = prompt_for_host()
     if handled then
-      if prompted == nil then return nil end
-      host = prompted
+      return prompted, prompted == nil
     end
   end
-  if host == "" then
-    error(
-      "termcast-browser: no active SSH host detected in Rex pane "
-        .. block_id
-        .. ". Connect with `ssh <host>` first or invoke with host=<ssh-host>.",
-      0
-    )
-  end
+  error(
+    "termcast-browser: no active SSH host detected in Rex pane "
+      .. run.block_id
+      .. ". Connect with `ssh <host>` first or invoke with host=<ssh-host>.",
+    0
+  )
+end
+
+function M.open(ctx, args, opts)
+  local run = build_run_context(ctx, args, opts)
+  local host, canceled = resolve_target_host(run)
+  if canceled then return nil end
 
   local split_argv = M.build_split_command({
-    rex_bin = rex_bin,
-    session_id = session_id,
-    block_id = block_id,
+    rex_bin = run.rex_bin,
+    session_id = run.session_id,
+    block_id = run.block_id,
     host = host,
-    ratio = opts.ratio,
-    bin = opts.bin,
-    attach_args = opts.attach_args,
-    label = opts.label,
-    focus = opts.focus,
+    ratio = run.opts.ratio,
+    bin = run.opts.bin,
+    attach_args = run.opts.attach_args,
+    label = run.opts.label,
+    focus = run.opts.focus,
   })
-
-  local res = exec_fn(split_argv, { timeout = 15 })
+  local res = run.exec_fn(split_argv, { timeout = 15 })
   if type(res) ~= "table" or not res.ok then
     local why = type(res) == "table" and trim(res.stderr) or "rex split failed"
     if why == "" then why = "rex split exited with code " .. tostring(type(res) == "table" and res.code or "?") end
     error("termcast-browser: couldn't open right split for " .. host .. ": " .. why, 0)
   end
-
-  return {
-    block_id = block_id,
-    host = host,
-    argv = split_argv,
-  }
+  return { block_id = run.block_id, host = host, argv = split_argv }
 end
 
 function M.setup(opts)

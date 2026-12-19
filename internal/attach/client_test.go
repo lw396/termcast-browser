@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"image"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -38,11 +39,11 @@ func TestAttachEndToEndWithSSHBinSeam(t *testing.T) {
 	startTestDaemon(t, ctx, env.sockPath)
 
 	client1 := env.connectClient(t, ctx, media.CodecH264)
-	assertInitialStateAndVideo(t, ctx, client1, "page-1", "h264", 1)
-	assertMouseEcho(t, ctx, client1, 120, 80)
+	assertInitialStateAndVideo(t, ctx, client1, initialExpect{pageID: "page-1", codec: "h264", seq: 1})
+	assertMouseEcho(t, ctx, client1, protocol.MouseEvent{X: 120, Y: 80})
 
 	client2 := env.connectClient(t, ctx, media.CodecVP8)
-	assertInitialStateAndVideo(t, ctx, client2, "page-2", "vp8", 2)
+	assertInitialStateAndVideo(t, ctx, client2, initialExpect{pageID: "page-2", codec: "vp8", seq: 2})
 	assertClientPreempted(t, ctx, client1)
 	_ = client1.Close()
 
@@ -51,7 +52,7 @@ func TestAttachEndToEndWithSSHBinSeam(t *testing.T) {
 	}
 
 	client3 := env.connectClient(t, ctx, media.CodecH264)
-	assertInitialStateAndVideo(t, ctx, client3, "page-3", "h264", 3)
+	assertInitialStateAndVideo(t, ctx, client3, initialExpect{pageID: "page-3", codec: "h264", seq: 3})
 }
 
 func TestAttachAutostartsRemoteHostDaemon(t *testing.T) {
@@ -201,45 +202,28 @@ func startSolidBlueVideoDaemon(t *testing.T, ctx context.Context, sockPath strin
 
 func streamSolidBlueFrames(ctx context.Context, vs *serve.ViewingSession) error {
 	enc, err := media.NewFFmpegEncoder(media.EncoderConfig{
-		Codec:  media.Codec(vs.ServerHello.Codec),
-		Width:  64,
-		Height: 48,
-		FPS:    15,
+		Codec: media.Codec(vs.ServerHello.Codec), Width: 64, Height: 48, FPS: 15,
 	})
 	if err != nil {
 		return err
 	}
 	defer enc.Close()
 
-	rgba := make([]byte, 64*48*4)
-	for i := 0; i < len(rgba); i += 4 {
-		rgba[i] = 20
-		rgba[i+1] = 50
-		rgba[i+2] = 230
-		rgba[i+3] = 255
-	}
-
+	rgba := makeSolidBlueRGBA(64, 48)
 	ticker := time.NewTicker(40 * time.Millisecond)
 	defer ticker.Stop()
 
 	for seq := range 100 {
 		pkt, err := enc.Encode(&media.Frame{
-			Width:     64,
-			Height:    48,
-			Stride:    64 * 4,
-			Format:    media.PixelFormatRGBA,
-			Data:      rgba,
-			Timestamp: time.Duration(seq) * 40 * time.Millisecond,
+			Width: 64, Height: 48, Stride: 64 * 4, Format: media.PixelFormatRGBA,
+			Data: rgba, Timestamp: time.Duration(seq) * 40 * time.Millisecond,
 		})
 		if err != nil {
 			return err
 		}
 		if pkt != nil {
 			if err := vs.Session.SendVideo(ctx, transport.VideoPacket{
-				Codec:     string(pkt.Codec),
-				Data:      pkt.Data,
-				Timestamp: pkt.Timestamp,
-				KeyFrame:  pkt.KeyFrame,
+				Codec: string(pkt.Codec), Data: pkt.Data, Timestamp: pkt.Timestamp, KeyFrame: pkt.KeyFrame,
 			}); err != nil {
 				return err
 			}
@@ -253,6 +237,14 @@ func streamSolidBlueFrames(ctx context.Context, vs *serve.ViewingSession) error 
 	return nil
 }
 
+func makeSolidBlueRGBA(width, height int) []byte {
+	rgba := make([]byte, width*height*4)
+	for i := 0; i < len(rgba); i += 4 {
+		rgba[i], rgba[i+1], rgba[i+2], rgba[i+3] = 20, 50, 230, 255
+	}
+	return rgba
+}
+
 func driveVirtualSHMTerminalForBlueFrame(t *testing.T, out io.Reader, in io.Writer) string {
 	t.Helper()
 	var buf bytes.Buffer
@@ -262,45 +254,8 @@ func driveVirtualSHMTerminalForBlueFrame(t *testing.T, out io.Reader, in io.Writ
 		n, err := out.Read(tmp)
 		if n > 0 {
 			buf.Write(tmp[:n])
-			for {
-				s := buf.String()
-				_, after, ok := strings.Cut(s, "\x1b_G")
-				if !ok {
-					break
-				}
-				body, tail, ok := strings.Cut(after, "\x1b\\")
-				if !ok {
-					break
-				}
-				buf.Reset()
-				buf.WriteString(tail)
-
-				ctrl, payload, _ := strings.Cut(body, ";")
-				params := make(map[string]string)
-				for kv := range strings.SplitSeq(ctrl, ",") {
-					if k, v, found := strings.Cut(kv, "="); found {
-						params[k] = v
-					}
-				}
-				if params["a"] == "q" && params["t"] == "s" {
-					_, _ = io.WriteString(in, "\x1b_Gi="+params["i"]+";OK\x1b\\")
-					continue
-				}
-				if params["a"] == "T" && params["t"] == "s" {
-					nameBytes, decErr := base64.StdEncoding.DecodeString(payload)
-					if decErr != nil {
-						t.Fatalf("decode shm name: %v", decErr)
-					}
-					shmName := string(nameBytes)
-					shmPath := filepath.Join("/dev/shm", strings.TrimPrefix(shmName, "/"))
-					rgba, readErr := os.ReadFile(shmPath)
-					if readErr != nil {
-						t.Fatalf("ReadFile(%s) error = %v", shmPath, readErr)
-					}
-					if len(rgba) >= 4 && rgba[0] < 80 && rgba[1] < 110 && rgba[2] > 170 {
-						return shmName
-					}
-				}
+			if shmName := consumeSHMSequences(t, &buf, in); shmName != "" {
+				return shmName
 			}
 		}
 		if err != nil {
@@ -308,6 +263,62 @@ func driveVirtualSHMTerminalForBlueFrame(t *testing.T, out io.Reader, in io.Writ
 		}
 	}
 	t.Fatal("timed out waiting for t=s blue frame from attach")
+	return ""
+}
+
+func consumeSHMSequences(t *testing.T, buf *bytes.Buffer, in io.Writer) string {
+	t.Helper()
+	for {
+		_, after, ok := strings.Cut(buf.String(), "\x1b_G")
+		if !ok {
+			return ""
+		}
+		body, tail, ok := strings.Cut(after, "\x1b\\")
+		if !ok {
+			return ""
+		}
+		buf.Reset()
+		buf.WriteString(tail)
+
+		ctrl, payload, _ := strings.Cut(body, ";")
+		params := parseKittyParams(ctrl)
+		if params["a"] == "q" && params["t"] == "s" {
+			_, _ = io.WriteString(in, "\x1b_Gi="+params["i"]+";OK\x1b\\")
+			continue
+		}
+		if params["a"] == "T" && params["t"] == "s" {
+			if shmName := readBlueSHMName(t, payload); shmName != "" {
+				return shmName
+			}
+		}
+	}
+}
+
+func parseKittyParams(ctrl string) map[string]string {
+	params := make(map[string]string)
+	for kv := range strings.SplitSeq(ctrl, ",") {
+		if k, v, found := strings.Cut(kv, "="); found {
+			params[k] = v
+		}
+	}
+	return params
+}
+
+func readBlueSHMName(t *testing.T, payload string) string {
+	t.Helper()
+	nameBytes, err := base64.StdEncoding.DecodeString(payload)
+	if err != nil {
+		t.Fatalf("decode shm name: %v", err)
+	}
+	shmName := string(nameBytes)
+	shmPath := filepath.Join("/dev/shm", strings.TrimPrefix(shmName, "/"))
+	rgba, err := os.ReadFile(shmPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s) error = %v", shmPath, err)
+	}
+	if len(rgba) >= 4 && rgba[0] < 80 && rgba[1] < 110 && rgba[2] > 170 {
+		return shmName
+	}
 	return ""
 }
 
@@ -541,34 +552,40 @@ func serveTestSession(ctx context.Context, vs *serve.ViewingSession, num int) er
 	}
 }
 
-func assertInitialStateAndVideo(t *testing.T, ctx context.Context, client *attach.Client, pageID, codec string, seq byte) {
+type initialExpect struct {
+	pageID string
+	codec  string
+	seq    byte
+}
+
+func assertInitialStateAndVideo(t *testing.T, ctx context.Context, client *attach.Client, want initialExpect) {
 	t.Helper()
 	state, err := client.Session().RecvControl(ctx)
-	if err != nil || state.WorkspaceState == nil || state.WorkspaceState.FocusedPageID != pageID {
-		t.Fatalf("WorkspaceState = %+v, err = %v, want %q", state, err, pageID)
+	if err != nil || state.WorkspaceState == nil || state.WorkspaceState.FocusedPageID != want.pageID {
+		t.Fatalf("WorkspaceState = %+v, err = %v, want %q", state, err, want.pageID)
 	}
 
 	pkt, err := client.Session().RecvVideo(ctx)
 	if err != nil {
 		t.Fatalf("RecvVideo() error = %v", err)
 	}
-	wantData := []byte{0x00, 0x00, 0x00, 0x01, seq}
-	if pkt.Codec != codec || !pkt.KeyFrame || !bytes.Equal(pkt.Data, wantData) {
-		t.Fatalf("VideoPacket = %+v, want codec=%s data=%x", pkt, codec, wantData)
+	wantData := []byte{0x00, 0x00, 0x00, 0x01, want.seq}
+	if pkt.Codec != want.codec || !pkt.KeyFrame || !bytes.Equal(pkt.Data, wantData) {
+		t.Fatalf("VideoPacket = %+v, want codec=%s data=%x", pkt, want.codec, wantData)
 	}
 }
 
-func assertMouseEcho(t *testing.T, ctx context.Context, client *attach.Client, x, y float64) {
+func assertMouseEcho(t *testing.T, ctx context.Context, client *attach.Client, pos protocol.MouseEvent) {
 	t.Helper()
 	msg := protocol.ControlMessage{
 		Type:  protocol.MessageTypeMouse,
-		Mouse: &protocol.MouseEvent{Action: protocol.MouseDown, Button: protocol.MouseButtonLeft, X: x, Y: y},
+		Mouse: &protocol.MouseEvent{Action: protocol.MouseDown, Button: protocol.MouseButtonLeft, X: pos.X, Y: pos.Y},
 	}
 	if err := client.Session().SendControl(ctx, msg); err != nil {
 		t.Fatalf("SendControl() error = %v", err)
 	}
 	echo, err := client.Session().RecvControl(ctx)
-	if err != nil || echo.Mouse == nil || echo.Mouse.X != x || echo.Mouse.Y != y {
+	if err != nil || echo.Mouse == nil || echo.Mouse.X != pos.X || echo.Mouse.Y != pos.Y {
 		t.Fatalf("echoed control = %+v, err = %v", echo, err)
 	}
 }
@@ -612,6 +629,42 @@ exec "$@"
 	return helperPath
 }
 
+type runningAttachClient struct {
+	inW     *io.PipeWriter
+	out     *syncBuffer
+	winSrc  *fakeWinSizeSource
+	runDone <-chan error
+}
+
+func startRunningAttachClient(t *testing.T, ctx context.Context, env attachTestEnv, initialWS term.WinSize) runningAttachClient {
+	t.Helper()
+	inR, inW := io.Pipe()
+	t.Cleanup(func() { _ = inW.Close(); _ = inR.Close() })
+	out := &syncBuffer{}
+	winSrc := newFakeWinSizeSource(initialWS)
+	client := attach.NewClient(attach.Config{
+		Host: "local-test-host", SSHBin: env.sshHelper, RemoteBin: env.binPath,
+		SocketPath: env.sockPath, Codec: media.CodecVP8, Stdin: inR, Stdout: out, WinSize: winSrc,
+	})
+	t.Cleanup(func() { _ = client.Close() })
+
+	runDone := make(chan error, 1)
+	go func() { runDone <- client.Run(ctx) }()
+	return runningAttachClient{inW: inW, out: out, winSrc: winSrc, runDone: runDone}
+}
+
+func waitForRunExit(t *testing.T, runDone <-chan error, label string) {
+	t.Helper()
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("client.Run() after %s returned %v, want nil", label, err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for client.Run() to exit after %s", label)
+	}
+}
+
 func TestAttachInteractiveInputDynamicResizeAndCtrlBackslashExit(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping real Chrome + ffmpeg interactive attach test in short mode")
@@ -624,61 +677,27 @@ func TestAttachInteractiveInputDynamicResizeAndCtrlBackslashExit(t *testing.T) {
 	env := newAttachTestEnv(t, ctx)
 	startBrowserDaemonForAttach(t, ctx, env.sockPath, page.url)
 
-	inR, inW := io.Pipe()
-	t.Cleanup(func() {
-		_ = inW.Close()
-		_ = inR.Close()
-	})
-	out := &syncBuffer{}
-	winSrc := newFakeWinSizeSource(term.WinSize{Cols: 80, Rows: 24, WidthPx: 480, HeightPx: 320})
+	rc := startRunningAttachClient(t, ctx, env, term.WinSize{Cols: 80, Rows: 24, WidthPx: 480, HeightPx: 320})
+	page.waitFor(t, 10*time.Second, func(s attachPageState) bool { return s.width == 480 && s.height == 294 })
+	waitForKittyFrameSize(t, rc.out, image.Pt(480, 294))
 
-	client := attach.NewClient(attach.Config{
-		Host:       "local-test-host",
-		SSHBin:     env.sshHelper,
-		RemoteBin:  env.binPath,
-		SocketPath: env.sockPath,
-		Codec:      media.CodecVP8,
-		Stdin:      inR,
-		Stdout:     out,
-		WinSize:    winSrc,
-	})
-	t.Cleanup(func() { _ = client.Close() })
-
-	runDone := make(chan error, 1)
-	go func() { runDone <- client.Run(ctx) }()
-
-	page.waitFor(t, 10*time.Second, func(s attachPageState) bool {
-		return s.width == 480 && s.height == 294
-	})
-	waitForKittyFrameSize(t, out, 480, 294)
-
-	// Click button at cell (10, 4) -> canvas row 2 -> px (57, 20), then type "hi", Ctrl+C, and Esc.
-	if _, err := io.WriteString(inW, "\x1b[<0;10;4M\x1b[<0;10;4m\x1b[104u\x1b[105u\x1b[99;5u\x1b[27u"); err != nil {
+	if _, err := io.WriteString(rc.inW, "\x1b[<0;10;4M\x1b[<0;10;4m\x1b[104u\x1b[105u\x1b[99;5u\x1b[27u"); err != nil {
 		t.Fatalf("write input error = %v", err)
 	}
 	page.waitFor(t, 5*time.Second, func(s attachPageState) bool {
 		return s.clicks >= 1 && s.text == "hi" && s.ctrlC && s.escaped
 	})
 
-	winSrc.push(term.WinSize{Cols: 60, Rows: 20, WidthPx: 600, HeightPx: 400})
-	page.waitFor(t, 5*time.Second, func(s attachPageState) bool {
-		return s.width == 600 && s.height == 360
-	})
-	waitForKittyFrameSize(t, out, 600, 360)
+	rc.winSrc.push(term.WinSize{Cols: 60, Rows: 20, WidthPx: 600, HeightPx: 400})
+	page.waitFor(t, 5*time.Second, func(s attachPageState) bool { return s.width == 600 && s.height == 360 })
+	waitForKittyFrameSize(t, rc.out, image.Pt(600, 360))
 
-	if _, err := io.WriteString(inW, "\x1b[92;5u"); err != nil {
+	if _, err := io.WriteString(rc.inW, "\x1b[92;5u"); err != nil {
 		t.Fatalf("write Ctrl+\\ error = %v", err)
 	}
-	select {
-	case err := <-runDone:
-		if err != nil {
-			t.Fatalf("client.Run() after Ctrl+\\ returned %v, want nil", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for client.Run() to exit after Ctrl+\\")
-	}
+	waitForRunExit(t, rc.runDone, "Ctrl+\\")
 
-	rendered := out.String()
+	rendered := rc.out.String()
 	for _, want := range []string{"\x1b[?1049h", "\x1b[>31u", "\x1b[?1006h", "\x1b[?1049l", "\x1b[<u", "\x1b[?1006l"} {
 		if !strings.Contains(rendered, want) {
 			t.Fatalf("terminal output missing %q", want)
@@ -732,18 +751,18 @@ func (f *fakeWinSizeSource) push(ws term.WinSize) {
 	f.ch <- ws
 }
 
-func waitForKittyFrameSize(t *testing.T, out *syncBuffer, wantW, wantH int) {
+func waitForKittyFrameSize(t *testing.T, out *syncBuffer, want image.Point) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		for _, f := range decodeAllKittyFrames(out.String()) {
-			if f.width == wantW && f.height == wantH {
+			if f.width == want.X && f.height == want.Y {
 				return
 			}
 		}
 		time.Sleep(40 * time.Millisecond)
 	}
-	t.Fatalf("timed out waiting for Kitty frame %dx%d", wantW, wantH)
+	t.Fatalf("timed out waiting for Kitty frame %dx%d", want.X, want.Y)
 }
 
 type attachPageState struct {
@@ -761,6 +780,35 @@ type attachInteractivePage struct {
 	mu  sync.Mutex
 	cur attachPageState
 }
+
+const attachInteractiveHTML = `<!doctype html>
+<html>
+<body style="margin:0;background:#1080c0;">
+<button id="btn" style="position:fixed;left:0;top:0;width:240px;height:140px;">Click</button>
+<input id="box" style="position:fixed;left:0;top:160px;width:240px;height:40px;" />
+<script>
+let clicks = 0, ctrlc = 0, esc = 0, ctrlbs = 0;
+const box = document.getElementById('box');
+function report() {
+  const p = new URLSearchParams({
+    clicks: String(clicks), text: box.value, ctrlc: String(ctrlc),
+    esc: String(esc), ctrlbs: String(ctrlbs),
+    w: String(window.innerWidth), h: String(window.innerHeight),
+  });
+  fetch('/report?' + p.toString());
+}
+document.getElementById('btn').addEventListener('click', () => { clicks++; box.focus(); report(); });
+box.addEventListener('input', report);
+window.addEventListener('keydown', (e) => {
+  if (e.ctrlKey && e.key.toLowerCase() === 'c') { ctrlc = 1; report(); }
+  if (e.key === 'Escape') { esc = 1; report(); }
+  if (e.ctrlKey && e.key === '\\') { ctrlbs = 1; report(); }
+});
+window.addEventListener('resize', report);
+window.addEventListener('load', report);
+</script>
+</body>
+</html>`
 
 func newAttachInteractivePage(t *testing.T) *attachInteractivePage {
 	t.Helper()
@@ -781,38 +829,7 @@ func newAttachInteractivePage(t *testing.T) *attachInteractivePage {
 			return
 		}
 		w.Header().Set("Content-Type", "text/html")
-		_, _ = w.Write([]byte(`<!doctype html>
-<html>
-<body style="margin:0;background:#1080c0;">
-<button id="btn" style="position:fixed;left:0;top:0;width:240px;height:140px;">Click</button>
-<input id="box" style="position:fixed;left:0;top:160px;width:240px;height:40px;" />
-<script>
-let clicks = 0, ctrlc = 0, esc = 0, ctrlbs = 0;
-const box = document.getElementById('box');
-function report() {
-  const p = new URLSearchParams({
-    clicks: String(clicks),
-    text: box.value,
-    ctrlc: String(ctrlc),
-    esc: String(esc),
-    ctrlbs: String(ctrlbs),
-    w: String(window.innerWidth),
-    h: String(window.innerHeight),
-  });
-  fetch('/report?' + p.toString());
-}
-document.getElementById('btn').addEventListener('click', () => { clicks++; box.focus(); report(); });
-box.addEventListener('input', report);
-window.addEventListener('keydown', (e) => {
-  if (e.ctrlKey && e.key.toLowerCase() === 'c') { ctrlc = 1; report(); }
-  if (e.key === 'Escape') { esc = 1; report(); }
-  if (e.ctrlKey && e.key === '\\') { ctrlbs = 1; report(); }
-});
-window.addEventListener('resize', report);
-window.addEventListener('load', report);
-</script>
-</body>
-</html>`))
+		_, _ = w.Write([]byte(attachInteractiveHTML))
 	}))
 	t.Cleanup(srv.Close)
 	page.url = srv.URL
@@ -851,22 +868,12 @@ func TestAttachOpensTerminalBeforeProbeAndForwardsPrefetchedInput(t *testing.T) 
 
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
-	t.Cleanup(func() {
-		_ = inW.Close()
-		_ = inR.Close()
-		_ = outW.Close()
-		_ = outR.Close()
-	})
+	t.Cleanup(func() { _ = inW.Close(); _ = inR.Close(); _ = outW.Close(); _ = outR.Close() })
 
 	runCtx, runCancel := context.WithCancel(ctx)
 	client := attach.NewClient(attach.Config{
-		Host:       "local-test-host",
-		SSHBin:     env.sshHelper,
-		RemoteBin:  env.binPath,
-		SocketPath: env.sockPath,
-		Codec:      media.CodecVP8,
-		Stdin:      inR,
-		Stdout:     outW,
+		Host: "local-test-host", SSHBin: env.sshHelper, RemoteBin: env.binPath,
+		SocketPath: env.sockPath, Codec: media.CodecVP8, Stdin: inR, Stdout: outW,
 	})
 	t.Cleanup(func() { _ = client.Close() })
 
@@ -884,7 +891,6 @@ func TestAttachOpensTerminalBeforeProbeAndForwardsPrefetchedInput(t *testing.T) 
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for prefetched keystroke to be forwarded")
 	}
-
 	runCancel()
 	if err := <-runDone; err != nil {
 		t.Fatalf("client.Run() shutdown error = %v", err)
@@ -975,14 +981,35 @@ func TestAttachTopBarAddressNavigationMultiTabAndHistory(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 35*time.Second)
 	defer cancel()
 
-	var redClicks int
-	var redMu sync.Mutex
+	srv, getRedClicks := newTopBarColorServer(t)
+	env := newAttachTestEnv(t, ctx)
+	startBrowserDaemonForAttach(t, ctx, env.sockPath, srv.URL+"/red")
+	rc := startRunningAttachClient(t, ctx, env, term.WinSize{Cols: 80, Rows: 24, WidthPx: 480, HeightPx: 320})
+
+	waitForOutputContains(t, rc.out, "\x1b[1;1H", "\x1b[2;1H", "\x1b[3;1H", "Red Page")
+	waitForKittyCenterColor(t, rc.out, isRedRGB)
+
+	_, _ = io.WriteString(rc.inW, "\x1b[<0;2;1M\x1b[<0;2;1m\x1b[<0;20;2M\x1b[<0;20;2m\x1b[27u")
+	time.Sleep(150 * time.Millisecond)
+	if leaked := getRedClicks(); leaked != 0 {
+		t.Fatalf("top bar clicks leaked to underlying webpage: clicks = %d", leaked)
+	}
+
+	exerciseTopBarNavAndTabs(t, rc, srv.URL)
+	_, _ = io.WriteString(rc.inW, "\x1b[108;6u\x1b[92;5u")
+	waitForRunExit(t, rc.runDone, "Ctrl+\\ in address bar")
+}
+
+func newTopBarColorServer(t *testing.T) (*httptest.Server, func() int) {
+	t.Helper()
+	var mu sync.Mutex
+	var clicks int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/clicked":
-			redMu.Lock()
-			redClicks++
-			redMu.Unlock()
+			mu.Lock()
+			clicks++
+			mu.Unlock()
 			w.WriteHeader(http.StatusNoContent)
 		case "/green":
 			w.Header().Set("Content-Type", "text/html")
@@ -995,93 +1022,38 @@ func TestAttachTopBarAddressNavigationMultiTabAndHistory(t *testing.T) {
 			_, _ = w.Write([]byte(`<!doctype html><html><head><title>Red Page</title></head><body style="margin:0;background:#e02020;"><button id="b" style="position:fixed;left:0;top:0;width:300px;height:140px;opacity:0;" onclick="fetch('/clicked')">btn</button></body></html>`))
 		}
 	}))
-	defer srv.Close()
-
-	env := newAttachTestEnv(t, ctx)
-	startBrowserDaemonForAttach(t, ctx, env.sockPath, srv.URL+"/red")
-
-	inR, inW := io.Pipe()
-	t.Cleanup(func() {
-		_ = inW.Close()
-		_ = inR.Close()
-	})
-	out := &syncBuffer{}
-	winSrc := newFakeWinSizeSource(term.WinSize{Cols: 80, Rows: 24, WidthPx: 480, HeightPx: 320})
-
-	client := attach.NewClient(attach.Config{
-		Host:       "local-test-host",
-		SSHBin:     env.sshHelper,
-		RemoteBin:  env.binPath,
-		SocketPath: env.sockPath,
-		Codec:      media.CodecVP8,
-		Stdin:      inR,
-		Stdout:     out,
-		WinSize:    winSrc,
-	})
-	t.Cleanup(func() { _ = client.Close() })
-
-	runDone := make(chan error, 1)
-	go func() { runDone <- client.Run(ctx) }()
-
-	waitForOutputContains(t, out, "\x1b[1;1H", "\x1b[2;1H", "\x1b[3;1H", "Red Page")
-	waitForKittyCenterColor(t, out, func(r, g, b byte) bool {
-		return r > 170 && g < 80 && b < 80
-	})
-
-	// Click top bar row 1 & row 2 (address bar), then cancel with Esc: must NOT click webpage button.
-	_, _ = io.WriteString(inW, "\x1b[<0;2;1M\x1b[<0;2;1m\x1b[<0;20;2M\x1b[<0;20;2m\x1b[27u")
-	time.Sleep(150 * time.Millisecond)
-	redMu.Lock()
-	leakedClicks := redClicks
-	redMu.Unlock()
-	if leakedClicks != 0 {
-		t.Fatalf("top bar clicks leaked to underlying webpage: clicks = %d", leakedClicks)
+	t.Cleanup(srv.Close)
+	return srv, func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return clicks
 	}
+}
 
-	// Ctrl+Shift+L -> type /green URL -> Enter.
-	_, _ = io.WriteString(inW, "\x1b[108;6u"+srv.URL+"/green\r")
-	waitForOutputContains(t, out, "Green Page")
-	waitForKittyCenterColor(t, out, func(r, g, b byte) bool {
-		return r < 80 && g > 150 && b < 100
-	})
+func isRedRGB(r, g, b byte) bool   { return r > 170 && g < 80 && b < 80 }
+func isGreenRGB(r, g, b byte) bool { return r < 80 && g > 150 && b < 100 }
+func isBlueRGB(r, g, b byte) bool  { return r < 80 && g < 110 && b > 170 }
 
-	// Click Back button (col 2, row 2).
-	_, _ = io.WriteString(inW, "\x1b[<0;2;2M\x1b[<0;2;2m")
-	waitForKittyCenterColor(t, out, func(r, g, b byte) bool {
-		return r > 170 && g < 80 && b < 80
-	})
+func exerciseTopBarNavAndTabs(t *testing.T, rc runningAttachClient, baseURL string) {
+	t.Helper()
+	_, _ = io.WriteString(rc.inW, "\x1b[108;6u"+baseURL+"/green\r")
+	waitForOutputContains(t, rc.out, "Green Page")
+	waitForKittyCenterColor(t, rc.out, isGreenRGB)
 
-	// Click Forward button (col 6, row 2).
-	_, _ = io.WriteString(inW, "\x1b[<0;6;2M\x1b[<0;6;2m")
-	waitForKittyCenterColor(t, out, func(r, g, b byte) bool {
-		return r < 80 && g > 150 && b < 100
-	})
+	_, _ = io.WriteString(rc.inW, "\x1b[<0;2;2M\x1b[<0;2;2m")
+	waitForKittyCenterColor(t, rc.out, isRedRGB)
 
-	// Ctrl+Shift+T (new tab), then Ctrl+Shift+L -> /blue -> Enter.
-	_, _ = io.WriteString(inW, "\x1b[116;6u")
-	waitForOutputContains(t, out, "about:blank")
-	_, _ = io.WriteString(inW, "\x1b[108;6u"+srv.URL+"/blue\r")
-	waitForOutputContains(t, out, "Blue Page")
-	waitForKittyCenterColor(t, out, func(r, g, b byte) bool {
-		return r < 80 && g < 110 && b > 170
-	})
+	_, _ = io.WriteString(rc.inW, "\x1b[<0;6;2M\x1b[<0;6;2m")
+	waitForKittyCenterColor(t, rc.out, isGreenRGB)
 
-	// Ctrl+Tab switches back to green tab.
-	_, _ = io.WriteString(inW, "\x1b[9;5u")
-	waitForKittyCenterColor(t, out, func(r, g, b byte) bool {
-		return r < 80 && g > 150 && b < 100
-	})
+	_, _ = io.WriteString(rc.inW, "\x1b[116;6u")
+	waitForOutputContains(t, rc.out, "about:blank")
+	_, _ = io.WriteString(rc.inW, "\x1b[108;6u"+baseURL+"/blue\r")
+	waitForOutputContains(t, rc.out, "Blue Page")
+	waitForKittyCenterColor(t, rc.out, isBlueRGB)
 
-	// Enter address bar focus and press Ctrl+\ -> must still exit cleanly!
-	_, _ = io.WriteString(inW, "\x1b[108;6u\x1b[92;5u")
-	select {
-	case err := <-runDone:
-		if err != nil {
-			t.Fatalf("client.Run() after Ctrl+\\ in address bar returned %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for client.Run() to exit after Ctrl+\\")
-	}
+	_, _ = io.WriteString(rc.inW, "\x1b[9;5u")
+	waitForKittyCenterColor(t, rc.out, isGreenRGB)
 }
 
 func waitForOutputContains(t *testing.T, out *syncBuffer, wants ...string) {
@@ -1123,6 +1095,11 @@ func waitForKittyCenterColor(t *testing.T, out *syncBuffer, match func(r, g, b b
 	t.Fatalf("timed out waiting for latest Kitty frame to match expected color")
 }
 
+type fakeAgentChans struct {
+	mouse    chan protocol.MouseEvent
+	takeover chan protocol.TakeoverEvent
+}
+
 func TestAttachAgentSpaceAspectFitLetterboxClickAndTakeoverPause(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping subprocess build test in short mode")
@@ -1131,14 +1108,33 @@ func TestAttachAgentSpaceAspectFitLetterboxClickAndTakeoverPause(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 
-	gotMouse := make(chan protocol.MouseEvent, 4)
-	gotTakeover := make(chan protocol.TakeoverEvent, 4)
+	chans := fakeAgentChans{
+		mouse:    make(chan protocol.MouseEvent, 4),
+		takeover: make(chan protocol.TakeoverEvent, 4),
+	}
 	env := newAttachTestEnv(t, ctx)
+	startFakeAgentSpaceDaemon(t, ctx, env.sockPath, chans)
 
+	runCtx, runCancel := context.WithCancel(ctx)
+	rc := startRunningAttachClient(t, runCtx, env, term.WinSize{Cols: 60, Rows: 20, WidthPx: 600, HeightPx: 400})
+
+	waitForOutputContains(t, rc.out, "[agent]", "[agent:LIVE]")
+	waitForLetterboxedBlueFrame(t, rc.out, image.Pt(600, 360))
+	assertAgentLetterboxAndPillarboxClicks(t, rc, chans.mouse)
+	assertAgentTakeoverToggleAndResume(t, rc, chans.takeover)
+
+	runCancel()
+	if err := <-rc.runDone; err != nil {
+		t.Fatalf("client.Run() shutdown error = %v", err)
+	}
+}
+
+func startFakeAgentSpaceDaemon(t *testing.T, ctx context.Context, sockPath string, chans fakeAgentChans) {
+	t.Helper()
 	daemon, err := serve.NewDaemon(serve.DaemonConfig{
-		SocketPath: env.sockPath,
+		SocketPath: sockPath,
 		OnSession: func(sessCtx context.Context, vs *serve.ViewingSession) error {
-			return runFakeAgentSpaceSession(sessCtx, vs, gotMouse, gotTakeover)
+			return runFakeAgentSpaceSession(sessCtx, vs, chans)
 		},
 	})
 	if err != nil {
@@ -1149,106 +1145,65 @@ func TestAttachAgentSpaceAspectFitLetterboxClickAndTakeoverPause(t *testing.T) {
 	go func() { dDone <- daemon.Run(dCtx) }()
 	t.Cleanup(func() { dCancel(); <-dDone })
 	<-daemon.Ready()
+}
 
-	inR, inW := io.Pipe()
-	t.Cleanup(func() { _ = inW.Close(); _ = inR.Close() })
-	out := &syncBuffer{}
-	// 60x20 terminal, 600x400 px -> cell 10x20, top bar 2 rows (40 px), canvas 600x360 px.
-	// Agent page is 1200x600 -> aspect-fit into 600x360 => ContentW=600, ContentH=300, ContentY=30 (30px top/bottom bars).
-	winSrc := newFakeWinSizeSource(term.WinSize{Cols: 60, Rows: 20, WidthPx: 600, HeightPx: 400})
-
-	runCtx, runCancel := context.WithCancel(ctx)
-	client := attach.NewClient(attach.Config{
-		Host:       "local-test-host",
-		SSHBin:     env.sshHelper,
-		RemoteBin:  env.binPath,
-		SocketPath: env.sockPath,
-		Codec:      media.CodecVP8,
-		Stdin:      inR,
-		Stdout:     out,
-		WinSize:    winSrc,
-	})
-	t.Cleanup(func() { _ = client.Close() })
-
-	runDone := make(chan error, 1)
-	go func() { runDone <- client.Run(runCtx) }()
-
-	waitForOutputContains(t, out, "[agent]", "[agent:LIVE]")
-	// Verify rendered Kitty frame is letterboxed to 600x360 with black top/bottom bars and blue center.
-	waitForLetterboxedBlueFrame(t, out, 600, 360)
-
-	// Click in top letterbox bar (row 3 -> canvasY=10 < 30) then click content (col 47, row 6 -> canvas (465, 70) -> page (930, 80)).
-	_, _ = io.WriteString(inW, "\x1b[<0;30;3M\x1b[<0;47;6M\x1b[<0;47;6m")
-	select {
-	case m := <-gotMouse:
-		if m.Action != protocol.MouseDown || m.X < 929 || m.X > 931 || m.Y < 79 || m.Y > 81 {
-			t.Fatalf("first forwarded MouseDown = (%.2f, %.2f) action=%s, want (930, 80) down", m.X, m.Y, m.Action)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for mapped Agent Space mouse click")
-	}
-	// Drain matching MouseUp.
+func assertAgentLetterboxAndPillarboxClicks(t *testing.T, rc runningAttachClient, gotMouse <-chan protocol.MouseEvent) {
+	t.Helper()
+	_, _ = io.WriteString(rc.inW, "\x1b[<0;30;3M\x1b[<0;47;6M\x1b[<0;47;6m")
+	assertNextMouseDownNear(t, gotMouse, image.Pt(930, 80))
 	select {
 	case <-gotMouse:
 	case <-time.After(2 * time.Second):
 	}
 
-	// Resize to a wide short canvas (1000x300) -> horizontal pillarbox (ContentX=200, ContentW=600, ContentH=300).
-	// Static Agent page must immediately re-render pillarboxed from cached frame and map clicks across ContentX=200.
-	winSrc.push(term.WinSize{Cols: 100, Rows: 17, WidthPx: 1000, HeightPx: 340})
-	waitForPillarboxedBlueFrame(t, out, 1000, 300)
+	rc.winSrc.push(term.WinSize{Cols: 100, Rows: 17, WidthPx: 1000, HeightPx: 340})
+	waitForPillarboxedBlueFrame(t, rc.out, image.Pt(1000, 300))
 
-	// Col 5 -> canvasX=45 (< 200 left pillarbox) dropped; Col 51, Row 10 -> canvas (505, 150) -> rel (305, 150) -> page (610, 300).
-	_, _ = io.WriteString(inW, "\x1b[<0;5;10M\x1b[<0;51;10M\x1b[<0;51;10m")
+	_, _ = io.WriteString(rc.inW, "\x1b[<0;5;10M\x1b[<0;51;10M\x1b[<0;51;10m")
+	assertNextMouseDownNear(t, gotMouse, image.Pt(610, 300))
+}
+
+func assertNextMouseDownNear(t *testing.T, gotMouse <-chan protocol.MouseEvent, want image.Point) {
+	t.Helper()
 	select {
 	case m := <-gotMouse:
-		if m.Action != protocol.MouseDown || m.X < 609 || m.X > 611 || m.Y < 299 || m.Y > 301 {
-			t.Fatalf("pillarbox MouseDown = (%.2f, %.2f) action=%s, want (610, 300) down", m.X, m.Y, m.Action)
+		if m.Action != protocol.MouseDown ||
+			m.X < float64(want.X-1) || m.X > float64(want.X+1) ||
+			m.Y < float64(want.Y-1) || m.Y > float64(want.Y+1) {
+			t.Fatalf("forwarded MouseDown = (%.2f, %.2f) action=%s, want near (%d, %d)", m.X, m.Y, m.Action, want.X, want.Y)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for pillarbox mapped Agent Space click")
-	}
-
-	// Resize back to 60 cols so row 2 pause badge click coordinates are predictable.
-	winSrc.push(term.WinSize{Cols: 60, Rows: 20, WidthPx: 600, HeightPx: 400})
-	waitForOutputContains(t, out, "[agent:LIVE]")
-
-	// Press Ctrl+Shift+P -> must send TakeoverEvent{Space: "agent", Paused: true}.
-	_, _ = io.WriteString(inW, "\x1b[112;6u")
-	select {
-	case tk := <-gotTakeover:
-		if tk.Space != "agent" || !tk.Paused {
-			t.Fatalf("first TakeoverEvent = %+v, want {agent true}", tk)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for Ctrl+Shift+P TakeoverEvent")
-	}
-	waitForOutputContains(t, out, "[agent:PAUSED]")
-
-	// Click Row 2 pause badge near right edge (col 55, row 2 on 60-col terminal) -> resumes agent.
-	_, _ = io.WriteString(inW, "\x1b[<0;55;2M\x1b[<0;55;2m")
-	select {
-	case tk := <-gotTakeover:
-		if tk.Space != "agent" || tk.Paused {
-			t.Fatalf("second TakeoverEvent = %+v, want {agent false}", tk)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for topbar click resume TakeoverEvent")
-	}
-	waitForOutputContains(t, out, "[agent:LIVE]")
-
-	runCancel()
-	if err := <-runDone; err != nil {
-		t.Fatalf("client.Run() shutdown error = %v", err)
+		t.Fatalf("timed out waiting for mapped Agent Space mouse click near %v", want)
 	}
 }
 
-func runFakeAgentSpaceSession(
-	ctx context.Context,
-	vs *serve.ViewingSession,
-	gotMouse chan<- protocol.MouseEvent,
-	gotTakeover chan<- protocol.TakeoverEvent,
-) error {
+func assertAgentTakeoverToggleAndResume(t *testing.T, rc runningAttachClient, gotTakeover <-chan protocol.TakeoverEvent) {
+	t.Helper()
+	rc.winSrc.push(term.WinSize{Cols: 60, Rows: 20, WidthPx: 600, HeightPx: 400})
+	waitForOutputContains(t, rc.out, "[agent:LIVE]")
+
+	_, _ = io.WriteString(rc.inW, "\x1b[112;6u")
+	assertNextTakeover(t, gotTakeover, true)
+	waitForOutputContains(t, rc.out, "[agent:PAUSED]")
+
+	_, _ = io.WriteString(rc.inW, "\x1b[<0;55;2M\x1b[<0;55;2m")
+	assertNextTakeover(t, gotTakeover, false)
+	waitForOutputContains(t, rc.out, "[agent:LIVE]")
+}
+
+func assertNextTakeover(t *testing.T, ch <-chan protocol.TakeoverEvent, wantPaused bool) {
+	t.Helper()
+	select {
+	case tk := <-ch:
+		if tk.Space != "agent" || tk.Paused != wantPaused {
+			t.Fatalf("TakeoverEvent = %+v, want {agent %v}", tk, wantPaused)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for TakeoverEvent paused=%v", wantPaused)
+	}
+}
+
+func runFakeAgentSpaceSession(ctx context.Context, vs *serve.ViewingSession, chans fakeAgentChans) error {
 	state := protocol.WorkspaceState{
 		FocusedPageID: "agent-1",
 		Pages: []protocol.PageSummary{
@@ -1257,64 +1212,58 @@ func runFakeAgentSpaceSession(
 		},
 	}
 	if err := vs.Session.SendControl(ctx, protocol.ControlMessage{
-		Type:           protocol.MessageTypeWorkspaceState,
-		WorkspaceState: &state,
+		Type: protocol.MessageTypeWorkspaceState, WorkspaceState: &state,
 	}); err != nil {
 		return err
 	}
-
-	enc, err := media.NewFFmpegEncoder(media.EncoderConfig{
-		Codec:  media.Codec(vs.ServerHello.Codec),
-		Width:  1200,
-		Height: 600,
-		FPS:    15,
-	})
-	if err != nil {
+	if err := sendSingleBlueFrame(ctx, vs, image.Pt(1200, 600)); err != nil {
 		return err
 	}
-	defer enc.Close()
-
-	rgba := make([]byte, 1200*600*4)
-	for i := 0; i < len(rgba); i += 4 {
-		rgba[i], rgba[i+1], rgba[i+2], rgba[i+3] = 20, 50, 230, 255
-	}
-	pkt, err := enc.Encode(&media.Frame{
-		Width: 1200, Height: 600, Stride: 1200 * 4, Format: media.PixelFormatRGBA, Data: rgba,
-	})
-	if err != nil {
-		return err
-	}
-	if err := vs.Session.SendVideo(ctx, transport.VideoPacket{
-		Codec: string(pkt.Codec), Data: pkt.Data, Timestamp: pkt.Timestamp, KeyFrame: pkt.KeyFrame,
-	}); err != nil {
-		return err
-	}
-
 	for {
 		msg, err := vs.Session.RecvControl(ctx)
 		if err != nil {
 			return err
 		}
 		if msg.Type == protocol.MessageTypeMouse && msg.Mouse != nil {
-			gotMouse <- *msg.Mouse
+			chans.mouse <- *msg.Mouse
 		}
 		if msg.Type == protocol.MessageTypeTakeover && msg.Takeover != nil {
-			gotTakeover <- *msg.Takeover
+			chans.takeover <- *msg.Takeover
 			state.Pages[1].AgentPaused = msg.Takeover.Paused
 			_ = vs.Session.SendControl(ctx, protocol.ControlMessage{
-				Type:           protocol.MessageTypeWorkspaceState,
-				WorkspaceState: &state,
+				Type: protocol.MessageTypeWorkspaceState, WorkspaceState: &state,
 			})
 		}
 	}
 }
 
-func waitForLetterboxedBlueFrame(t *testing.T, out *syncBuffer, wantW, wantH int) {
+func sendSingleBlueFrame(ctx context.Context, vs *serve.ViewingSession, size image.Point) error {
+	enc, err := media.NewFFmpegEncoder(media.EncoderConfig{
+		Codec: media.Codec(vs.ServerHello.Codec), Width: size.X, Height: size.Y, FPS: 15,
+	})
+	if err != nil {
+		return err
+	}
+	defer enc.Close()
+
+	pkt, err := enc.Encode(&media.Frame{
+		Width: size.X, Height: size.Y, Stride: size.X * 4, Format: media.PixelFormatRGBA,
+		Data: makeSolidBlueRGBA(size.X, size.Y),
+	})
+	if err != nil {
+		return err
+	}
+	return vs.Session.SendVideo(ctx, transport.VideoPacket{
+		Codec: string(pkt.Codec), Data: pkt.Data, Timestamp: pkt.Timestamp, KeyFrame: pkt.KeyFrame,
+	})
+}
+
+func waitForLetterboxedBlueFrame(t *testing.T, out *syncBuffer, want image.Point) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		for _, f := range decodeAllKittyFrames(out.String()) {
-			if f.width != wantW || f.height != wantH || len(f.rgba) != wantW*wantH*4 {
+			if f.width != want.X || f.height != want.Y || len(f.rgba) != want.X*want.Y*4 {
 				continue
 			}
 			topIdx := (10*f.width + f.width/2) * 4
@@ -1322,22 +1271,21 @@ func waitForLetterboxedBlueFrame(t *testing.T, out *syncBuffer, wantW, wantH int
 			botIdx := ((f.height-10)*f.width + f.width/2) * 4
 			topBlack := f.rgba[topIdx] < 15 && f.rgba[topIdx+1] < 15 && f.rgba[topIdx+2] < 15
 			botBlack := f.rgba[botIdx] < 15 && f.rgba[botIdx+1] < 15 && f.rgba[botIdx+2] < 15
-			midBlue := f.rgba[midIdx] < 80 && f.rgba[midIdx+1] < 110 && f.rgba[midIdx+2] > 170
-			if topBlack && botBlack && midBlue {
+			if topBlack && botBlack && isBlueRGB(f.rgba[midIdx], f.rgba[midIdx+1], f.rgba[midIdx+2]) {
 				return
 			}
 		}
 		time.Sleep(40 * time.Millisecond)
 	}
-	t.Fatalf("timed out waiting for %dx%d letterboxed blue Kitty frame", wantW, wantH)
+	t.Fatalf("timed out waiting for %dx%d letterboxed blue Kitty frame", want.X, want.Y)
 }
 
-func waitForPillarboxedBlueFrame(t *testing.T, out *syncBuffer, wantW, wantH int) {
+func waitForPillarboxedBlueFrame(t *testing.T, out *syncBuffer, want image.Point) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		for _, f := range decodeAllKittyFrames(out.String()) {
-			if f.width != wantW || f.height != wantH || len(f.rgba) != wantW*wantH*4 {
+			if f.width != want.X || f.height != want.Y || len(f.rgba) != want.X*want.Y*4 {
 				continue
 			}
 			leftIdx := ((f.height/2)*f.width + 20) * 4
@@ -1345,12 +1293,11 @@ func waitForPillarboxedBlueFrame(t *testing.T, out *syncBuffer, wantW, wantH int
 			rightIdx := ((f.height/2)*f.width + (f.width - 20)) * 4
 			leftBlack := f.rgba[leftIdx] < 15 && f.rgba[leftIdx+1] < 15 && f.rgba[leftIdx+2] < 15
 			rightBlack := f.rgba[rightIdx] < 15 && f.rgba[rightIdx+1] < 15 && f.rgba[rightIdx+2] < 15
-			midBlue := f.rgba[midIdx] < 80 && f.rgba[midIdx+1] < 110 && f.rgba[midIdx+2] > 170
-			if leftBlack && rightBlack && midBlue {
+			if leftBlack && rightBlack && isBlueRGB(f.rgba[midIdx], f.rgba[midIdx+1], f.rgba[midIdx+2]) {
 				return
 			}
 		}
 		time.Sleep(40 * time.Millisecond)
 	}
-	t.Fatalf("timed out waiting for %dx%d pillarboxed blue Kitty frame", wantW, wantH)
+	t.Fatalf("timed out waiting for %dx%d pillarboxed blue Kitty frame", want.X, want.Y)
 }

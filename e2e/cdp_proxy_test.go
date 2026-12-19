@@ -53,47 +53,21 @@ func TestE2ECDPProxySharedCookieAndWorkspaceIsolation(t *testing.T) {
 }
 
 func TestE2ECDPProxyAgentBrowserSmoke(t *testing.T) {
-	if os.Getenv("TERMCAST_E2E_AGENT_BROWSER") != "1" {
-		t.Skip("set TERMCAST_E2E_AGENT_BROWSER=1 to run Tier 2 agent-browser smoke test")
-	}
-	agentBin := FindAgentBrowserBinary()
-	if agentBin == "" {
-		t.Skip("agent-browser binary not found in PATH or AGENT_BROWSER_BIN")
-	}
-
+	agentBin := requireAgentBrowser(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
 
 	pageSrv, cookieSetCh := startCookieE2EServer(t, "tb_ab_cookie", "shared-with-ab")
 	cdpURL := "http://" + startIsolatedServeForE2E(t, ctx, pageSrv.URL+"/user-login", cookieSetCh)
+	runAB := newAgentBrowserRunner(t, ctx, agentBrowserTarget{binary: agentBin, cdpURL: cdpURL})
 
-	sessionName := fmt.Sprintf("tb-e2e-%d", time.Now().UnixNano())
-	t.Cleanup(func() {
-		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cleanCancel()
-		_, _ = RunAgentBrowser(cleanCtx, AgentBrowserRun{
-			Binary: agentBin, CDPAddr: cdpURL, Session: sessionName, Args: []string{"close"},
-		})
-	})
-
-	runAB := func(args ...string) CommandResult {
-		t.Helper()
-		res, err := RunAgentBrowser(ctx, AgentBrowserRun{
-			Binary: agentBin, CDPAddr: cdpURL, Session: sessionName, Args: args,
-		})
-		if err != nil {
-			t.Fatalf("agent-browser %v failed: %v\nstdout: %s\nstderr: %s", args, err, res.Stdout, res.Stderr)
-		}
-		return res
-	}
-
-	runAB("open", pageSrv.URL+"/app")
-	if snap := runAB("snapshot"); !strings.Contains(snap.Stdout, "Click Me") {
+	mustRunAB(t, runAB, "open", pageSrv.URL+"/app")
+	if snap := mustRunAB(t, runAB, "snapshot"); !strings.Contains(snap.Stdout, "Click Me") {
 		t.Fatalf("agent-browser snapshot missing button:\n%s", snap.Stdout)
 	}
-	runAB("click", "#inc")
+	mustRunAB(t, runAB, "click", "#inc")
 
-	evalOut := runAB("eval", "document.getElementById('count').textContent + '|' + document.cookie")
+	evalOut := mustRunAB(t, runAB, "eval", "document.getElementById('count').textContent + '|' + document.cookie")
 	if !strings.Contains(evalOut.Stdout, "1|") || !strings.Contains(evalOut.Stdout, "tb_ab_cookie=shared-with-ab") {
 		t.Fatalf("agent-browser eval = %q, want click count 1 and shared cookie", evalOut.Stdout)
 	}
@@ -103,6 +77,49 @@ func TestE2ECDPProxyAgentBrowserSmoke(t *testing.T) {
 	if ids := FetchCDPPageIDs(t, cdpURL+"/spaces/other/json/list"); len(ids) != 0 {
 		t.Fatalf("/spaces/other saw pages %v, want isolated empty list", ids)
 	}
+}
+
+type agentBrowserTarget struct {
+	binary string
+	cdpURL string
+}
+
+func requireAgentBrowser(t *testing.T) string {
+	t.Helper()
+	if os.Getenv("TERMCAST_E2E_AGENT_BROWSER") != "1" {
+		t.Skip("set TERMCAST_E2E_AGENT_BROWSER=1 to run Tier 2 agent-browser E2E test")
+	}
+	agentBin := FindAgentBrowserBinary()
+	if agentBin == "" {
+		t.Skip("agent-browser binary not found in PATH or AGENT_BROWSER_BIN")
+	}
+	return agentBin
+}
+
+func newAgentBrowserRunner(t *testing.T, ctx context.Context, target agentBrowserTarget) func(...string) (CommandResult, error) {
+	t.Helper()
+	sessionName := fmt.Sprintf("tb-e2e-%d", time.Now().UnixNano())
+	t.Cleanup(func() {
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cleanCancel()
+		_, _ = RunAgentBrowser(cleanCtx, AgentBrowserRun{
+			Binary: target.binary, CDPAddr: target.cdpURL, Session: sessionName, Args: []string{"close"},
+		})
+	})
+	return func(args ...string) (CommandResult, error) {
+		return RunAgentBrowser(ctx, AgentBrowserRun{
+			Binary: target.binary, CDPAddr: target.cdpURL, Session: sessionName, Args: args,
+		})
+	}
+}
+
+func mustRunAB(t *testing.T, run func(...string) (CommandResult, error), args ...string) CommandResult {
+	t.Helper()
+	res, err := run(args...)
+	if err != nil {
+		t.Fatalf("agent-browser %v failed: %v\nstdout: %s\nstderr: %s", args, err, res.Stdout, res.Stderr)
+	}
+	return res
 }
 
 func startCookieE2EServer(t *testing.T, cookieName, cookieVal string) (*httptest.Server, <-chan struct{}) {

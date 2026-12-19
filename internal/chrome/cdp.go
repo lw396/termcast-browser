@@ -103,10 +103,11 @@ type Client struct {
 	pages                map[string]*managedPage
 	pageOrder            []string
 	sessionToPage        map[string]string
-	lastViewport         protocol.ResizeEvent
-	excludeInitialTarget func(string) bool
-	stateWatchers        map[int64]chan protocol.WorkspaceState
-	focusWatchers        map[int64]chan string
+	lastViewport          protocol.ResizeEvent
+	excludeInitialTarget  func(string) bool
+	preferredInitialFocus string
+	stateWatchers         map[int64]chan protocol.WorkspaceState
+	focusWatchers         map[int64]chan string
 
 	done      chan struct{}
 	readDone  chan struct{}
@@ -159,6 +160,12 @@ func (c *Client) Connect(ctx context.Context) error {
 func (c *Client) SetExcludeInitialTarget(fn func(string) bool) {
 	c.mu.Lock()
 	c.excludeInitialTarget = fn
+	c.mu.Unlock()
+}
+
+func (c *Client) SetPreferredInitialFocus(pageID string) {
+	c.mu.Lock()
+	c.preferredInitialFocus = pageID
 	c.mu.Unlock()
 }
 
@@ -301,45 +308,83 @@ func (c *Client) NewTab(ctx context.Context, targetURL string) (string, error) {
 	return targetID, nil
 }
 
+type selectPageSnapshot struct {
+	sessionID string
+	kind      protocol.WorkspaceKind
+	curW      int
+	curH      int
+	vp        protocol.ResizeEvent
+	already   bool
+}
+
+func (c *Client) snapshotForSelect(pageID string) (selectPageSnapshot, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	page, ok := c.pages[pageID]
+	if !ok {
+		return selectPageSnapshot{}, fmt.Errorf("chrome: unknown page %q", pageID)
+	}
+	if c.focusedPageID == pageID && page.sessionID != "" {
+		return selectPageSnapshot{already: true}, nil
+	}
+	return selectPageSnapshot{
+		sessionID: page.sessionID,
+		kind:      page.kind,
+		curW:      page.width,
+		curH:      page.height,
+		vp:        c.lastViewport,
+	}, nil
+}
+
+func (c *Client) resolveSelectedMetrics(ctx context.Context, sessionID string, snap selectPageSnapshot) pageMetrics {
+	next := pageMetrics{width: snap.curW, height: snap.curH}
+	if snap.kind == protocol.WorkspaceUser {
+		if snap.vp.Width > 0 && snap.vp.Height > 0 && (snap.curW != snap.vp.Width || snap.curH != snap.vp.Height) {
+			if err := c.applyViewportToSession(ctx, sessionID, snap.vp); err == nil {
+				return pageMetrics{width: snap.vp.Width, height: snap.vp.Height}
+			}
+		}
+		return next
+	}
+	if m, err := c.queryLayoutMetrics(ctx, sessionID); err == nil && m.width > 0 && m.height > 0 {
+		return m
+	}
+	return next
+}
+
+func (c *Client) commitSelectedPage(pageID, sessionID string, metrics pageMetrics) {
+	c.mu.Lock()
+	if p, exists := c.pages[pageID]; exists {
+		p.sessionID = sessionID
+		if metrics.width > 0 && metrics.height > 0 {
+			p.width = metrics.width
+			p.height = metrics.height
+		}
+		c.sessionToPage[sessionID] = pageID
+		c.focusedPageID = pageID
+		c.sessionID = sessionID
+	}
+	c.mu.Unlock()
+}
+
 func (c *Client) SelectPage(ctx context.Context, pageID string) error {
 	if pageID == "" {
 		return errors.New("chrome: empty page id")
 	}
-
-	c.mu.Lock()
-	page, ok := c.pages[pageID]
-	if !ok {
-		c.mu.Unlock()
-		return fmt.Errorf("chrome: unknown page %q", pageID)
+	snap, err := c.snapshotForSelect(pageID)
+	if err != nil || snap.already {
+		return err
 	}
-	if c.focusedPageID == pageID && page.sessionID != "" {
-		c.mu.Unlock()
-		return nil
-	}
-	sessionID := page.sessionID
-	kind := page.kind
-	curW, curH := page.width, page.height
-	vp := c.lastViewport
-	c.mu.Unlock()
 
+	sessionID := snap.sessionID
 	if sessionID == "" {
-		var err error
 		sessionID, err = c.attachAndEnablePage(ctx, pageID)
 		if err != nil {
 			return err
 		}
 	}
 
-	nextW, nextH := curW, curH
-	if kind == protocol.WorkspaceUser {
-		if vp.Width > 0 && vp.Height > 0 && (curW != vp.Width || curH != vp.Height) {
-			if err := c.applyViewportToSession(ctx, sessionID, vp); err == nil {
-				nextW, nextH = vp.Width, vp.Height
-			}
-		}
-	} else if m, err := c.queryLayoutMetrics(ctx, sessionID); err == nil && m.width > 0 && m.height > 0 {
-		nextW, nextH = m.width, m.height
-	}
+	metrics := c.resolveSelectedMetrics(ctx, sessionID, snap)
 	if _, err := c.call(ctx, cdpRequest{
 		Method: "Target.activateTarget",
 		Params: map[string]any{"targetId": pageID},
@@ -347,22 +392,10 @@ func (c *Client) SelectPage(ctx context.Context, pageID string) error {
 		return fmt.Errorf("chrome: activate target %s: %w", pageID, err)
 	}
 
-	c.mu.Lock()
-	if p, exists := c.pages[pageID]; exists {
-		p.sessionID = sessionID
-		if nextW > 0 && nextH > 0 {
-			p.width = nextW
-			p.height = nextH
-		}
-		c.sessionToPage[sessionID] = pageID
-		c.focusedPageID = pageID
-		c.sessionID = sessionID
-	}
-	c.mu.Unlock()
-
+	c.commitSelectedPage(pageID, sessionID, metrics)
 	c.notifyFocus(sessionID)
 	c.notifyState()
-	if kind == protocol.WorkspaceAgent {
+	if snap.kind == protocol.WorkspaceAgent {
 		go c.refreshSessionMetadata(sessionID)
 	}
 	return nil
@@ -561,7 +594,8 @@ func (c *Client) handleTargetCreated(evt cdpEvent) {
 		c.mu.Unlock()
 		return
 	}
-	if _, fromUser := c.pages[info.OpenerID]; !fromUser {
+	opener, ok := c.pages[info.OpenerID]
+	if !ok || opener.kind != protocol.WorkspaceUser {
 		c.mu.Unlock()
 		return
 	}
@@ -729,29 +763,56 @@ func updateManagedPageMeta(page *managedPage, info cdpTargetInfo) bool {
 }
 
 func (c *Client) attachInitialPage(ctx context.Context) error {
-	info, err := c.findOrCreatePageTarget(ctx)
+	targets, err := c.discoverOrCreateUserPages(ctx)
 	if err != nil {
 		return err
 	}
+	focused := c.chooseInitialFocusTarget(targets)
 
-	sessionID, err := c.attachAndEnablePage(ctx, info.TargetID)
+	sessionID, err := c.attachAndEnablePage(ctx, focused.TargetID)
 	if err != nil {
 		return err
 	}
 
 	c.mu.Lock()
-	c.upsertPageLocked(info, sessionID)
-	c.focusedPageID = info.TargetID
+	for _, info := range targets {
+		sid := ""
+		if info.TargetID == focused.TargetID {
+			sid = sessionID
+		}
+		c.upsertPageLocked(info, sid)
+	}
+	c.focusedPageID = focused.TargetID
 	c.sessionID = sessionID
 	c.mu.Unlock()
 
 	if _, err := c.call(ctx, cdpRequest{
 		Method: "Target.activateTarget",
-		Params: map[string]any{"targetId": info.TargetID},
+		Params: map[string]any{"targetId": focused.TargetID},
 	}); err != nil {
-		return fmt.Errorf("chrome: activate target %s: %w", info.TargetID, err)
+		return fmt.Errorf("chrome: activate target %s: %w", focused.TargetID, err)
 	}
 	return nil
+}
+
+func (c *Client) chooseInitialFocusTarget(targets []cdpTargetInfo) cdpTargetInfo {
+	c.mu.Lock()
+	preferred := c.preferredInitialFocus
+	c.mu.Unlock()
+
+	if preferred != "" {
+		for _, info := range targets {
+			if info.TargetID == preferred {
+				return info
+			}
+		}
+	}
+	for _, info := range targets {
+		if info.URL != "" && info.URL != "about:blank" {
+			return info
+		}
+	}
+	return targets[0]
 }
 
 func (c *Client) attachAndEnablePage(ctx context.Context, targetID string) (string, error) {
@@ -785,40 +846,35 @@ func (c *Client) attachAndEnablePage(ctx context.Context, targetID string) (stri
 	return attached.SessionID, nil
 }
 
-func (c *Client) findOrCreatePageTarget(ctx context.Context) (cdpTargetInfo, error) {
+func (c *Client) discoverOrCreateUserPages(ctx context.Context) ([]cdpTargetInfo, error) {
 	raw, err := c.call(ctx, cdpRequest{Method: "Target.getTargets"})
 	if err != nil {
-		return cdpTargetInfo{}, fmt.Errorf("chrome: Target.getTargets: %w", err)
+		return nil, fmt.Errorf("chrome: Target.getTargets: %w", err)
 	}
 
 	var list struct {
 		TargetInfos []cdpTargetInfo `json:"targetInfos"`
 	}
 	if err := json.Unmarshal(raw, &list); err != nil {
-		return cdpTargetInfo{}, fmt.Errorf("chrome: decode Target.getTargets: %w", err)
+		return nil, fmt.Errorf("chrome: decode Target.getTargets: %w", err)
 	}
 
-	var fallback cdpTargetInfo
+	var pages []cdpTargetInfo
 	for _, info := range list.TargetInfos {
-		if info.Type != "page" || c.isExcludedInitialTarget(info.TargetID) {
+		if info.Type != "page" || info.TargetID == "" || c.isExcludedInitialTarget(info.TargetID) {
 			continue
 		}
-		if info.URL != "" && info.URL != "about:blank" {
-			return info, nil
-		}
-		if fallback.TargetID == "" {
-			fallback = info
-		}
+		pages = append(pages, info)
 	}
-	if fallback.TargetID != "" {
-		return fallback, nil
+	if len(pages) > 0 {
+		return pages, nil
 	}
 
 	targetID, err := c.createPageTarget(ctx, "about:blank")
 	if err != nil {
-		return cdpTargetInfo{}, err
+		return nil, err
 	}
-	return cdpTargetInfo{TargetID: targetID, Type: "page", URL: "about:blank"}, nil
+	return []cdpTargetInfo{{TargetID: targetID, Type: "page", URL: "about:blank"}}, nil
 }
 
 func (c *Client) createPageTarget(ctx context.Context, targetURL string) (string, error) {
@@ -1195,7 +1251,7 @@ func (c *Client) notifyState() {
 	c.mu.Unlock()
 
 	for _, ch := range watchers {
-		publishLatestState(ch, snap)
+		publishLatest(ch, snap)
 	}
 }
 
@@ -1211,27 +1267,11 @@ func (c *Client) notifyFocus(sessionID string) {
 	c.mu.Unlock()
 
 	for _, ch := range watchers {
-		publishLatestString(ch, sessionID)
+		publishLatest(ch, sessionID)
 	}
 }
 
-func publishLatestState(ch chan protocol.WorkspaceState, state protocol.WorkspaceState) {
-	select {
-	case ch <- state:
-		return
-	default:
-	}
-	select {
-	case <-ch:
-	default:
-	}
-	select {
-	case ch <- state:
-	default:
-	}
-}
-
-func publishLatestString(ch chan string, val string) {
+func publishLatest[T any](ch chan T, val T) {
 	select {
 	case ch <- val:
 		return

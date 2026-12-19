@@ -41,7 +41,7 @@ func TestE2ETopBarMultiTabNavigationAndHistoryOverPTY(t *testing.T) {
 
 	waitForRawMode(t, viewer)
 	waitForPTYContains(t, viewer, "\x1b[1;1H", "\x1b[2;1H", "\x1b[3;1H", "Red Home")
-	waitForKittyDimensions(t, viewer, 800, 440)
+	waitForKittyDimensions(t, viewer, image.Pt(800, 440))
 	waitForLatestKittyColor(t, viewer, colorMatcher{label: "red initial page", match: isRedPixel})
 
 	verifyTopBarClicksDoNotLeak(t, viewer, site)

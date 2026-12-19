@@ -54,13 +54,9 @@ func TestWatchResizeEmitsUpdatedWinSizeOnSIGWINCH(t *testing.T) {
 	if err != nil {
 		t.Fatalf("pty.Open() error = %v", err)
 	}
-	t.Cleanup(func() {
-		_ = tty.Close()
-		_ = ptmx.Close()
-	})
+	t.Cleanup(func() { _ = tty.Close(); _ = ptmx.Close() })
 
-	initial := pty.Winsize{Cols: 80, Rows: 24, X: 800, Y: 480}
-	if err := pty.Setsize(ptmx, &initial); err != nil {
+	if err := pty.Setsize(ptmx, &pty.Winsize{Cols: 80, Rows: 24, X: 800, Y: 480}); err != nil {
 		t.Fatalf("pty.Setsize(initial) error = %v", err)
 	}
 
@@ -70,8 +66,7 @@ func TestWatchResizeEmitsUpdatedWinSizeOnSIGWINCH(t *testing.T) {
 		t.Fatalf("WatchResize() error = %v", err)
 	}
 
-	updated := pty.Winsize{Cols: 60, Rows: 20, X: 600, Y: 400}
-	if err := pty.Setsize(ptmx, &updated); err != nil {
+	if err := pty.Setsize(ptmx, &pty.Winsize{Cols: 60, Rows: 20, X: 600, Y: 400}); err != nil {
 		t.Fatalf("pty.Setsize(updated) error = %v", err)
 	}
 	if err := syscall.Kill(os.Getpid(), syscall.SIGWINCH); err != nil {
@@ -80,11 +75,8 @@ func TestWatchResizeEmitsUpdatedWinSizeOnSIGWINCH(t *testing.T) {
 
 	select {
 	case ws, ok := <-ch:
-		if !ok {
-			t.Fatal("WatchResize channel closed before resize event")
-		}
-		if ws.Cols != 60 || ws.Rows != 20 || ws.WidthPx != 600 || ws.HeightPx != 400 {
-			t.Fatalf("resize event = %+v, want {Cols:60 Rows:20 WidthPx:600 HeightPx:400}", ws)
+		if !ok || ws.Cols != 60 || ws.Rows != 20 || ws.WidthPx != 600 || ws.HeightPx != 400 {
+			t.Fatalf("resize event = %+v (ok=%v), want 60x20 600x400", ws, ok)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for WatchResize event")

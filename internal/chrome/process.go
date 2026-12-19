@@ -363,6 +363,11 @@ func (p *Process) launchWithSandboxFallback(ctx context.Context, bin string) (*m
 	return p.launchInstance(ctx, bin, true)
 }
 
+type spawnedChrome struct {
+	inst *managedInstance
+	mon  *stderrMonitor
+}
+
 func (p *Process) launchInstance(ctx context.Context, bin string, noSandbox bool) (*managedInstance, error) {
 	if p.cfg.UserDataDir != "" {
 		if err := os.MkdirAll(p.cfg.UserDataDir, 0o700); err != nil {
@@ -370,23 +375,23 @@ func (p *Process) launchInstance(ctx context.Context, bin string, noSandbox bool
 		}
 	}
 
-	inst, mon, err := p.spawnChrome(bin, noSandbox)
+	spawned, err := p.spawnChrome(bin, noSandbox)
 	if err != nil {
 		return nil, err
 	}
-	return finalizeChromeStart(ctx, inst, mon)
+	return finalizeChromeStart(ctx, spawned.inst, spawned.mon)
 }
 
-func (p *Process) spawnChrome(bin string, noSandbox bool) (*managedInstance, *stderrMonitor, error) {
+func (p *Process) spawnChrome(bin string, noSandbox bool) (spawnedChrome, error) {
 	cmd := exec.Command(bin, p.buildChromeArgs(bin, noSandbox)...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	stderrPipe, err := cmd.StderrPipe()
 	if err != nil {
-		return nil, nil, fmt.Errorf("chrome: stderr pipe: %w", err)
+		return spawnedChrome{}, fmt.Errorf("chrome: stderr pipe: %w", err)
 	}
 	if err := cmd.Start(); err != nil {
-		return nil, nil, fmt.Errorf("chrome: start %s: %w", bin, err)
+		return spawnedChrome{}, fmt.Errorf("chrome: start %s: %w", bin, err)
 	}
 
 	inst := &managedInstance{
@@ -400,7 +405,7 @@ func (p *Process) spawnChrome(bin string, noSandbox bool) (*managedInstance, *st
 		inst.waitErr = cmd.Wait()
 		close(inst.waitDone)
 	}()
-	return inst, mon, nil
+	return spawnedChrome{inst: inst, mon: mon}, nil
 }
 
 func finalizeChromeStart(ctx context.Context, inst *managedInstance, mon *stderrMonitor) (*managedInstance, error) {

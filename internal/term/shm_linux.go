@@ -1,4 +1,4 @@
-//go:build unix
+//go:build linux
 
 package term
 
@@ -9,16 +9,10 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 )
 
-const (
-	shmRootDir      = "/dev/shm"
-	defaultSHMSlots = 4
-)
-
-var globalSHMSeq atomic.Uint64
+const shmRootDir = "/dev/shm"
 
 type SHMBuffer struct {
 	mu     sync.Mutex

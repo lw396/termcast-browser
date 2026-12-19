@@ -13,6 +13,9 @@ import (
 )
 
 const (
+	DefaultCellWidthPx  = 10
+	DefaultCellHeightPx = 20
+
 	wheelScrollDelta = 120
 	pasteEndSeq      = "\x1b[201~"
 )
@@ -304,11 +307,15 @@ type sgrMouseInput struct {
 func (p *InputParser) cellToCoords(col, row int) (float64, float64) {
 	ws := p.winSize
 	canvasRow := max(1, row-p.topBarRows)
-	if ws.Cols <= 0 || ws.Rows <= 0 || ws.WidthPx <= 0 || ws.HeightPx <= 0 {
+	if ws.Cols <= 0 || ws.Rows <= 0 {
 		return float64(col), float64(canvasRow)
 	}
-	cellW := float64(ws.WidthPx) / float64(ws.Cols)
-	cellH := float64(ws.HeightPx) / float64(ws.Rows)
+	cellW := float64(DefaultCellWidthPx)
+	cellH := float64(DefaultCellHeightPx)
+	if ws.WidthPx > 0 && ws.HeightPx > 0 {
+		cellW = float64(ws.WidthPx) / float64(ws.Cols)
+		cellH = float64(ws.HeightPx) / float64(ws.Rows)
+	}
 	x := (float64(max(col-1, 0)) + 0.5) * cellW
 	y := (float64(max(canvasRow-1, 0)) + 0.5) * cellH
 	return x, y
