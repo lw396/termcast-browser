@@ -2,18 +2,224 @@ package chrome
 
 import (
 	"context"
+	"errors"
+	"fmt"
 
 	"github.com/lw396/termcast-browser/internal/protocol"
 )
 
-func (c *Client) DispatchMouse(_ context.Context, _ protocol.MouseEvent) error {
-	return ErrNotImplemented
+func (c *Client) DispatchMouse(ctx context.Context, evt protocol.MouseEvent) error {
+	sessionID := c.focusedSessionID()
+	if sessionID == "" {
+		return errors.New("chrome: no focused page attached")
+	}
+
+	params, err := buildCDPMouseParams(evt)
+	if err != nil {
+		return err
+	}
+	_, err = c.call(ctx, cdpRequest{
+		Method:    "Input.dispatchMouseEvent",
+		SessionID: sessionID,
+		Params:    params,
+	})
+	return err
 }
 
-func (c *Client) DispatchKey(_ context.Context, _ protocol.KeyEvent) error {
-	return ErrNotImplemented
+func (c *Client) DispatchKey(ctx context.Context, evt protocol.KeyEvent) error {
+	sessionID := c.focusedSessionID()
+	if sessionID == "" {
+		return errors.New("chrome: no focused page attached")
+	}
+
+	params, err := buildCDPKeyParams(evt)
+	if err != nil {
+		return err
+	}
+	_, err = c.call(ctx, cdpRequest{
+		Method:    "Input.dispatchKeyEvent",
+		SessionID: sessionID,
+		Params:    params,
+	})
+	return err
 }
 
-func (c *Client) SetViewport(_ context.Context, _ protocol.ResizeEvent) error {
-	return ErrNotImplemented
+func (c *Client) SetViewport(ctx context.Context, evt protocol.ResizeEvent) error {
+	sessionID := c.focusedSessionID()
+	if sessionID == "" {
+		return errors.New("chrome: no focused page attached")
+	}
+	if evt.Width <= 0 || evt.Height <= 0 {
+		return fmt.Errorf("chrome: invalid viewport %dx%d", evt.Width, evt.Height)
+	}
+
+	scale := evt.DeviceScaleFactor
+	if scale <= 0 {
+		scale = 1
+	}
+	_, err := c.call(ctx, cdpRequest{
+		Method:    "Emulation.setDeviceMetricsOverride",
+		SessionID: sessionID,
+		Params: map[string]any{
+			"width":             evt.Width,
+			"height":            evt.Height,
+			"deviceScaleFactor": scale,
+			"mobile":            false,
+		},
+	})
+	return err
+}
+
+func buildCDPMouseParams(evt protocol.MouseEvent) (map[string]any, error) {
+	cdpType, err := cdpMouseType(evt.Action)
+	if err != nil {
+		return nil, err
+	}
+	params := map[string]any{
+		"type":      cdpType,
+		"x":         evt.X,
+		"y":         evt.Y,
+		"modifiers": int(evt.Modifiers),
+	}
+	if evt.Action == protocol.MouseWheel {
+		params["deltaX"] = evt.DeltaX
+		params["deltaY"] = evt.DeltaY
+		return params, nil
+	}
+
+	btn, mask := cdpMouseButton(evt.Button)
+	params["button"] = btn
+	switch evt.Action {
+	case protocol.MouseDown:
+		params["clickCount"] = 1
+		params["buttons"] = mask
+	case protocol.MouseUp:
+		params["clickCount"] = 1
+		params["buttons"] = 0
+	case protocol.MouseMove:
+		params["buttons"] = mask
+	}
+	return params, nil
+}
+
+func cdpMouseType(action protocol.MouseAction) (string, error) {
+	switch action {
+	case protocol.MouseMove:
+		return "mouseMoved", nil
+	case protocol.MouseDown:
+		return "mousePressed", nil
+	case protocol.MouseUp:
+		return "mouseReleased", nil
+	case protocol.MouseWheel:
+		return "mouseWheel", nil
+	default:
+		return "", fmt.Errorf("chrome: unsupported mouse action %q", action)
+	}
+}
+
+func cdpMouseButton(btn protocol.MouseButton) (string, int) {
+	switch btn {
+	case protocol.MouseButtonLeft:
+		return "left", 1
+	case protocol.MouseButtonRight:
+		return "right", 2
+	case protocol.MouseButtonMiddle:
+		return "middle", 4
+	default:
+		return "none", 0
+	}
+}
+
+func buildCDPKeyParams(evt protocol.KeyEvent) (map[string]any, error) {
+	cdpType, err := cdpKeyType(evt.Action)
+	if err != nil {
+		return nil, err
+	}
+	params := map[string]any{
+		"type":      cdpType,
+		"modifiers": int(evt.Modifiers),
+	}
+	if evt.Key != "" {
+		params["key"] = evt.Key
+	}
+	if evt.Code != "" {
+		params["code"] = evt.Code
+	}
+	if vk := virtualKeyCode(evt.Key); vk > 0 {
+		params["windowsVirtualKeyCode"] = vk
+		params["nativeVirtualKeyCode"] = vk
+	}
+	if evt.Action == protocol.KeyRepeat {
+		params["autoRepeat"] = true
+	}
+	if evt.Text != "" && evt.Action != protocol.KeyUp {
+		params["text"] = evt.Text
+		params["unmodifiedText"] = evt.Text
+	}
+	return params, nil
+}
+
+func cdpKeyType(action protocol.KeyAction) (string, error) {
+	switch action {
+	case protocol.KeyDown, protocol.KeyRepeat:
+		return "keyDown", nil
+	case protocol.KeyUp:
+		return "keyUp", nil
+	default:
+		return "", fmt.Errorf("chrome: unsupported key action %q", action)
+	}
+}
+
+func virtualKeyCode(key string) int {
+	if len(key) == 1 {
+		ch := key[0]
+		if ch >= 'a' && ch <= 'z' {
+			return int(ch - 'a' + 'A')
+		}
+		if (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == ' ' {
+			return int(ch)
+		}
+	}
+	return specialVirtualKeyCode(key)
+}
+
+func specialVirtualKeyCode(key string) int {
+	switch key {
+	case "Backspace":
+		return 8
+	case "Tab":
+		return 9
+	case "Enter":
+		return 13
+	case "Shift":
+		return 16
+	case "Control":
+		return 17
+	case "Alt":
+		return 18
+	case "Escape":
+		return 27
+	case "PageUp":
+		return 33
+	case "PageDown":
+		return 34
+	case "End":
+		return 35
+	case "Home":
+		return 36
+	case "ArrowLeft":
+		return 37
+	case "ArrowUp":
+		return 38
+	case "ArrowRight":
+		return 39
+	case "ArrowDown":
+		return 40
+	case "Insert":
+		return 45
+	case "Delete":
+		return 46
+	default:
+		return 0
+	}
 }

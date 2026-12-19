@@ -237,6 +237,10 @@ func (d *Daemon) attachAndStream(ctx context.Context, vs *ViewingSession, cdpAdd
 	}
 	defer client.Close()
 
+	if err := applyInitialViewport(ctx, client, vs.ClientHello.Viewport); err != nil {
+		return fmt.Errorf("%w: %v", errBrowserDisconnected, err)
+	}
+
 	if err := sendInitialWorkspaceState(ctx, vs.Session, client.FocusedPageID()); err != nil {
 		return err
 	}
@@ -244,6 +248,8 @@ func (d *Daemon) attachAndStream(ctx context.Context, vs *ViewingSession, cdpAdd
 	codec := media.Codec(cmp.Or(vs.ServerHello.Codec, string(d.cfg.Codec)))
 	enc, err := media.NewFFmpegEncoder(media.EncoderConfig{
 		Codec:     codec,
+		Width:     vs.ClientHello.Viewport.Width,
+		Height:    vs.ClientHello.Viewport.Height,
 		FFmpegBin: d.cfg.FFmpegBin,
 	})
 	if err != nil {
@@ -252,6 +258,17 @@ func (d *Daemon) attachAndStream(ctx context.Context, vs *ViewingSession, cdpAdd
 	defer enc.Close()
 
 	return streamSession(ctx, vs.Session, client, enc)
+}
+
+func applyInitialViewport(ctx context.Context, client *chrome.Client, vp protocol.Viewport) error {
+	if vp.Width <= 0 || vp.Height <= 0 {
+		return nil
+	}
+	return client.SetViewport(ctx, protocol.ResizeEvent{
+		Width:             vp.Width,
+		Height:            vp.Height,
+		DeviceScaleFactor: vp.DeviceScaleFactor,
+	})
 }
 
 func streamSession(ctx context.Context, sess transport.Session, client *chrome.Client, enc media.Encoder) error {
@@ -279,7 +296,7 @@ func streamSession(ctx context.Context, sess transport.Session, client *chrome.C
 		videoErrCh <- pumpCapturedFrames(streamCtx, sess, frames, enc)
 	})
 
-	ctrlErr := pumpControlMessages(streamCtx, sess)
+	ctrlErr := pumpControlMessages(streamCtx, sess, client, enc)
 	cancel()
 	wg.Wait()
 
@@ -324,11 +341,45 @@ func pumpCapturedFrames(ctx context.Context, sess transport.Session, frames <-ch
 	}
 }
 
-func pumpControlMessages(ctx context.Context, sess transport.Session) error {
+func pumpControlMessages(ctx context.Context, sess transport.Session, client *chrome.Client, enc media.Encoder) error {
 	for {
-		if _, err := sess.RecvControl(ctx); err != nil {
+		msg, err := sess.RecvControl(ctx)
+		if err != nil {
 			return err
 		}
+		if err := handleControlMessage(ctx, msg, client, enc); err != nil {
+			if errors.Is(err, chrome.ErrClientClosed) {
+				return fmt.Errorf("%w: %v", errBrowserDisconnected, err)
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+		}
+	}
+}
+
+func handleControlMessage(ctx context.Context, msg protocol.ControlMessage, client *chrome.Client, enc media.Encoder) error {
+	switch msg.Type {
+	case protocol.MessageTypeMouse:
+		if msg.Mouse == nil {
+			return nil
+		}
+		return client.DispatchMouse(ctx, *msg.Mouse)
+	case protocol.MessageTypeKey:
+		if msg.Key == nil {
+			return nil
+		}
+		return client.DispatchKey(ctx, *msg.Key)
+	case protocol.MessageTypeResize:
+		if msg.Resize == nil || msg.Resize.Width <= 0 || msg.Resize.Height <= 0 {
+			return nil
+		}
+		if err := client.SetViewport(ctx, *msg.Resize); err != nil {
+			return err
+		}
+		return enc.Reconfigure(msg.Resize.Width, msg.Resize.Height)
+	default:
+		return nil
 	}
 }
 
