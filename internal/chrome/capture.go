@@ -12,6 +12,7 @@ import (
 	"image/draw"
 	_ "image/jpeg"
 	_ "image/png"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -162,7 +163,9 @@ func (r *captureRunner) handleEvent(evt cdpEvent) {
 		Data      string `json:"data"`
 		SessionID int64  `json:"sessionId"`
 		Metadata  struct {
-			Timestamp float64 `json:"timestamp"`
+			DeviceWidth  float64 `json:"deviceWidth"`
+			DeviceHeight float64 `json:"deviceHeight"`
+			Timestamp    float64 `json:"timestamp"`
 		} `json:"metadata"`
 	}
 	if err := json.Unmarshal(evt.params, &payload); err != nil {
@@ -177,6 +180,10 @@ func (r *captureRunner) handleEvent(evt cdpEvent) {
 		Params:    map[string]any{"sessionId": payload.SessionID},
 	})
 	cancel()
+
+	if w, h := int(math.Round(payload.Metadata.DeviceWidth)), int(math.Round(payload.Metadata.DeviceHeight)); w > 0 && h > 0 {
+		r.client.updateSessionMetrics(curSession, w, h)
+	}
 
 	r.received.Store(true)
 	ts := time.Duration(payload.Metadata.Timestamp * float64(time.Second))

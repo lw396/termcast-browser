@@ -45,9 +45,18 @@ func (c *Client) DispatchKey(ctx context.Context, evt protocol.KeyEvent) error {
 }
 
 func (c *Client) SetViewport(ctx context.Context, evt protocol.ResizeEvent) error {
-	sessionID := c.focusedSessionID()
+	c.mu.Lock()
+	c.lastViewport = evt
+	sessionID := c.sessionID
+	focused := c.pages[c.focusedPageID]
+	isAgent := focused != nil && focused.kind == protocol.WorkspaceAgent
+	c.mu.Unlock()
+
 	if sessionID == "" {
 		return errors.New("chrome: no focused page attached")
+	}
+	if isAgent {
+		return nil
 	}
 	if err := c.applyViewportToSession(ctx, sessionID, evt); err != nil {
 		return err

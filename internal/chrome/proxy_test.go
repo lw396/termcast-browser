@@ -2,8 +2,8 @@ package chrome_test
 
 import (
 	"context"
-	json "encoding/json/v2"
 	"encoding/json/jsontext"
+	json "encoding/json/v2"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,6 +17,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/lw396/termcast-browser/internal/chrome"
+	"github.com/lw396/termcast-browser/internal/protocol"
 )
 
 type fakeTarget struct {
@@ -1236,5 +1237,82 @@ func assertSingleVisibleTarget(t *testing.T, conn *rawCDPConn, check singleTarge
 	if len(ids) != 1 || ids[0] != check.wantID {
 		t.Fatalf("Target.getTargets page ids = %v, want only [%s] (hidden: %s, %s)",
 			ids, check.wantID, check.hiddenUserID, check.hiddenOtherID)
+	}
+}
+
+func TestProxyWatchStateNotifiesOnAgentLifecycleAndPause(t *testing.T) {
+	upstream := newFakeUpstreamCDP(t)
+	upstream.addTarget(fakeTarget{ID: "user-1", Title: "Personal", URL: "https://personal.test"})
+
+	proxy := startTestProxy(t, upstream.addr())
+	proxy.RegisterUserPage("user-1")
+
+	stateCh, unsub := proxy.WatchState()
+	defer unsub()
+
+	agentConn := dialBrowserViaVersion(t, "http://"+proxy.Addr()+"/json/version")
+	createResp := agentConn.call("Target.createTarget", map[string]any{"url": "https://agent.test"})
+	if createResp.Error != nil {
+		t.Fatalf("Target.createTarget error = %+v", createResp.Error)
+	}
+	var created struct {
+		TargetID string `json:"targetId"`
+	}
+	if err := json.Unmarshal(createResp.Result, &created); err != nil {
+		t.Fatalf("decode createTarget: %v", err)
+	}
+
+	waitForProxyState(t, stateCh, func(agents []protocol.PageSummary) bool {
+		return len(agents) == 1 && agents[0].PageID == created.TargetID && !agents[0].AgentPaused
+	})
+
+	if !proxy.IsAgentPage(created.TargetID) {
+		t.Fatalf("IsAgentPage(%q) = false, want true", created.TargetID)
+	}
+	if proxy.IsAgentPage("user-1") {
+		t.Fatal("IsAgentPage(user-1) = true, want false")
+	}
+
+	// RegisterUserPage must not overwrite an existing Agent Space target.
+	proxy.RegisterUserPage(created.TargetID)
+	if !proxy.IsAgentPage(created.TargetID) {
+		t.Fatalf("RegisterUserPage overwrote Agent Space target %q", created.TargetID)
+	}
+
+	if err := proxy.SetAgentPaused("agent", true); err != nil {
+		t.Fatalf("SetAgentPaused(true) error = %v", err)
+	}
+	waitForProxyState(t, stateCh, func(agents []protocol.PageSummary) bool {
+		return len(agents) == 1 && agents[0].AgentPaused
+	})
+
+	proxy.UnregisterPage(created.TargetID)
+	waitForProxyState(t, stateCh, func(agents []protocol.PageSummary) bool {
+		return len(agents) == 0
+	})
+}
+
+func waitForProxyState(
+	t *testing.T,
+	ch <-chan protocol.WorkspaceState,
+	pred func([]protocol.PageSummary) bool,
+) {
+	t.Helper()
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case st := <-ch:
+			var agents []protocol.PageSummary
+			for _, p := range st.Pages {
+				if p.Kind == protocol.WorkspaceAgent {
+					agents = append(agents, p)
+				}
+			}
+			if pred(agents) {
+				return
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for Proxy WatchState update")
+		}
 	}
 }

@@ -333,3 +333,128 @@ func (p *interactiveDOMPage) waitFor(t *testing.T, timeout time.Duration, pred f
 	p.mu.Unlock()
 	t.Fatalf("timed out waiting for DOM state, last snapshot = %+v", snap)
 }
+
+func TestClientSelectAgentPagePreservesViewportAndQueriesLayoutMetrics(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	var mu sync.Mutex
+	var recorded []recordedCDPCommand
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+
+		for {
+			_, raw, err := conn.Read(r.Context())
+			if err != nil {
+				return
+			}
+			var req struct {
+				ID        int64          `json:"id"`
+				Method    string         `json:"method"`
+				SessionID string         `json:"sessionId"`
+				Params    map[string]any `json:"params"`
+			}
+			if err := json.Unmarshal(raw, &req); err != nil {
+				return
+			}
+			var result any = map[string]any{}
+			switch req.Method {
+			case "Target.getTargets":
+				// Put agent-1 BEFORE user-1 with a non-blank URL to prove exclude filter skips agent-1!
+				result = map[string]any{"targetInfos": []map[string]any{
+					{"targetId": "agent-1", "type": "page", "title": "Agent Task", "url": "https://agent.test"},
+					{"targetId": "user-1", "type": "page", "title": "Personal", "url": "about:blank"},
+				}}
+			case "Target.attachToTarget":
+				tid, _ := req.Params["targetId"].(string)
+				result = map[string]any{"sessionId": "sess-" + tid}
+			case "Page.getLayoutMetrics":
+				if req.SessionID == "sess-agent-1" {
+					result = map[string]any{
+						"cssLayoutViewport": map[string]any{"clientWidth": 1200, "clientHeight": 600},
+					}
+				}
+			case "Target.getTargetInfo":
+				tid, _ := req.Params["targetId"].(string)
+				result = map[string]any{"targetInfo": map[string]any{
+					"targetId": tid, "type": "page", "title": "Agent Task", "url": "https://agent.test",
+				}}
+			case "Target.activateTarget", "Target.setDiscoverTargets", "Page.enable":
+			default:
+				mu.Lock()
+				recorded = append(recorded, recordedCDPCommand{
+					Method:    req.Method,
+					SessionID: req.SessionID,
+					Params:    req.Params,
+				})
+				mu.Unlock()
+			}
+			resp, _ := json.Marshal(map[string]any{"id": req.ID, "result": result})
+			if err := conn.Write(r.Context(), websocket.MessageText, resp); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	client := chrome.NewClient(wsURL)
+	t.Cleanup(func() { _ = client.Close() })
+	client.SetExcludeInitialTarget(func(id string) bool { return id == "agent-1" })
+
+	if err := client.Connect(ctx); err != nil {
+		t.Fatalf("Connect() error = %v", err)
+	}
+	if got := client.FocusedPageID(); got != "user-1" {
+		t.Fatalf("initial FocusedPageID() = %q, want user-1 (must skip agent-1)", got)
+	}
+
+	client.SyncAgentPages([]protocol.PageSummary{
+		{PageID: "agent-1", Space: "agent", Kind: protocol.WorkspaceAgent, Title: "Agent Task", URL: "https://agent.test"},
+	})
+	if err := client.SetViewport(ctx, protocol.ResizeEvent{Width: 800, Height: 440}); err != nil {
+		t.Fatalf("SetViewport(user) error = %v", err)
+	}
+	if err := client.SelectPage(ctx, "agent-1"); err != nil {
+		t.Fatalf("SelectPage(agent-1) error = %v", err)
+	}
+
+	focused, ok := client.FocusedPage()
+	if !ok || focused.PageID != "agent-1" || focused.Kind != protocol.WorkspaceAgent || focused.Width != 1200 || focused.Height != 600 {
+		t.Fatalf("FocusedPage() after SelectPage(agent-1) = %+v, ok=%v, want 1200x600 agent page", focused, ok)
+	}
+
+	// Resizing while focused on Agent Space must NOT send Emulation.setDeviceMetricsOverride to agent-1.
+	if err := client.SetViewport(ctx, protocol.ResizeEvent{Width: 500, Height: 300}); err != nil {
+		t.Fatalf("SetViewport(while on agent) error = %v", err)
+	}
+	// Switching back to User Space must apply the latest saved Viewer viewport (500x300).
+	if err := client.SelectPage(ctx, "user-1"); err != nil {
+		t.Fatalf("SelectPage(user-1) error = %v", err)
+	}
+
+	mu.Lock()
+	cmds := append([]recordedCDPCommand(nil), recorded...)
+	mu.Unlock()
+
+	var userEmulations []recordedCDPCommand
+	for _, cmd := range cmds {
+		if cmd.Method == "Emulation.setDeviceMetricsOverride" {
+			if cmd.SessionID == "sess-agent-1" {
+				t.Fatalf("forbidden Emulation.setDeviceMetricsOverride sent to Agent Space session: %+v", cmd)
+			}
+			userEmulations = append(userEmulations, cmd)
+		}
+	}
+	if len(userEmulations) != 2 {
+		t.Fatalf("expected 2 User Space emulations (800x440 then 500x300 on return), got %+v", userEmulations)
+	}
+	if userEmulations[1].Params["width"] != float64(500) || userEmulations[1].Params["height"] != float64(300) {
+		t.Fatalf("second User Space emulation = %+v, want 500x300", userEmulations[1].Params)
+	}
+}

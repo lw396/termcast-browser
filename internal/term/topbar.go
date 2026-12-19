@@ -143,6 +143,23 @@ func (b *TopBar) FocusedPageID() string {
 	return b.state.FocusedPageID
 }
 
+func (b *TopBar) FocusedPage() (protocol.PageSummary, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.focusedPageLocked()
+}
+
+func (b *TopBar) IsSpacePaused(space string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, p := range b.state.Pages {
+		if p.Kind == protocol.WorkspaceAgent && p.Space == space {
+			return p.AgentPaused
+		}
+	}
+	return false
+}
+
 func (b *TopBar) AdjacentPageID(delta int) string {
 	b.mu.Lock()
 	defer b.mu.Unlock()

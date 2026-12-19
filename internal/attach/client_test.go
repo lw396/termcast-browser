@@ -1122,3 +1122,235 @@ func waitForKittyCenterColor(t *testing.T, out *syncBuffer, match func(r, g, b b
 	}
 	t.Fatalf("timed out waiting for latest Kitty frame to match expected color")
 }
+
+func TestAttachAgentSpaceAspectFitLetterboxClickAndTakeoverPause(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping subprocess build test in short mode")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+
+	gotMouse := make(chan protocol.MouseEvent, 4)
+	gotTakeover := make(chan protocol.TakeoverEvent, 4)
+	env := newAttachTestEnv(t, ctx)
+
+	daemon, err := serve.NewDaemon(serve.DaemonConfig{
+		SocketPath: env.sockPath,
+		OnSession: func(sessCtx context.Context, vs *serve.ViewingSession) error {
+			return runFakeAgentSpaceSession(sessCtx, vs, gotMouse, gotTakeover)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewDaemon() error = %v", err)
+	}
+	dCtx, dCancel := context.WithCancel(ctx)
+	dDone := make(chan error, 1)
+	go func() { dDone <- daemon.Run(dCtx) }()
+	t.Cleanup(func() { dCancel(); <-dDone })
+	<-daemon.Ready()
+
+	inR, inW := io.Pipe()
+	t.Cleanup(func() { _ = inW.Close(); _ = inR.Close() })
+	out := &syncBuffer{}
+	// 60x20 terminal, 600x400 px -> cell 10x20, top bar 2 rows (40 px), canvas 600x360 px.
+	// Agent page is 1200x600 -> aspect-fit into 600x360 => ContentW=600, ContentH=300, ContentY=30 (30px top/bottom bars).
+	winSrc := newFakeWinSizeSource(term.WinSize{Cols: 60, Rows: 20, WidthPx: 600, HeightPx: 400})
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	client := attach.NewClient(attach.Config{
+		Host:       "local-test-host",
+		SSHBin:     env.sshHelper,
+		RemoteBin:  env.binPath,
+		SocketPath: env.sockPath,
+		Codec:      media.CodecVP8,
+		Stdin:      inR,
+		Stdout:     out,
+		WinSize:    winSrc,
+	})
+	t.Cleanup(func() { _ = client.Close() })
+
+	runDone := make(chan error, 1)
+	go func() { runDone <- client.Run(runCtx) }()
+
+	waitForOutputContains(t, out, "[agent]", "[agent:LIVE]")
+	// Verify rendered Kitty frame is letterboxed to 600x360 with black top/bottom bars and blue center.
+	waitForLetterboxedBlueFrame(t, out, 600, 360)
+
+	// Click in top letterbox bar (row 3 -> canvasY=10 < 30) then click content (col 47, row 6 -> canvas (465, 70) -> page (930, 80)).
+	_, _ = io.WriteString(inW, "\x1b[<0;30;3M\x1b[<0;47;6M\x1b[<0;47;6m")
+	select {
+	case m := <-gotMouse:
+		if m.Action != protocol.MouseDown || m.X < 929 || m.X > 931 || m.Y < 79 || m.Y > 81 {
+			t.Fatalf("first forwarded MouseDown = (%.2f, %.2f) action=%s, want (930, 80) down", m.X, m.Y, m.Action)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for mapped Agent Space mouse click")
+	}
+	// Drain matching MouseUp.
+	select {
+	case <-gotMouse:
+	case <-time.After(2 * time.Second):
+	}
+
+	// Resize to a wide short canvas (1000x300) -> horizontal pillarbox (ContentX=200, ContentW=600, ContentH=300).
+	// Static Agent page must immediately re-render pillarboxed from cached frame and map clicks across ContentX=200.
+	winSrc.push(term.WinSize{Cols: 100, Rows: 17, WidthPx: 1000, HeightPx: 340})
+	waitForPillarboxedBlueFrame(t, out, 1000, 300)
+
+	// Col 5 -> canvasX=45 (< 200 left pillarbox) dropped; Col 51, Row 10 -> canvas (505, 150) -> rel (305, 150) -> page (610, 300).
+	_, _ = io.WriteString(inW, "\x1b[<0;5;10M\x1b[<0;51;10M\x1b[<0;51;10m")
+	select {
+	case m := <-gotMouse:
+		if m.Action != protocol.MouseDown || m.X < 609 || m.X > 611 || m.Y < 299 || m.Y > 301 {
+			t.Fatalf("pillarbox MouseDown = (%.2f, %.2f) action=%s, want (610, 300) down", m.X, m.Y, m.Action)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for pillarbox mapped Agent Space click")
+	}
+
+	// Resize back to 60 cols so row 2 pause badge click coordinates are predictable.
+	winSrc.push(term.WinSize{Cols: 60, Rows: 20, WidthPx: 600, HeightPx: 400})
+	waitForOutputContains(t, out, "[agent:LIVE]")
+
+	// Press Ctrl+Shift+P -> must send TakeoverEvent{Space: "agent", Paused: true}.
+	_, _ = io.WriteString(inW, "\x1b[112;6u")
+	select {
+	case tk := <-gotTakeover:
+		if tk.Space != "agent" || !tk.Paused {
+			t.Fatalf("first TakeoverEvent = %+v, want {agent true}", tk)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Ctrl+Shift+P TakeoverEvent")
+	}
+	waitForOutputContains(t, out, "[agent:PAUSED]")
+
+	// Click Row 2 pause badge near right edge (col 55, row 2 on 60-col terminal) -> resumes agent.
+	_, _ = io.WriteString(inW, "\x1b[<0;55;2M\x1b[<0;55;2m")
+	select {
+	case tk := <-gotTakeover:
+		if tk.Space != "agent" || tk.Paused {
+			t.Fatalf("second TakeoverEvent = %+v, want {agent false}", tk)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for topbar click resume TakeoverEvent")
+	}
+	waitForOutputContains(t, out, "[agent:LIVE]")
+
+	runCancel()
+	if err := <-runDone; err != nil {
+		t.Fatalf("client.Run() shutdown error = %v", err)
+	}
+}
+
+func runFakeAgentSpaceSession(
+	ctx context.Context,
+	vs *serve.ViewingSession,
+	gotMouse chan<- protocol.MouseEvent,
+	gotTakeover chan<- protocol.TakeoverEvent,
+) error {
+	state := protocol.WorkspaceState{
+		FocusedPageID: "agent-1",
+		Pages: []protocol.PageSummary{
+			{PageID: "user-1", Space: "user", Kind: protocol.WorkspaceUser, Title: "Home", URL: "https://home.test"},
+			{PageID: "agent-1", Space: "agent", Kind: protocol.WorkspaceAgent, Title: "Task", URL: "https://agent.test", Width: 1200, Height: 600},
+		},
+	}
+	if err := vs.Session.SendControl(ctx, protocol.ControlMessage{
+		Type:           protocol.MessageTypeWorkspaceState,
+		WorkspaceState: &state,
+	}); err != nil {
+		return err
+	}
+
+	enc, err := media.NewFFmpegEncoder(media.EncoderConfig{
+		Codec:  media.Codec(vs.ServerHello.Codec),
+		Width:  1200,
+		Height: 600,
+		FPS:    15,
+	})
+	if err != nil {
+		return err
+	}
+	defer enc.Close()
+
+	rgba := make([]byte, 1200*600*4)
+	for i := 0; i < len(rgba); i += 4 {
+		rgba[i], rgba[i+1], rgba[i+2], rgba[i+3] = 20, 50, 230, 255
+	}
+	pkt, err := enc.Encode(&media.Frame{
+		Width: 1200, Height: 600, Stride: 1200 * 4, Format: media.PixelFormatRGBA, Data: rgba,
+	})
+	if err != nil {
+		return err
+	}
+	if err := vs.Session.SendVideo(ctx, transport.VideoPacket{
+		Codec: string(pkt.Codec), Data: pkt.Data, Timestamp: pkt.Timestamp, KeyFrame: pkt.KeyFrame,
+	}); err != nil {
+		return err
+	}
+
+	for {
+		msg, err := vs.Session.RecvControl(ctx)
+		if err != nil {
+			return err
+		}
+		if msg.Type == protocol.MessageTypeMouse && msg.Mouse != nil {
+			gotMouse <- *msg.Mouse
+		}
+		if msg.Type == protocol.MessageTypeTakeover && msg.Takeover != nil {
+			gotTakeover <- *msg.Takeover
+			state.Pages[1].AgentPaused = msg.Takeover.Paused
+			_ = vs.Session.SendControl(ctx, protocol.ControlMessage{
+				Type:           protocol.MessageTypeWorkspaceState,
+				WorkspaceState: &state,
+			})
+		}
+	}
+}
+
+func waitForLetterboxedBlueFrame(t *testing.T, out *syncBuffer, wantW, wantH int) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, f := range decodeAllKittyFrames(out.String()) {
+			if f.width != wantW || f.height != wantH || len(f.rgba) != wantW*wantH*4 {
+				continue
+			}
+			topIdx := (10*f.width + f.width/2) * 4
+			midIdx := ((f.height/2)*f.width + f.width/2) * 4
+			botIdx := ((f.height-10)*f.width + f.width/2) * 4
+			topBlack := f.rgba[topIdx] < 15 && f.rgba[topIdx+1] < 15 && f.rgba[topIdx+2] < 15
+			botBlack := f.rgba[botIdx] < 15 && f.rgba[botIdx+1] < 15 && f.rgba[botIdx+2] < 15
+			midBlue := f.rgba[midIdx] < 80 && f.rgba[midIdx+1] < 110 && f.rgba[midIdx+2] > 170
+			if topBlack && botBlack && midBlue {
+				return
+			}
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %dx%d letterboxed blue Kitty frame", wantW, wantH)
+}
+
+func waitForPillarboxedBlueFrame(t *testing.T, out *syncBuffer, wantW, wantH int) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, f := range decodeAllKittyFrames(out.String()) {
+			if f.width != wantW || f.height != wantH || len(f.rgba) != wantW*wantH*4 {
+				continue
+			}
+			leftIdx := ((f.height/2)*f.width + 20) * 4
+			midIdx := ((f.height/2)*f.width + f.width/2) * 4
+			rightIdx := ((f.height/2)*f.width + (f.width - 20)) * 4
+			leftBlack := f.rgba[leftIdx] < 15 && f.rgba[leftIdx+1] < 15 && f.rgba[leftIdx+2] < 15
+			rightBlack := f.rgba[rightIdx] < 15 && f.rgba[rightIdx+1] < 15 && f.rgba[rightIdx+2] < 15
+			midBlue := f.rgba[midIdx] < 80 && f.rgba[midIdx+1] < 110 && f.rgba[midIdx+2] > 170
+			if leftBlack && rightBlack && midBlue {
+				return
+			}
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %dx%d pillarboxed blue Kitty frame", wantW, wantH)
+}

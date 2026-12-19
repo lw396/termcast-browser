@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/lw396/termcast-browser/internal/chrome"
 	"github.com/lw396/termcast-browser/internal/media"
 	"github.com/lw396/termcast-browser/internal/protocol"
@@ -859,4 +860,251 @@ func waitForDecodedColor(
 		}
 	}
 	t.Fatal("timed out waiting for decoded video frame matching color")
+}
+
+func TestDaemonAgentSpaceSyncViewportPreservationAndTakeover(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real Chrome + ffmpeg Agent Space daemon test in short mode")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 35*time.Second)
+	defer cancel()
+
+	userPage := newDaemonInteractivePage(t)
+	agentPage := newDaemonInteractivePage(t)
+
+	sockPath := filepath.Join(t.TempDir(), "agent-space.sock")
+	daemon, err := NewDaemon(DaemonConfig{
+		SocketPath:    sockPath,
+		CDPProxyAddr:  "127.0.0.1:0",
+		UserDataDir:   filepath.Join(t.TempDir(), "profile"),
+		InitialURL:    userPage.url,
+		InitialWidth:  480,
+		InitialHeight: 280,
+		Codec:         media.CodecVP8,
+	})
+	if err != nil {
+		t.Fatalf("NewDaemon() error = %v", err)
+	}
+	dCtx, dCancel := context.WithCancel(ctx)
+	dDone := make(chan error, 1)
+	go func() { dDone <- daemon.Run(dCtx) }()
+	t.Cleanup(func() { dCancel(); <-dDone })
+	waitReady(t, daemon.Ready(), dDone)
+
+	sess, hello := dialAndHandshakeWithViewport(t, ctx, sockPath, protocol.Viewport{Width: 480, Height: 280})
+	defer sess.Close()
+
+	dec, err := media.NewFFmpegDecoder(media.DecoderConfig{Codec: media.Codec(hello.Codec)})
+	if err != nil {
+		t.Fatalf("NewFFmpegDecoder() error = %v", err)
+	}
+	defer dec.Close()
+
+	initial := waitForSessionWorkspaceState(t, ctx, sess, func(s protocol.WorkspaceState) bool {
+		return len(s.Pages) == 1 && s.FocusedPageID != ""
+	})
+	userPageID := initial.FocusedPageID
+
+	// Connect an external Agent CDP client via the proxy and create an Agent page at 1000x500.
+	agentCDP := dialDaemonProxyCDP(t, ctx, daemon.CDPProxyAddr())
+	agentPageID, agentSessID := agentCDP.createAndAttach(t, ctx, "about:blank")
+	agentCDP.mustCall(t, ctx, agentSessID, "Emulation.setDeviceMetricsOverride", map[string]any{
+		"width": 1000, "height": 500, "deviceScaleFactor": 1, "mobile": false,
+	})
+	agentCDP.mustCall(t, ctx, agentSessID, "Page.navigate", map[string]any{"url": agentPage.url})
+	agentPage.waitFor(t, 5*time.Second, func(s daemonPageState) bool {
+		return s.width == 1000 && s.height == 500
+	})
+
+	// Viewer must automatically receive the new Agent Space page in WorkspaceState.
+	waitForSessionWorkspaceState(t, ctx, sess, func(s protocol.WorkspaceState) bool {
+		for _, p := range s.Pages {
+			if p.PageID == agentPageID && p.Kind == protocol.WorkspaceAgent && p.Space == "agent" {
+				return true
+			}
+		}
+		return false
+	})
+
+	// Switch Focused Page to Agent Space page -> must report 1000x500 and stream 1000x500 frames.
+	if err := sess.SendControl(ctx, protocol.ControlMessage{
+		Type: protocol.MessageTypeTab,
+		Tab:  &protocol.TabEvent{Action: protocol.TabSelect, PageID: agentPageID},
+	}); err != nil {
+		t.Fatalf("SendControl(select agent) error = %v", err)
+	}
+	waitForSessionWorkspaceState(t, ctx, sess, func(s protocol.WorkspaceState) bool {
+		for _, p := range s.Pages {
+			if p.PageID == agentPageID && s.FocusedPageID == agentPageID && p.Width == 1000 && p.Height == 500 {
+				return true
+			}
+		}
+		return false
+	})
+	waitForDecodedFrameSize(t, ctx, sess, dec, 1000, 500)
+
+	// Send ResizeEvent while watching Agent Space -> Agent viewport MUST stay 1000x500!
+	if err := sess.SendControl(ctx, protocol.ControlMessage{
+		Type:   protocol.MessageTypeResize,
+		Resize: &protocol.ResizeEvent{Width: 400, Height: 300},
+	}); err != nil {
+		t.Fatalf("SendControl(resize while on agent) error = %v", err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	agentPage.mu.Lock()
+	gotAgentW, gotAgentH := agentPage.cur.width, agentPage.cur.height
+	agentPage.mu.Unlock()
+	if gotAgentW != 1000 || gotAgentH != 500 {
+		t.Fatalf("Agent Space viewport mutated after Viewer resize: got %dx%d, want 1000x500", gotAgentW, gotAgentH)
+	}
+
+	// Pause Agent Space via TakeoverEvent -> WorkspaceState updates and Agent writes fail clearly.
+	if err := sess.SendControl(ctx, protocol.ControlMessage{
+		Type:     protocol.MessageTypeTakeover,
+		Takeover: &protocol.TakeoverEvent{Space: "agent", Paused: true},
+	}); err != nil {
+		t.Fatalf("SendControl(takeover pause) error = %v", err)
+	}
+	waitForSessionWorkspaceState(t, ctx, sess, func(s protocol.WorkspaceState) bool {
+		for _, p := range s.Pages {
+			if p.PageID == agentPageID && p.AgentPaused {
+				return true
+			}
+		}
+		return false
+	})
+
+	pausedErr := agentCDP.callRaw(t, ctx, agentSessID, "Runtime.evaluate", map[string]any{"expression": "1+1"})
+	if pausedErr == "" || !strings.Contains(strings.ToLower(pausedErr), "takeover") {
+		t.Fatalf("Agent write while paused error = %q, want clear takeover error", pausedErr)
+	}
+
+	// Resume Agent Space -> WorkspaceState clears pause and Agent writes succeed again.
+	if err := sess.SendControl(ctx, protocol.ControlMessage{
+		Type:     protocol.MessageTypeTakeover,
+		Takeover: &protocol.TakeoverEvent{Space: "agent", Paused: false},
+	}); err != nil {
+		t.Fatalf("SendControl(takeover resume) error = %v", err)
+	}
+	waitForSessionWorkspaceState(t, ctx, sess, func(s protocol.WorkspaceState) bool {
+		for _, p := range s.Pages {
+			if p.PageID == agentPageID && !p.AgentPaused {
+				return true
+			}
+		}
+		return false
+	})
+	if errMsg := agentCDP.callRaw(t, ctx, agentSessID, "Runtime.evaluate", map[string]any{"expression": "1+1"}); errMsg != "" {
+		t.Fatalf("Agent write after resume failed: %s", errMsg)
+	}
+
+	// Switching back to User Space applies the saved 400x300 Viewer viewport.
+	if err := sess.SendControl(ctx, protocol.ControlMessage{
+		Type: protocol.MessageTypeTab,
+		Tab:  &protocol.TabEvent{Action: protocol.TabSelect, PageID: userPageID},
+	}); err != nil {
+		t.Fatalf("SendControl(select user) error = %v", err)
+	}
+	userPage.waitFor(t, 5*time.Second, func(s daemonPageState) bool {
+		return s.width == 400 && s.height == 300
+	})
+}
+
+type daemonTestCDP struct {
+	conn   *websocket.Conn
+	nextID int64
+}
+
+func dialDaemonProxyCDP(t *testing.T, ctx context.Context, addr string) *daemonTestCDP {
+	t.Helper()
+	resp, err := http.Get("http://" + addr + "/json/version")
+	if err != nil {
+		t.Fatalf("GET /json/version error = %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	var ver struct {
+		WS string `json:"webSocketDebuggerUrl"`
+	}
+	if err := json.Unmarshal(body, &ver); err != nil || ver.WS == "" {
+		t.Fatalf("decode /json/version %q: %v", string(body), err)
+	}
+	conn, _, err := websocket.Dial(ctx, ver.WS, nil)
+	if err != nil {
+		t.Fatalf("dial %s error = %v", ver.WS, err)
+	}
+	conn.SetReadLimit(16 << 20)
+	t.Cleanup(func() { _ = conn.CloseNow() })
+	return &daemonTestCDP{conn: conn}
+}
+
+func (c *daemonTestCDP) callRaw(t *testing.T, ctx context.Context, sessionID, method string, params any) string {
+	t.Helper()
+	_, errMsg := c.callFull(t, ctx, sessionID, method, params)
+	return errMsg
+}
+
+func (c *daemonTestCDP) mustCall(t *testing.T, ctx context.Context, sessionID, method string, params any) []byte {
+	t.Helper()
+	res, errMsg := c.callFull(t, ctx, sessionID, method, params)
+	if errMsg != "" {
+		t.Fatalf("CDP %s error: %s", method, errMsg)
+	}
+	return res
+}
+
+func (c *daemonTestCDP) callFull(t *testing.T, ctx context.Context, sessionID, method string, params any) ([]byte, string) {
+	t.Helper()
+	c.nextID++
+	id := c.nextID
+	req := map[string]any{"id": id, "method": method}
+	if sessionID != "" {
+		req["sessionId"] = sessionID
+	}
+	if params != nil {
+		req["params"] = params
+	}
+	raw, _ := json.Marshal(req)
+	if err := c.conn.Write(ctx, websocket.MessageText, raw); err != nil {
+		t.Fatalf("CDP write %s: %v", method, err)
+	}
+	for {
+		_, data, err := c.conn.Read(ctx)
+		if err != nil {
+			t.Fatalf("CDP read %s: %v", method, err)
+		}
+		var env map[string]any
+		if json.Unmarshal(data, &env) != nil {
+			continue
+		}
+		idF, ok := env["id"].(float64)
+		if !ok || int64(idF) != id {
+			continue
+		}
+		if errObj, ok := env["error"].(map[string]any); ok {
+			msgStr, _ := errObj["message"].(string)
+			return nil, msgStr
+		}
+		resBytes, _ := json.Marshal(env["result"])
+		return resBytes, ""
+	}
+}
+
+func (c *daemonTestCDP) createAndAttach(t *testing.T, ctx context.Context, url string) (string, string) {
+	t.Helper()
+	createdBytes := c.mustCall(t, ctx, "", "Target.createTarget", map[string]any{"url": url})
+	var created struct {
+		TargetID string `json:"targetId"`
+	}
+	_ = json.Unmarshal(createdBytes, &created)
+	attachedBytes := c.mustCall(t, ctx, "", "Target.attachToTarget", map[string]any{
+		"targetId": created.TargetID,
+		"flatten":  true,
+	})
+	var attached struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.Unmarshal(attachedBytes, &attached)
+	return created.TargetID, attached.SessionID
 }

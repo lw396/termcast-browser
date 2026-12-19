@@ -7,6 +7,7 @@ import (
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -67,14 +68,15 @@ type eventSubscription struct {
 }
 
 type managedPage struct {
-	pageID    string
-	sessionID string
-	space     string
-	kind      protocol.WorkspaceKind
-	title     string
-	url       string
-	width     int
-	height    int
+	pageID      string
+	sessionID   string
+	space       string
+	kind        protocol.WorkspaceKind
+	title       string
+	url         string
+	agentPaused bool
+	width       int
+	height      int
 }
 
 type cdpTargetInfo struct {
@@ -96,14 +98,15 @@ type Client struct {
 	pending map[int64]chan cdpResponse
 	subs    []eventSubscription
 
-	focusedPageID string
-	sessionID     string
-	pages         map[string]*managedPage
-	pageOrder     []string
-	sessionToPage map[string]string
-	lastViewport  protocol.ResizeEvent
-	stateWatchers map[int64]chan protocol.WorkspaceState
-	focusWatchers map[int64]chan string
+	focusedPageID        string
+	sessionID            string
+	pages                map[string]*managedPage
+	pageOrder            []string
+	sessionToPage        map[string]string
+	lastViewport         protocol.ResizeEvent
+	excludeInitialTarget func(string) bool
+	stateWatchers        map[int64]chan protocol.WorkspaceState
+	focusWatchers        map[int64]chan string
 
 	done      chan struct{}
 	readDone  chan struct{}
@@ -153,10 +156,46 @@ func (c *Client) Connect(ctx context.Context) error {
 	return nil
 }
 
+func (c *Client) SetExcludeInitialTarget(fn func(string) bool) {
+	c.mu.Lock()
+	c.excludeInitialTarget = fn
+	c.mu.Unlock()
+}
+
 func (c *Client) FocusedPageID() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.focusedPageID
+}
+
+func (c *Client) FocusedPage() (protocol.PageSummary, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	p, ok := c.pages[c.focusedPageID]
+	if !ok {
+		return protocol.PageSummary{}, false
+	}
+	return pageSummaryFromManaged(p), true
+}
+
+func (c *Client) SyncAgentPages(agentPages []protocol.PageSummary) {
+	c.mu.Lock()
+	res := c.syncAgentPagesLocked(agentPages)
+	c.mu.Unlock()
+
+	for _, id := range res.refreshIDs {
+		go c.refreshTargetInfo(id)
+	}
+	if res.refocusID != "" {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), cdpAckTimeout)
+			defer cancel()
+			_ = c.SelectPage(ctx, res.refocusID)
+		}()
+	}
+	if res.changed {
+		c.notifyState()
+	}
 }
 
 func (c *Client) WorkspaceState() protocol.WorkspaceState {
@@ -239,7 +278,9 @@ func (c *Client) NewTab(ctx context.Context, targetURL string) (string, error) {
 	c.mu.Unlock()
 
 	if vp.Width > 0 && vp.Height > 0 {
-		_ = c.applyViewportToSession(ctx, sessionID, vp)
+		if err := c.applyViewportToSession(ctx, sessionID, vp); err == nil {
+			c.setPageMetrics(targetID, vp.Width, vp.Height)
+		}
 	}
 	_, _ = c.call(ctx, cdpRequest{
 		Method: "Target.activateTarget",
@@ -289,8 +330,15 @@ func (c *Client) SelectPage(ctx context.Context, pageID string) error {
 		}
 	}
 
-	if kind == protocol.WorkspaceUser && vp.Width > 0 && vp.Height > 0 && (curW != vp.Width || curH != vp.Height) {
-		_ = c.applyViewportToSession(ctx, sessionID, vp)
+	nextW, nextH := curW, curH
+	if kind == protocol.WorkspaceUser {
+		if vp.Width > 0 && vp.Height > 0 && (curW != vp.Width || curH != vp.Height) {
+			if err := c.applyViewportToSession(ctx, sessionID, vp); err == nil {
+				nextW, nextH = vp.Width, vp.Height
+			}
+		}
+	} else if m, err := c.queryLayoutMetrics(ctx, sessionID); err == nil && m.width > 0 && m.height > 0 {
+		nextW, nextH = m.width, m.height
 	}
 	if _, err := c.call(ctx, cdpRequest{
 		Method: "Target.activateTarget",
@@ -302,6 +350,10 @@ func (c *Client) SelectPage(ctx context.Context, pageID string) error {
 	c.mu.Lock()
 	if p, exists := c.pages[pageID]; exists {
 		p.sessionID = sessionID
+		if nextW > 0 && nextH > 0 {
+			p.width = nextW
+			p.height = nextH
+		}
 		c.sessionToPage[sessionID] = pageID
 		c.focusedPageID = pageID
 		c.sessionID = sessionID
@@ -310,6 +362,9 @@ func (c *Client) SelectPage(ctx context.Context, pageID string) error {
 
 	c.notifyFocus(sessionID)
 	c.notifyState()
+	if kind == protocol.WorkspaceAgent {
+		go c.refreshSessionMetadata(sessionID)
+	}
 	return nil
 }
 
@@ -547,9 +602,18 @@ func (c *Client) handleTargetDestroyed(evt cdpEvent) {
 	if err := json.Unmarshal(evt.params, &payload); err != nil || payload.TargetID == "" {
 		return
 	}
-	if c.removePage(payload.TargetID) {
-		c.notifyState()
+	removed, replacementID := c.removePageWithReplacement(payload.TargetID)
+	if !removed {
+		return
 	}
+	if replacementID != "" {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), cdpAckTimeout)
+			defer cancel()
+			_ = c.SelectPage(ctx, replacementID)
+		}()
+	}
+	c.notifyState()
 }
 
 func (c *Client) handleFrameNavigated(evt cdpEvent) {
@@ -736,7 +800,7 @@ func (c *Client) findOrCreatePageTarget(ctx context.Context) (cdpTargetInfo, err
 
 	var fallback cdpTargetInfo
 	for _, info := range list.TargetInfos {
-		if info.Type != "page" {
+		if info.Type != "page" || c.isExcludedInitialTarget(info.TargetID) {
 			continue
 		}
 		if info.URL != "" && info.URL != "about:blank" {
@@ -786,7 +850,7 @@ func (c *Client) upsertPageLocked(info cdpTargetInfo, sessionID string) {
 			kind:   protocol.WorkspaceUser,
 		}
 		c.pages[info.TargetID] = page
-		c.pageOrder = append(c.pageOrder, info.TargetID)
+		c.insertUserOrderLocked(info.TargetID)
 	}
 	if sessionID != "" {
 		page.sessionID = sessionID
@@ -795,13 +859,34 @@ func (c *Client) upsertPageLocked(info cdpTargetInfo, sessionID string) {
 	updateManagedPageMeta(page, info)
 }
 
+func (c *Client) insertUserOrderLocked(pageID string) {
+	insertAt := len(c.pageOrder)
+	for i, id := range c.pageOrder {
+		if pg, ok := c.pages[id]; ok && pg.kind == protocol.WorkspaceAgent {
+			insertAt = i
+			break
+		}
+	}
+	c.pageOrder = slices.Insert(c.pageOrder, insertAt, pageID)
+}
+
 func (c *Client) removePage(pageID string) bool {
+	removed, _ := c.removePageWithReplacement(pageID)
+	return removed
+}
+
+func (c *Client) removePageWithReplacement(pageID string) (bool, string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	page, ok := c.pages[pageID]
 	if !ok {
-		return false
+		return false, ""
+	}
+	wasFocused := c.focusedPageID == pageID
+	replacementID := ""
+	if wasFocused {
+		replacementID = c.pickReplacementLocked(pageID)
 	}
 	delete(c.pages, pageID)
 	if page.sessionID != "" {
@@ -810,11 +895,11 @@ func (c *Client) removePage(pageID string) bool {
 	if idx := slices.Index(c.pageOrder, pageID); idx >= 0 {
 		c.pageOrder = slices.Delete(c.pageOrder, idx, idx+1)
 	}
-	if c.focusedPageID == pageID {
+	if wasFocused {
 		c.focusedPageID = ""
 		c.sessionID = ""
 	}
-	return true
+	return true, replacementID
 }
 
 func (c *Client) pickReplacementLocked(closingID string) string {
@@ -835,19 +920,268 @@ func (c *Client) workspaceStateLocked() protocol.WorkspaceState {
 		if !ok {
 			continue
 		}
-		pages = append(pages, protocol.PageSummary{
-			PageID: p.pageID,
-			Space:  p.space,
-			Kind:   p.kind,
-			Title:  p.title,
-			URL:    p.url,
-			Width:  p.width,
-			Height: p.height,
-		})
+		pages = append(pages, pageSummaryFromManaged(p))
 	}
 	return protocol.WorkspaceState{
 		FocusedPageID: c.focusedPageID,
 		Pages:         pages,
+	}
+}
+
+func pageSummaryFromManaged(p *managedPage) protocol.PageSummary {
+	return protocol.PageSummary{
+		PageID:      p.pageID,
+		Space:       p.space,
+		Kind:        p.kind,
+		Title:       p.title,
+		URL:         p.url,
+		AgentPaused: p.agentPaused,
+		Width:       p.width,
+		Height:      p.height,
+	}
+}
+
+type syncAgentResult struct {
+	changed    bool
+	refreshIDs []string
+	refocusID  string
+}
+
+func (c *Client) syncAgentPagesLocked(agentPages []protocol.PageSummary) syncAgentResult {
+	var res syncAgentResult
+	seen := make(map[string]struct{}, len(agentPages))
+	var orderedAgents []string
+
+	for _, ap := range agentPages {
+		if ap.PageID == "" || ap.Kind != protocol.WorkspaceAgent {
+			continue
+		}
+		seen[ap.PageID] = struct{}{}
+		orderedAgents = append(orderedAgents, ap.PageID)
+		c.upsertAgentPageLocked(ap, &res)
+	}
+
+	c.pruneMissingAgentPagesLocked(seen, &res)
+	nextOrder := c.rebuildOrderLocked(orderedAgents)
+	if !slices.Equal(c.pageOrder, nextOrder) {
+		c.pageOrder = nextOrder
+		res.changed = true
+	}
+	if c.focusedPageID == "" && len(c.pageOrder) > 0 {
+		res.refocusID = c.pageOrder[0]
+	}
+	return res
+}
+
+func (c *Client) upsertAgentPageLocked(ap protocol.PageSummary, res *syncAgentResult) {
+	if existing, ok := c.pages[ap.PageID]; ok {
+		if existing.kind == protocol.WorkspaceUser {
+			return
+		}
+		if mergeAgentSummary(existing, ap) {
+			res.changed = true
+		}
+		return
+	}
+	c.pages[ap.PageID] = &managedPage{
+		pageID:      ap.PageID,
+		space:       cmp.Or(ap.Space, defaultAgentSpace),
+		kind:        protocol.WorkspaceAgent,
+		title:       ap.Title,
+		url:         ap.URL,
+		agentPaused: ap.AgentPaused,
+		width:       ap.Width,
+		height:      ap.Height,
+	}
+	res.changed = true
+	if ap.Title == "" || ap.URL == "" {
+		res.refreshIDs = append(res.refreshIDs, ap.PageID)
+	}
+}
+
+func (c *Client) pruneMissingAgentPagesLocked(seen map[string]struct{}, res *syncAgentResult) {
+	for id, pg := range c.pages {
+		if pg.kind != protocol.WorkspaceAgent {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		delete(c.pages, id)
+		if pg.sessionID != "" {
+			delete(c.sessionToPage, pg.sessionID)
+		}
+		if c.focusedPageID == id {
+			c.focusedPageID = ""
+			c.sessionID = ""
+		}
+		res.changed = true
+	}
+}
+
+func mergeAgentSummary(dst *managedPage, src protocol.PageSummary) bool {
+	changed := false
+	space := cmp.Or(src.Space, defaultAgentSpace)
+	if dst.space != space {
+		dst.space = space
+		changed = true
+	}
+	if dst.agentPaused != src.AgentPaused {
+		dst.agentPaused = src.AgentPaused
+		changed = true
+	}
+	if dst.title == "" && src.Title != "" {
+		dst.title = src.Title
+		changed = true
+	}
+	if dst.url == "" && src.URL != "" {
+		dst.url = src.URL
+		changed = true
+	}
+	if dst.width == 0 && src.Width > 0 {
+		dst.width = src.Width
+		changed = true
+	}
+	if dst.height == 0 && src.Height > 0 {
+		dst.height = src.Height
+		changed = true
+	}
+	return changed
+}
+
+func (c *Client) rebuildOrderLocked(orderedAgents []string) []string {
+	out := make([]string, 0, len(c.pages))
+	for _, id := range c.pageOrder {
+		if pg, ok := c.pages[id]; ok && pg.kind == protocol.WorkspaceUser {
+			out = append(out, id)
+		}
+	}
+	for _, id := range orderedAgents {
+		if pg, ok := c.pages[id]; ok && pg.kind == protocol.WorkspaceAgent {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func (c *Client) isExcludedInitialTarget(targetID string) bool {
+	c.mu.Lock()
+	fn := c.excludeInitialTarget
+	pg := c.pages[targetID]
+	c.mu.Unlock()
+	if pg != nil && pg.kind == protocol.WorkspaceAgent {
+		return true
+	}
+	return fn != nil && fn(targetID)
+}
+
+type pageMetrics struct {
+	width  int
+	height int
+}
+
+func (c *Client) queryLayoutMetrics(ctx context.Context, sessionID string) (pageMetrics, error) {
+	raw, err := c.call(ctx, cdpRequest{
+		Method:    "Page.getLayoutMetrics",
+		SessionID: sessionID,
+	})
+	if err != nil {
+		return pageMetrics{}, err
+	}
+	var metrics struct {
+		CSSVisualViewport struct {
+			ClientWidth  float64 `json:"clientWidth"`
+			ClientHeight float64 `json:"clientHeight"`
+		} `json:"cssVisualViewport"`
+		CSSLayoutViewport struct {
+			ClientWidth  float64 `json:"clientWidth"`
+			ClientHeight float64 `json:"clientHeight"`
+		} `json:"cssLayoutViewport"`
+		VisualViewport struct {
+			ClientWidth  float64 `json:"clientWidth"`
+			ClientHeight float64 `json:"clientHeight"`
+		} `json:"visualViewport"`
+		LayoutViewport struct {
+			ClientWidth  float64 `json:"clientWidth"`
+			ClientHeight float64 `json:"clientHeight"`
+		} `json:"layoutViewport"`
+	}
+	if err := json.Unmarshal(raw, &metrics); err != nil {
+		return pageMetrics{}, err
+	}
+	for _, vp := range [][2]float64{
+		{metrics.CSSLayoutViewport.ClientWidth, metrics.CSSLayoutViewport.ClientHeight},
+		{metrics.CSSVisualViewport.ClientWidth, metrics.CSSVisualViewport.ClientHeight},
+		{metrics.LayoutViewport.ClientWidth, metrics.LayoutViewport.ClientHeight},
+		{metrics.VisualViewport.ClientWidth, metrics.VisualViewport.ClientHeight},
+	} {
+		w := int(math.Round(vp[0]))
+		h := int(math.Round(vp[1]))
+		if w > 0 && h > 0 {
+			return pageMetrics{width: w, height: h}, nil
+		}
+	}
+	return pageMetrics{}, nil
+}
+
+func (c *Client) setPageMetrics(pageID string, width, height int) {
+	if pageID == "" || width <= 0 || height <= 0 {
+		return
+	}
+	c.mu.Lock()
+	changed := false
+	if p, ok := c.pages[pageID]; ok && (p.width != width || p.height != height) {
+		p.width = width
+		p.height = height
+		changed = true
+	}
+	c.mu.Unlock()
+	if changed {
+		c.notifyState()
+	}
+}
+
+func (c *Client) updateSessionMetrics(sessionID string, width, height int) {
+	if sessionID == "" || width <= 0 || height <= 0 {
+		return
+	}
+	c.mu.Lock()
+	pageID := c.sessionToPage[sessionID]
+	changed := false
+	if p, ok := c.pages[pageID]; ok && (p.width != width || p.height != height) {
+		p.width = width
+		p.height = height
+		changed = true
+	}
+	c.mu.Unlock()
+	if changed {
+		c.notifyState()
+	}
+}
+
+func (c *Client) refreshTargetInfo(targetID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), cdpAckTimeout)
+	defer cancel()
+
+	raw, err := c.call(ctx, cdpRequest{
+		Method: "Target.getTargetInfo",
+		Params: map[string]any{"targetId": targetID},
+	})
+	if err != nil {
+		return
+	}
+	var payload struct {
+		TargetInfo cdpTargetInfo `json:"targetInfo"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return
+	}
+	c.mu.Lock()
+	page, ok := c.pages[targetID]
+	changed := ok && updateManagedPageMeta(page, payload.TargetInfo)
+	c.mu.Unlock()
+	if changed {
+		c.notifyState()
 	}
 }
 
