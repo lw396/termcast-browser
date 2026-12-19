@@ -40,10 +40,6 @@ func attachFlags() []cli.Flag {
 			Usage: "Preferred video codec (h264 or vp8)",
 			Value: string(media.CodecH264),
 		},
-		&cli.StringFlag{
-			Name:  "ffmpeg-bin",
-			Usage: "Path to ffmpeg executable (auto-detected from PATH or Playwright cache if empty)",
-		},
 	}
 }
 
@@ -59,7 +55,6 @@ func runAttach(c *cli.Context) error {
 		RemoteBin:  c.String("remote-bin"),
 		SocketPath: c.String("socket"),
 		Codec:      media.Codec(c.String("codec")),
-		FFmpegBin:  c.String("ffmpeg-bin"),
 		Stdin:      os.Stdin,
 		Stdout:     os.Stdout,
 	})

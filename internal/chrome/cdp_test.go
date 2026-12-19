@@ -2,6 +2,7 @@ package chrome_test
 
 import (
 	"context"
+	"image/color"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -50,8 +51,8 @@ func TestClientConnectAndNavigateRealChromium(t *testing.T) {
 
 	frame := waitForColorFrame(t, ctx, func() (chrome.CapturedFrame, error) {
 		return client.CaptureScreenshot(ctx)
-	}, func(r, g, b uint8) bool {
-		return r < 60 && g > 150 && b < 80
+	}, func(c color.RGBA) bool {
+		return c.R < 60 && c.G > 150 && c.B < 80
 	})
 	if frame.Format != "rgba" || frame.Width <= 0 || frame.Height <= 0 {
 		t.Fatalf("unexpected frame metadata: %dx%d format=%q", frame.Width, frame.Height, frame.Format)
@@ -65,7 +66,7 @@ func waitForColorFrame(
 	t *testing.T,
 	ctx context.Context,
 	capture func() (chrome.CapturedFrame, error),
-	match func(r, g, b uint8) bool,
+	match func(color.RGBA) bool,
 ) chrome.CapturedFrame {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
@@ -74,10 +75,8 @@ func waitForColorFrame(
 	for time.Now().Before(deadline) {
 		frame, err := capture()
 		if err == nil {
-			last = frame
-			lastErr = nil
-			r, g, b := sampleCenterRGB(frame)
-			if match(r, g, b) {
+			last, lastErr = frame, nil
+			if match(sampleCenterColor(frame)) {
 				return frame
 			}
 		} else {
@@ -92,15 +91,20 @@ func waitForColorFrame(
 	if lastErr != nil {
 		t.Fatalf("capture failed before matching color: %v", lastErr)
 	}
-	r, g, b := sampleCenterRGB(last)
-	t.Fatalf("center pixel (%d,%d,%d) did not match expected color", r, g, b)
+	got := sampleCenterColor(last)
+	t.Fatalf("center pixel (%d,%d,%d) did not match expected color", got.R, got.G, got.B)
 	return last
 }
 
-func sampleCenterRGB(frame chrome.CapturedFrame) (uint8, uint8, uint8) {
+func sampleCenterColor(frame chrome.CapturedFrame) color.RGBA {
 	if frame.Width == 0 || frame.Height == 0 || len(frame.Data) < frame.Width*frame.Height*4 {
-		return 0, 0, 0
+		return color.RGBA{}
 	}
 	idx := ((frame.Height/2)*frame.Width + (frame.Width / 2)) * 4
-	return frame.Data[idx], frame.Data[idx+1], frame.Data[idx+2]
+	return color.RGBA{
+		R: frame.Data[idx],
+		G: frame.Data[idx+1],
+		B: frame.Data[idx+2],
+		A: frame.Data[idx+3],
+	}
 }

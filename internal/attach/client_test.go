@@ -96,31 +96,7 @@ func TestAttachStreamsBrowserToKittyOutputWithSeams(t *testing.T) {
 	defer pageSrv.Close()
 
 	env := newAttachTestEnv(t, ctx)
-	daemon, err := serve.NewDaemon(serve.DaemonConfig{
-		SocketPath:    env.sockPath,
-		UserDataDir:   filepath.Join(t.TempDir(), "profile"),
-		InitialURL:    pageSrv.URL,
-		InitialWidth:  320,
-		InitialHeight: 240,
-	})
-	if err != nil {
-		t.Fatalf("NewDaemon() error = %v", err)
-	}
-
-	daemonCtx, daemonCancel := context.WithCancel(ctx)
-	daemonDone := make(chan error, 1)
-	go func() { daemonDone <- daemon.Run(daemonCtx) }()
-	t.Cleanup(func() {
-		daemonCancel()
-		<-daemonDone
-	})
-	select {
-	case <-daemon.Ready():
-	case err := <-daemonDone:
-		t.Fatalf("daemon exited before ready: %v", err)
-	case <-time.After(15 * time.Second):
-		t.Fatal("timed out waiting for Host Daemon")
-	}
+	startBrowserDaemonForAttach(t, ctx, env.sockPath, pageSrv.URL)
 
 	out := &syncBuffer{}
 	runCtx, runCancel := context.WithCancel(ctx)
@@ -141,6 +117,36 @@ func TestAttachStreamsBrowserToKittyOutputWithSeams(t *testing.T) {
 	runCancel()
 	if err := <-runDone; err != nil {
 		t.Fatalf("client.Run() shutdown error = %v", err)
+	}
+}
+
+func startBrowserDaemonForAttach(t *testing.T, ctx context.Context, sockPath, pageURL string) {
+	t.Helper()
+	daemon, err := serve.NewDaemon(serve.DaemonConfig{
+		SocketPath:    sockPath,
+		UserDataDir:   filepath.Join(t.TempDir(), "profile"),
+		InitialURL:    pageURL,
+		InitialWidth:  320,
+		InitialHeight: 240,
+	})
+	if err != nil {
+		t.Fatalf("NewDaemon() error = %v", err)
+	}
+
+	daemonCtx, daemonCancel := context.WithCancel(ctx)
+	daemonDone := make(chan error, 1)
+	go func() { daemonDone <- daemon.Run(daemonCtx) }()
+	t.Cleanup(func() {
+		daemonCancel()
+		<-daemonDone
+	})
+
+	select {
+	case <-daemon.Ready():
+	case err := <-daemonDone:
+		t.Fatalf("daemon exited before ready: %v", err)
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for Host Daemon")
 	}
 }
 

@@ -41,7 +41,7 @@ func newFakeCDPServer(t *testing.T, screenshotColor color.RGBA) *fakeCDPServer {
 	f := &fakeCDPServer{
 		ackCh:         make(chan int64, 32),
 		startCh:       make(chan struct{}, 1),
-		screenshotPNG: encodeSolidPNG(t, 16, 16, screenshotColor),
+		screenshotPNG: encodeSolidPNG(t, image.Pt(16, 16), screenshotColor),
 	}
 
 	mux := http.NewServeMux()
@@ -117,7 +117,7 @@ func (f *fakeCDPServer) respond(ctx context.Context, conn *websocket.Conn, req f
 
 func (f *fakeCDPServer) sendScreencastFrame(t *testing.T, ctx context.Context, seq int64, c color.RGBA) {
 	t.Helper()
-	pngData := encodeSolidPNG(t, 16, 16, c)
+	pngData := encodeSolidPNG(t, image.Pt(16, 16), c)
 	evt := fakeCDPMessage{
 		Method:    "Page.screencastFrame",
 		SessionID: "session-1",
@@ -165,8 +165,6 @@ func TestScreencastAcksFirstAndDropsStaleFrames(t *testing.T) {
 	}
 
 	<-fake.startCh
-
-	// Burst 5 frames without reading from frames channel; all 5 must be Acked immediately.
 	colors := []color.RGBA{
 		{R: 10, G: 0, B: 0, A: 255},
 		{R: 50, G: 0, B: 0, A: 255},
@@ -174,6 +172,18 @@ func TestScreencastAcksFirstAndDropsStaleFrames(t *testing.T) {
 		{R: 150, G: 0, B: 0, A: 255},
 		{R: 240, G: 20, B: 30, A: 255},
 	}
+	burstScreencastAndAssertAcks(t, ctx, fake, colors)
+
+	time.Sleep(40 * time.Millisecond)
+	latest := drainLatestFrame(t, frames)
+	got := sampleCenterColor(latest)
+	if got.R != 240 || got.G != 20 || got.B != 30 {
+		t.Fatalf("latest frame RGB = (%d,%d,%d), want (240,20,30)", got.R, got.G, got.B)
+	}
+}
+
+func burstScreencastAndAssertAcks(t *testing.T, ctx context.Context, fake *fakeCDPServer, colors []color.RGBA) {
+	t.Helper()
 	for i, c := range colors {
 		seq := int64(i + 1)
 		fake.sendScreencastFrame(t, ctx, seq, c)
@@ -186,10 +196,10 @@ func TestScreencastAcksFirstAndDropsStaleFrames(t *testing.T) {
 			t.Fatalf("timed out waiting for immediate ScreencastFrameAck for seq %d", seq)
 		}
 	}
+}
 
-	// Give decode worker a brief moment to settle the latest frame into the 1-slot output channel.
-	time.Sleep(40 * time.Millisecond)
-
+func drainLatestFrame(t *testing.T, frames <-chan chrome.CapturedFrame) chrome.CapturedFrame {
+	t.Helper()
 	var latest chrome.CapturedFrame
 	select {
 	case latest = <-frames:
@@ -197,7 +207,6 @@ func TestScreencastAcksFirstAndDropsStaleFrames(t *testing.T) {
 		t.Fatal("timed out reading latest frame")
 	}
 
-	// Drain at most 1 more if a decode raced with the read; there must never be a 5-frame backlog.
 	extra := 0
 	for {
 		select {
@@ -205,17 +214,11 @@ func TestScreencastAcksFirstAndDropsStaleFrames(t *testing.T) {
 			latest = f
 			extra++
 		default:
-			goto drained
+			if extra > 1 {
+				t.Fatalf("received %d buffered frames after burst, expected stale frames to be dropped", extra+1)
+			}
+			return latest
 		}
-	}
-drained:
-	if extra > 1 {
-		t.Fatalf("received %d buffered frames after burst, expected stale frames to be dropped", extra+1)
-	}
-
-	r, g, b := sampleCenterRGB(latest)
-	if r != 240 || g != 20 || b != 30 {
-		t.Fatalf("latest frame RGB = (%d,%d,%d), want (240,20,30)", r, g, b)
 	}
 }
 
@@ -240,9 +243,9 @@ func TestScreencastStaticPageScreenshotFallback(t *testing.T) {
 
 	select {
 	case frame := <-frames:
-		r, g, b := sampleCenterRGB(frame)
-		if r != 25 || g != 90 || b != 230 {
-			t.Fatalf("fallback frame RGB = (%d,%d,%d), want (25,90,230)", r, g, b)
+		got := sampleCenterColor(frame)
+		if got.R != 25 || got.G != 90 || got.B != 230 {
+			t.Fatalf("fallback frame RGB = (%d,%d,%d), want (25,90,230)", got.R, got.G, got.B)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for static-page screenshot fallback frame")
@@ -292,8 +295,8 @@ func TestClientStartCaptureRealStaticPage(t *testing.T) {
 			if !ok {
 				t.Fatal("frames channel closed before matching frame")
 			}
-			r, g, b := sampleCenterRGB(frame)
-			if r > 180 && g < 70 && b < 70 {
+			got := sampleCenterColor(frame)
+			if got.R > 180 && got.G < 70 && got.B < 70 {
 				return
 			}
 		case <-deadline:
@@ -302,11 +305,11 @@ func TestClientStartCaptureRealStaticPage(t *testing.T) {
 	}
 }
 
-func encodeSolidPNG(t *testing.T, width, height int, c color.RGBA) []byte {
+func encodeSolidPNG(t *testing.T, size image.Point, c color.RGBA) []byte {
 	t.Helper()
-	img := image.NewRGBA(image.Rect(0, 0, width, height))
-	for y := range height {
-		for x := range width {
+	img := image.NewRGBA(image.Rect(0, 0, size.X, size.Y))
+	for y := range size.Y {
+		for x := range size.X {
 			img.SetRGBA(x, y, c)
 		}
 	}

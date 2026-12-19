@@ -9,9 +9,11 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/lw396/termcast-browser/internal/chrome"
 	"github.com/lw396/termcast-browser/internal/media"
 	"github.com/lw396/termcast-browser/internal/protocol"
 	"github.com/lw396/termcast-browser/internal/transport"
@@ -85,20 +87,73 @@ func TestDaemonStreamsRealBrowserVideoToSession(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
-	pageSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/html")
-		_, _ = w.Write([]byte(`<!doctype html><html><body style="margin:0;background:#20c840;"></body></html>`))
-	}))
-	defer pageSrv.Close()
-
+	pageSrv := startSolidColorPage(t, "#20c840")
 	sockPath := filepath.Join(t.TempDir(), "browser.sock")
-	daemon, err := NewDaemon(DaemonConfig{
+	startBrowserDaemon(t, ctx, DaemonConfig{
 		SocketPath:    sockPath,
 		UserDataDir:   filepath.Join(t.TempDir(), "profile"),
 		InitialURL:    pageSrv.URL,
 		InitialWidth:  320,
 		InitialHeight: 240,
 	})
+
+	sess, hello := dialAndHandshake(t, ctx, sockPath)
+	defer sess.Close()
+	assertNonEmptyFocusedPage(t, ctx, sess)
+	waitForGreenVideoFrame(t, ctx, sess, hello.Codec)
+}
+
+func TestDaemonExternalCDPURLAttachesAndPreservesBrowser(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real Chrome external cdp-url daemon test in short mode")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	pageSrv := startSolidColorPage(t, "#20c840")
+	external := chrome.NewProcess(chrome.ProcessConfig{
+		UserDataDir:   filepath.Join(t.TempDir(), "external-profile"),
+		InitialURL:    pageSrv.URL,
+		InitialWidth:  320,
+		InitialHeight: 240,
+	})
+	t.Cleanup(func() { _ = external.Close() })
+	if err := external.Start(ctx); err != nil {
+		t.Fatalf("external.Start() error = %v", err)
+	}
+	externalPID := external.PID()
+
+	sockPath := filepath.Join(t.TempDir(), "external.sock")
+	stopDaemon := startBrowserDaemon(t, ctx, DaemonConfig{
+		SocketPath:     sockPath,
+		ExternalCDPURL: external.BrowserWSURL(),
+	})
+
+	sess, hello := dialAndHandshake(t, ctx, sockPath)
+	assertNonEmptyFocusedPage(t, ctx, sess)
+	waitForGreenVideoFrame(t, ctx, sess, hello.Codec)
+	_ = sess.Close()
+
+	stopDaemon()
+	if err := syscall.Kill(externalPID, 0); err != nil {
+		t.Fatalf("external browser pid %d was killed when Host Daemon stopped: %v", externalPID, err)
+	}
+}
+
+func startSolidColorPage(t *testing.T, hexColor string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = fmt.Fprintf(w, `<!doctype html><html><body style="margin:0;background:%s;"></body></html>`, hexColor)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func startBrowserDaemon(t *testing.T, ctx context.Context, cfg DaemonConfig) func() {
+	t.Helper()
+	daemon, err := NewDaemon(cfg)
 	if err != nil {
 		t.Fatalf("NewDaemon() error = %v", err)
 	}
@@ -106,21 +161,27 @@ func TestDaemonStreamsRealBrowserVideoToSession(t *testing.T) {
 	runCtx, runCancel := context.WithCancel(ctx)
 	done := make(chan error, 1)
 	go func() { done <- daemon.Run(runCtx) }()
-	t.Cleanup(func() {
+
+	stop := sync.OnceFunc(func() {
 		runCancel()
 		<-done
 	})
+	t.Cleanup(stop)
 	waitReady(t, daemon.Ready(), done)
+	return stop
+}
 
-	sess, hello := dialAndHandshake(t, ctx, sockPath)
-	defer sess.Close()
-
+func assertNonEmptyFocusedPage(t *testing.T, ctx context.Context, sess transport.Session) {
+	t.Helper()
 	state, err := sess.RecvControl(ctx)
 	if err != nil || state.WorkspaceState == nil || state.WorkspaceState.FocusedPageID == "" {
 		t.Fatalf("initial WorkspaceState = %+v, err = %v", state, err)
 	}
+}
 
-	dec, err := media.NewFFmpegDecoder(media.DecoderConfig{Codec: media.Codec(hello.Codec)})
+func waitForGreenVideoFrame(t *testing.T, ctx context.Context, sess transport.Session, codec string) {
+	t.Helper()
+	dec, err := media.NewFFmpegDecoder(media.DecoderConfig{Codec: media.Codec(codec)})
 	if err != nil {
 		t.Fatalf("NewFFmpegDecoder() error = %v", err)
 	}
@@ -142,8 +203,7 @@ func TestDaemonStreamsRealBrowserVideoToSession(t *testing.T) {
 			t.Fatalf("Decode() error = %v", err)
 		}
 		idx := ((frame.Height/2)*frame.Width + (frame.Width / 2)) * 4
-		r, g, b := frame.Data[idx], frame.Data[idx+1], frame.Data[idx+2]
-		if r < 80 && g > 150 && b < 100 {
+		if frame.Data[idx] < 80 && frame.Data[idx+1] > 150 && frame.Data[idx+2] < 100 {
 			return
 		}
 	}

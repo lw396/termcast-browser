@@ -16,57 +16,25 @@ import (
 func TestDiscoverBinaryInPriority(t *testing.T) {
 	t.Run("prefers native PATH chrome over playwright", func(t *testing.T) {
 		root := t.TempDir()
-		binDir := filepath.Join(root, "bin")
-		pwDir := filepath.Join(root, "ms-playwright")
-		nativeChrome := writeFakeExecutable(t, filepath.Join(binDir, "google-chrome"), "#!/bin/sh\nexit 0\n")
+		binDir, pwDir := filepath.Join(root, "bin"), filepath.Join(root, "ms-playwright")
+		want := writeFakeExecutable(t, filepath.Join(binDir, "google-chrome"), "#!/bin/sh\nexit 0\n")
 		writeFakeExecutable(t, filepath.Join(pwDir, "chromium-1248", "chrome-linux64", "chrome"), "#!/bin/sh\nexit 0\n")
-
-		got, err := chrome.DiscoverBinaryIn(chrome.DiscoveryOptions{
-			PathEnv:        binDir,
-			PlaywrightDirs: []string{pwDir},
-		})
-		if err != nil {
-			t.Fatalf("DiscoverBinaryIn() error = %v", err)
-		}
-		if got != nativeChrome {
-			t.Fatalf("DiscoverBinaryIn() = %q, want %q", got, nativeChrome)
-		}
+		assertDiscoveredBinary(t, chrome.DiscoveryOptions{PathEnv: binDir, PlaywrightDirs: []string{pwDir}}, want)
 	})
 
 	t.Run("prefers newest playwright revision over snap wrapper", func(t *testing.T) {
 		root := t.TempDir()
-		binDir := filepath.Join(root, "bin")
-		pwDir := filepath.Join(root, "ms-playwright")
+		binDir, pwDir := filepath.Join(root, "bin"), filepath.Join(root, "ms-playwright")
 		writeFakeExecutable(t, filepath.Join(binDir, "chromium-browser"), "#!/bin/sh\nexec /snap/bin/chromium \"$@\"\n")
 		writeFakeExecutable(t, filepath.Join(pwDir, "chromium-1200", "chrome-linux64", "chrome"), "#!/bin/sh\nexit 0\n")
-		newestPW := writeFakeExecutable(t, filepath.Join(pwDir, "chromium-1248", "chrome-linux64", "chrome"), "#!/bin/sh\nexit 0\n")
-
-		got, err := chrome.DiscoverBinaryIn(chrome.DiscoveryOptions{
-			PathEnv:        binDir,
-			PlaywrightDirs: []string{pwDir},
-		})
-		if err != nil {
-			t.Fatalf("DiscoverBinaryIn() error = %v", err)
-		}
-		if got != newestPW {
-			t.Fatalf("DiscoverBinaryIn() = %q, want %q", got, newestPW)
-		}
+		want := writeFakeExecutable(t, filepath.Join(pwDir, "chromium-1248", "chrome-linux64", "chrome"), "#!/bin/sh\nexit 0\n")
+		assertDiscoveredBinary(t, chrome.DiscoveryOptions{PathEnv: binDir, PlaywrightDirs: []string{pwDir}}, want)
 	})
 
 	t.Run("falls back to snap wrapper when no other binary exists", func(t *testing.T) {
-		root := t.TempDir()
-		binDir := filepath.Join(root, "bin")
-		snapWrapper := writeFakeExecutable(t, filepath.Join(binDir, "chromium-browser"), "#!/bin/sh\nexec /snap/bin/chromium \"$@\"\n")
-
-		got, err := chrome.DiscoverBinaryIn(chrome.DiscoveryOptions{
-			PathEnv: binDir,
-		})
-		if err != nil {
-			t.Fatalf("DiscoverBinaryIn() error = %v", err)
-		}
-		if got != snapWrapper {
-			t.Fatalf("DiscoverBinaryIn() = %q, want %q", got, snapWrapper)
-		}
+		binDir := filepath.Join(t.TempDir(), "bin")
+		want := writeFakeExecutable(t, filepath.Join(binDir, "chromium-browser"), "#!/bin/sh\nexec /snap/bin/chromium \"$@\"\n")
+		assertDiscoveredBinary(t, chrome.DiscoveryOptions{PathEnv: binDir}, want)
 	})
 
 	t.Run("returns error when no browser binary exists", func(t *testing.T) {
@@ -78,6 +46,17 @@ func TestDiscoverBinaryInPriority(t *testing.T) {
 			t.Fatal("DiscoverBinaryIn() error = nil, want error")
 		}
 	})
+}
+
+func assertDiscoveredBinary(t *testing.T, opts chrome.DiscoveryOptions, want string) {
+	t.Helper()
+	got, err := chrome.DiscoverBinaryIn(opts)
+	if err != nil {
+		t.Fatalf("DiscoverBinaryIn() error = %v", err)
+	}
+	if got != want {
+		t.Fatalf("DiscoverBinaryIn() = %q, want %q", got, want)
+	}
 }
 
 func TestProcessManagedStartPersistentProfileAndAutoRestart(t *testing.T) {

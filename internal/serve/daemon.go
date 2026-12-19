@@ -216,8 +216,8 @@ func (d *Daemon) serveBrowserSession(ctx context.Context, vs *ViewingSession) er
 
 	for {
 		restarted := d.browser.Changed()
-		cdpAddr := d.browser.CDPAddr()
-		err := d.attachAndStream(ctx, vs, cdpAddr)
+		cdpEndpoint := cmp.Or(d.browser.BrowserWSURL(), d.browser.CDPAddr())
+		err := d.attachAndStream(ctx, vs, cdpEndpoint)
 		if err == nil || ctx.Err() != nil {
 			return nil
 		}
@@ -279,7 +279,7 @@ func streamSession(ctx context.Context, sess transport.Session, client *chrome.C
 		videoErrCh <- pumpCapturedFrames(streamCtx, sess, frames, enc)
 	})
 
-	ctrlErr := pumpControlMessages(streamCtx, sess, client)
+	ctrlErr := pumpControlMessages(streamCtx, sess)
 	cancel()
 	wg.Wait()
 
@@ -324,14 +324,10 @@ func pumpCapturedFrames(ctx context.Context, sess transport.Session, frames <-ch
 	}
 }
 
-func pumpControlMessages(ctx context.Context, sess transport.Session, client *chrome.Client) error {
+func pumpControlMessages(ctx context.Context, sess transport.Session) error {
 	for {
-		msg, err := sess.RecvControl(ctx)
-		if err != nil {
+		if _, err := sess.RecvControl(ctx); err != nil {
 			return err
-		}
-		if msg.Type == protocol.MessageTypeNavigate && msg.Navigate != nil && msg.Navigate.Action == protocol.NavigateURL && msg.Navigate.URL != "" {
-			_ = client.Navigate(ctx, msg.Navigate.URL)
 		}
 	}
 }

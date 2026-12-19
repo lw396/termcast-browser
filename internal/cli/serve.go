@@ -41,10 +41,6 @@ func serveFlags() []cli.Flag {
 			Usage: "Path to Chrome/Chromium executable (auto-detected if empty)",
 		},
 		&cli.StringFlag{
-			Name:  "ffmpeg-bin",
-			Usage: "Path to ffmpeg executable (auto-detected from PATH or Playwright cache if empty)",
-		},
-		&cli.StringFlag{
 			Name:  "initial-url",
 			Usage: "Initial URL to open in User Space on startup",
 		},
@@ -73,7 +69,6 @@ func runServe(c *cli.Context) error {
 		ExternalCDPURL: c.String("cdp-url"),
 		UserDataDir:    c.String("user-data-dir"),
 		ChromeBin:      c.String("chrome-bin"),
-		FFmpegBin:      c.String("ffmpeg-bin"),
 		InitialURL:     c.String("initial-url"),
 		QUICListenAddr: c.String("quic-listen"),
 		QUICPort:       c.Int("quic-port"),

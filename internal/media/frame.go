@@ -28,10 +28,34 @@ const (
 	CodecVP8  Codec = "vp8"
 )
 
-var (
-	flvStreamMagic = []byte{'F', 'L', 'V', 0x01}
-	ivfStreamMagic = []byte{'D', 'K', 'I', 'F'}
-)
+var ErrAwaitingKeyFrame = errors.New("media: awaiting stream header keyframe")
+
+type codecSpec struct {
+	codec       Codec
+	container   string
+	streamMagic []byte
+}
+
+var supportedCodecs = map[Codec]codecSpec{
+	CodecH264: {
+		codec:       CodecH264,
+		container:   "flv",
+		streamMagic: []byte{'F', 'L', 'V', 0x01},
+	},
+	CodecVP8: {
+		codec:       CodecVP8,
+		container:   "ivf",
+		streamMagic: []byte{'D', 'K', 'I', 'F'},
+	},
+}
+
+func lookupCodecSpec(codec Codec) (codecSpec, error) {
+	spec, ok := supportedCodecs[codec]
+	if !ok {
+		return codecSpec{}, fmt.Errorf("media: unsupported codec %q", codec)
+	}
+	return spec, nil
+}
 
 type Frame struct {
 	Width     int
@@ -68,15 +92,6 @@ func DiscoverFFmpegIn(opts FFmpegDiscoveryOptions) (string, error) {
 	return "", errors.New("media: no ffmpeg binary found on PATH or in Playwright cache")
 }
 
-func validateCodec(codec Codec) error {
-	switch codec {
-	case CodecH264, CodecVP8:
-		return nil
-	default:
-		return fmt.Errorf("media: unsupported codec %q", codec)
-	}
-}
-
 func resolveFFmpegBinary(override string) (string, error) {
 	if override != "" {
 		return override, nil
@@ -85,9 +100,7 @@ func resolveFFmpegBinary(override string) (string, error) {
 }
 
 func normalizeEvenDims(width, height int) (int, int) {
-	w := max(width&^1, 2)
-	h := max(height&^1, 2)
-	return w, h
+	return max(width&^1, 2), max(height&^1, 2)
 }
 
 func packEvenRGBA(frame *Frame, targetW, targetH int) ([]byte, error) {
@@ -119,15 +132,8 @@ func packEvenRGBA(frame *Frame, targetW, targetH int) ([]byte, error) {
 	return out, nil
 }
 
-func isStreamHeader(codec Codec, data []byte) bool {
-	switch codec {
-	case CodecH264:
-		return bytes.HasPrefix(data, flvStreamMagic)
-	case CodecVP8:
-		return bytes.HasPrefix(data, ivfStreamMagic)
-	default:
-		return false
-	}
+func isStreamHeader(spec codecSpec, data []byte) bool {
+	return bytes.HasPrefix(data, spec.streamMagic)
 }
 
 func defaultFFmpegDiscoveryOptions() FFmpegDiscoveryOptions {

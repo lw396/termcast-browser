@@ -23,7 +23,7 @@ type Decoder interface {
 
 type FFmpegDecoder struct {
 	mu     sync.Mutex
-	codec  Codec
+	spec   codecSpec
 	bin    string
 	proc   *ffmpegProc
 	closed bool
@@ -31,7 +31,8 @@ type FFmpegDecoder struct {
 
 func NewFFmpegDecoder(cfg DecoderConfig) (*FFmpegDecoder, error) {
 	cfg.Codec = cmp.Or(cfg.Codec, CodecH264)
-	if err := validateCodec(cfg.Codec); err != nil {
+	spec, err := lookupCodecSpec(cfg.Codec)
+	if err != nil {
 		return nil, err
 	}
 	bin, err := resolveFFmpegBinary(cfg.FFmpegBin)
@@ -39,8 +40,8 @@ func NewFFmpegDecoder(cfg DecoderConfig) (*FFmpegDecoder, error) {
 		return nil, err
 	}
 	return &FFmpegDecoder{
-		codec: cfg.Codec,
-		bin:   bin,
+		spec: spec,
+		bin:  bin,
 	}, nil
 }
 
@@ -56,25 +57,34 @@ func (d *FFmpegDecoder) Decode(pkt *EncodedPacket) (*Frame, error) {
 		return nil, errors.New("media: decoder closed")
 	}
 
-	codec := cmp.Or(pkt.Codec, d.codec)
-	if err := validateCodec(codec); err != nil {
+	codec := cmp.Or(pkt.Codec, d.spec.codec)
+	spec, err := lookupCodecSpec(codec)
+	if err != nil {
 		return nil, err
 	}
 
-	if d.proc == nil || codec != d.codec || isStreamHeader(codec, pkt.Data) {
-		d.codec = codec
+	hasHeader := isStreamHeader(spec, pkt.Data)
+	if d.proc == nil || spec.codec != d.spec.codec {
+		if !hasHeader {
+			return nil, ErrAwaitingKeyFrame
+		}
+		d.spec = spec
+		if err := d.restartLocked(); err != nil {
+			return nil, err
+		}
+	} else if hasHeader {
 		if err := d.restartLocked(); err != nil {
 			return nil, err
 		}
 	}
 
 	if _, err := d.proc.stdin.Write(pkt.Data); err != nil {
-		return nil, d.wrapProcError("write packet", err)
+		return nil, d.proc.wrapError("write packet", err)
 	}
 
 	frame, err := readPAMFrame(d.proc.stdout)
 	if err != nil {
-		return nil, d.wrapProcError("read decoded frame", err)
+		return nil, d.proc.wrapError("read decoded frame", err)
 	}
 	frame.Timestamp = pkt.Timestamp
 	return frame, nil
@@ -100,7 +110,7 @@ func (d *FFmpegDecoder) restartLocked() error {
 		d.proc = nil
 	}
 
-	proc, err := startFFmpegProc(d.bin, buildDecoderArgs(d.codec))
+	proc, err := startFFmpegProc("decoder", d.bin, buildDecoderArgs(d.spec))
 	if err != nil {
 		return err
 	}
@@ -108,20 +118,7 @@ func (d *FFmpegDecoder) restartLocked() error {
 	return nil
 }
 
-func (d *FFmpegDecoder) wrapProcError(op string, err error) error {
-	if d.proc != nil {
-		if msg := d.proc.stderr.String(); msg != "" {
-			return fmt.Errorf("media: decoder %s: %w (ffmpeg stderr: %s)", op, err, msg)
-		}
-	}
-	return fmt.Errorf("media: decoder %s: %w", op, err)
-}
-
-func buildDecoderArgs(codec Codec) []string {
-	inputFormat := "flv"
-	if codec == CodecVP8 {
-		inputFormat = "ivf"
-	}
+func buildDecoderArgs(spec codecSpec) []string {
 	return []string{
 		"-hide_banner",
 		"-loglevel", "error",
@@ -130,7 +127,7 @@ func buildDecoderArgs(codec Codec) []string {
 		"-analyzeduration", "0",
 		"-fpsprobesize", "0",
 		"-threads", "1",
-		"-f", inputFormat,
+		"-f", spec.container,
 		"-i", "pipe:0",
 		"-fps_mode", "passthrough",
 		"-fflags", "+flush_packets",

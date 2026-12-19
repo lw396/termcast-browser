@@ -1,38 +1,31 @@
 package media_test
 
 import (
+	"image"
+	"image/color"
 	"testing"
 	"time"
 
 	"github.com/lw396/termcast-browser/internal/media"
 )
 
+type frameExpectation struct {
+	size  image.Point
+	color color.RGBA
+}
+
 func TestFFmpegEncoderH264AndVP8RoundTrip(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping real ffmpeg roundtrip test in short mode")
 	}
 
+	size := image.Pt(160, 120)
 	for _, codec := range []media.Codec{media.CodecH264, media.CodecVP8} {
 		t.Run(string(codec), func(t *testing.T) {
-			enc, err := media.NewFFmpegEncoder(media.EncoderConfig{
-				Codec:  codec,
-				Width:  160,
-				Height: 120,
-				FPS:    30,
-			})
-			if err != nil {
-				t.Fatalf("NewFFmpegEncoder(%s) error = %v", codec, err)
-			}
-			t.Cleanup(func() { _ = enc.Close() })
+			enc, dec := newTestCodecPair(t, codec, size)
 
-			dec, err := media.NewFFmpegDecoder(media.DecoderConfig{Codec: codec})
-			if err != nil {
-				t.Fatalf("NewFFmpegDecoder(%s) error = %v", codec, err)
-			}
-			t.Cleanup(func() { _ = dec.Close() })
-
-			redIn := makeSolidFrame(160, 120, 220, 30, 40, 10*time.Millisecond)
-			pkt1, err := enc.Encode(redIn)
+			red := color.RGBA{R: 220, G: 30, B: 40, A: 255}
+			pkt1, err := enc.Encode(makeSolidFrame(size, red, 10*time.Millisecond))
 			if err != nil {
 				t.Fatalf("Encode(frame1) error = %v", err)
 			}
@@ -40,23 +33,22 @@ func TestFFmpegEncoderH264AndVP8RoundTrip(t *testing.T) {
 				t.Fatalf("unexpected frame1 packet: codec=%s key=%v len=%d", pkt1.Codec, pkt1.KeyFrame, len(pkt1.Data))
 			}
 
-			redOut, err := dec.Decode(pkt1)
+			out1, err := dec.Decode(pkt1)
 			if err != nil {
 				t.Fatalf("Decode(frame1) error = %v", err)
 			}
-			assertFrameColor(t, redOut, 160, 120, 220, 30, 40)
+			assertFrameColor(t, out1, frameExpectation{size: size, color: red})
 
-			greenIn := makeSolidFrame(160, 120, 30, 210, 50, 43*time.Millisecond)
-			pkt2, err := enc.Encode(greenIn)
+			green := color.RGBA{R: 30, G: 210, B: 50, A: 255}
+			pkt2, err := enc.Encode(makeSolidFrame(size, green, 43*time.Millisecond))
 			if err != nil {
 				t.Fatalf("Encode(frame2) error = %v", err)
 			}
-
-			greenOut, err := dec.Decode(pkt2)
+			out2, err := dec.Decode(pkt2)
 			if err != nil {
 				t.Fatalf("Decode(frame2) error = %v", err)
 			}
-			assertFrameColor(t, greenOut, 160, 120, 30, 210, 50)
+			assertFrameColor(t, out2, frameExpectation{size: size, color: green})
 		})
 	}
 }
@@ -66,24 +58,12 @@ func TestFFmpegEncoderReconfigureResolution(t *testing.T) {
 		t.Skip("skipping real ffmpeg reconfigure test in short mode")
 	}
 
-	enc, err := media.NewFFmpegEncoder(media.EncoderConfig{
-		Codec:  media.CodecH264,
-		Width:  64,
-		Height: 64,
-		FPS:    30,
-	})
-	if err != nil {
-		t.Fatalf("NewFFmpegEncoder() error = %v", err)
-	}
-	t.Cleanup(func() { _ = enc.Close() })
+	small := image.Pt(64, 64)
+	large := image.Pt(128, 96)
+	enc, dec := newTestCodecPair(t, media.CodecH264, small)
 
-	dec, err := media.NewFFmpegDecoder(media.DecoderConfig{Codec: media.CodecH264})
-	if err != nil {
-		t.Fatalf("NewFFmpegDecoder() error = %v", err)
-	}
-	t.Cleanup(func() { _ = dec.Close() })
-
-	pkt1, err := enc.Encode(makeSolidFrame(64, 64, 210, 40, 40, 0))
+	red := color.RGBA{R: 210, G: 40, B: 40, A: 255}
+	pkt1, err := enc.Encode(makeSolidFrame(small, red, 0))
 	if err != nil {
 		t.Fatalf("Encode(64x64) error = %v", err)
 	}
@@ -91,13 +71,14 @@ func TestFFmpegEncoderReconfigureResolution(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Decode(64x64) error = %v", err)
 	}
-	assertFrameColor(t, out1, 64, 64, 210, 40, 40)
+	assertFrameColor(t, out1, frameExpectation{size: small, color: red})
 
-	if err := enc.Reconfigure(128, 96); err != nil {
+	if err := enc.Reconfigure(large.X, large.Y); err != nil {
 		t.Fatalf("Reconfigure(128, 96) error = %v", err)
 	}
 
-	pkt2, err := enc.Encode(makeSolidFrame(128, 96, 30, 60, 220, 33*time.Millisecond))
+	blue := color.RGBA{R: 30, G: 60, B: 220, A: 255}
+	pkt2, err := enc.Encode(makeSolidFrame(large, blue, 33*time.Millisecond))
 	if err != nil {
 		t.Fatalf("Encode(128x96) error = %v", err)
 	}
@@ -105,39 +86,61 @@ func TestFFmpegEncoderReconfigureResolution(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Decode(128x96) error = %v", err)
 	}
-	assertFrameColor(t, out2, 128, 96, 30, 60, 220)
+	assertFrameColor(t, out2, frameExpectation{size: large, color: blue})
 }
 
-func makeSolidFrame(width, height int, r, g, b uint8, ts time.Duration) *media.Frame {
-	data := make([]byte, width*height*4)
+func newTestCodecPair(t *testing.T, codec media.Codec, size image.Point) (*media.FFmpegEncoder, *media.FFmpegDecoder) {
+	t.Helper()
+	enc, err := media.NewFFmpegEncoder(media.EncoderConfig{
+		Codec:  codec,
+		Width:  size.X,
+		Height: size.Y,
+		FPS:    30,
+	})
+	if err != nil {
+		t.Fatalf("NewFFmpegEncoder(%s) error = %v", codec, err)
+	}
+	t.Cleanup(func() { _ = enc.Close() })
+
+	dec, err := media.NewFFmpegDecoder(media.DecoderConfig{Codec: codec})
+	if err != nil {
+		t.Fatalf("NewFFmpegDecoder(%s) error = %v", codec, err)
+	}
+	t.Cleanup(func() { _ = dec.Close() })
+	return enc, dec
+}
+
+func makeSolidFrame(size image.Point, c color.RGBA, ts time.Duration) *media.Frame {
+	data := make([]byte, size.X*size.Y*4)
 	for i := 0; i < len(data); i += 4 {
-		data[i] = r
-		data[i+1] = g
-		data[i+2] = b
+		data[i] = c.R
+		data[i+1] = c.G
+		data[i+2] = c.B
 		data[i+3] = 255
 	}
 	return &media.Frame{
-		Width:     width,
-		Height:    height,
-		Stride:    width * 4,
+		Width:     size.X,
+		Height:    size.Y,
+		Stride:    size.X * 4,
 		Format:    media.PixelFormatRGBA,
 		Data:      data,
 		Timestamp: ts,
 	}
 }
 
-func assertFrameColor(t *testing.T, f *media.Frame, wantW, wantH int, wantR, wantG, wantB uint8) {
+func assertFrameColor(t *testing.T, f *media.Frame, want frameExpectation) {
 	t.Helper()
-	if f.Width != wantW || f.Height != wantH || f.Format != media.PixelFormatRGBA {
-		t.Fatalf("frame metadata = %dx%d %s, want %dx%d rgba", f.Width, f.Height, f.Format, wantW, wantH)
+	if f.Width != want.size.X || f.Height != want.size.Y || f.Format != media.PixelFormatRGBA {
+		t.Fatalf("frame metadata = %dx%d %s, want %dx%d rgba", f.Width, f.Height, f.Format, want.size.X, want.size.Y)
 	}
-	if len(f.Data) != wantW*wantH*4 {
-		t.Fatalf("frame len = %d, want %d", len(f.Data), wantW*wantH*4)
+	if len(f.Data) != want.size.X*want.size.Y*4 {
+		t.Fatalf("frame len = %d, want %d", len(f.Data), want.size.X*want.size.Y*4)
 	}
-	idx := ((wantH/2)*wantW + (wantW / 2)) * 4
-	gotR, gotG, gotB := f.Data[idx], f.Data[idx+1], f.Data[idx+2]
-	if absDiff(gotR, wantR) > 30 || absDiff(gotG, wantG) > 30 || absDiff(gotB, wantB) > 30 {
-		t.Fatalf("center pixel = (%d,%d,%d), want near (%d,%d,%d)", gotR, gotG, gotB, wantR, wantG, wantB)
+	idx := ((want.size.Y/2)*want.size.X + (want.size.X / 2)) * 4
+	got := color.RGBA{R: f.Data[idx], G: f.Data[idx+1], B: f.Data[idx+2], A: f.Data[idx+3]}
+	if absDiff(got.R, want.color.R) > 30 || absDiff(got.G, want.color.G) > 30 || absDiff(got.B, want.color.B) > 30 {
+		t.Fatalf("center pixel = (%d,%d,%d), want near (%d,%d,%d)",
+			got.R, got.G, got.B, want.color.R, want.color.G, want.color.B)
 	}
 }
 

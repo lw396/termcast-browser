@@ -38,13 +38,6 @@ func NewRenderer(out io.Writer) *Renderer {
 	}
 }
 
-func (r *Renderer) SetOrigin(row, col int) {
-	r.mu.Lock()
-	r.originRow = max(row, 1)
-	r.originCol = max(col, 1)
-	r.mu.Unlock()
-}
-
 func (r *Renderer) RenderRGBA(width, height int, rgba []byte) error {
 	if r.out == nil {
 		return errors.New("term: renderer output is nil")

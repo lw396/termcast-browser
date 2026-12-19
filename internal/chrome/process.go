@@ -370,15 +370,23 @@ func (p *Process) launchInstance(ctx context.Context, bin string, noSandbox bool
 		}
 	}
 
+	inst, mon, err := p.spawnChrome(bin, noSandbox)
+	if err != nil {
+		return nil, err
+	}
+	return finalizeChromeStart(ctx, inst, mon)
+}
+
+func (p *Process) spawnChrome(bin string, noSandbox bool) (*managedInstance, *stderrMonitor, error) {
 	cmd := exec.Command(bin, p.buildChromeArgs(bin, noSandbox)...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	stderrPipe, err := cmd.StderrPipe()
 	if err != nil {
-		return nil, fmt.Errorf("chrome: stderr pipe: %w", err)
+		return nil, nil, fmt.Errorf("chrome: stderr pipe: %w", err)
 	}
 	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("chrome: start %s: %w", bin, err)
+		return nil, nil, fmt.Errorf("chrome: start %s: %w", bin, err)
 	}
 
 	inst := &managedInstance{
@@ -392,7 +400,10 @@ func (p *Process) launchInstance(ctx context.Context, bin string, noSandbox bool
 		inst.waitErr = cmd.Wait()
 		close(inst.waitDone)
 	}()
+	return inst, mon, nil
+}
 
+func finalizeChromeStart(ctx context.Context, inst *managedInstance, mon *stderrMonitor) (*managedInstance, error) {
 	wsURL, err := waitForDevToolsWS(ctx, inst, mon)
 	if err != nil {
 		terminateInstance(inst)

@@ -212,6 +212,9 @@ func renderVideoStream(ctx context.Context, sess transport.Session, dec media.De
 			Timestamp: pkt.Timestamp,
 			KeyFrame:  pkt.KeyFrame,
 		})
+		if errors.Is(err, media.ErrAwaitingKeyFrame) {
+			continue
+		}
 		if err != nil {
 			return err
 		}
