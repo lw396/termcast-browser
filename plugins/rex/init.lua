@@ -1,13 +1,555 @@
 -- Rex thin adapter plugin for termcast-browser.
--- Intended responsibilities:
---   1. Bind a keymap to toggle/open a side browser pane for the active Agent pane.
---   2. Inspect the current pane's remote SSH host.
---   3. Split a side pane and invoke `termcast-browser attach <host>`.
+-- Usage in ~/.config/rex/init.lua:
+--   dofile("/path/to/termcast-browser/plugins/rex/init.lua").setup({
+--     key = "shift+ctrl+b",
+--     ratio = 50,
+--     bin = "termcast-browser",
+--   })
 
 local M = {}
 
-function M.setup(_opts)
-  -- TODO: wire Rex keybinding, SSH host inspection, and right-split pane launch.
+local TERMINAL = "com.superlogical.terminal"
+local DEFAULT_ACTION = "termcast_browser_open"
+local DEFAULT_KEY = "shift+ctrl+b"
+local DEFAULT_RATIO = 50
+local DEFAULT_BIN = "termcast-browser"
+local DEFAULT_REX_BIN = "rex"
+
+local SSH_VALUE_OPTIONS = {
+  B = true, b = true, c = true, D = true, E = true, e = true, F = true,
+  I = true, i = true, J = true, L = true, l = true, m = true, O = true,
+  o = true, P = true, p = true, Q = true, R = true, S = true, W = true,
+  w = true,
+}
+
+local function trim(s)
+  if type(s) ~= "string" then return "" end
+  return (s:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function is_ssh_binary(arg0)
+  if type(arg0) ~= "string" or arg0 == "" then return false end
+  local base = arg0:match("([^/\\]+)$") or arg0
+  if base:sub(1, 1) == "-" then base = base:sub(2) end
+  return base == "ssh" or base == "ssh.exe"
+end
+
+local function normalize_ssh_destination(dest, login_user)
+  dest = trim(dest)
+  if dest == "" then return nil end
+  if dest:sub(1, 6) == "ssh://" then
+    local rest = dest:sub(7):gsub("/+$", "")
+    if rest ~= "" and not rest:find("[:/]") then
+      return rest
+    end
+    return dest
+  end
+  if login_user ~= nil and login_user ~= "" and not dest:find("@", 1, true) then
+    return login_user .. "@" .. dest
+  end
+  return dest
+end
+
+local function parse_ssh_flag_cluster(flags, argv, idx)
+  for pos = 1, #flags do
+    local ch = flags:sub(pos, pos)
+    if SSH_VALUE_OPTIONS[ch] then
+      local rest = flags:sub(pos + 1)
+      if rest ~= "" then
+        if ch == "l" then return rest, false end
+        return nil, false
+      end
+      if idx + 1 > #argv then return nil, false end
+      if ch == "l" then return argv[idx + 1], true end
+      return nil, true
+    end
+  end
+  return nil, false
+end
+
+function M.parse_ssh_argv(argv)
+  if type(argv) ~= "table" or #argv < 2 or not is_ssh_binary(argv[1]) then
+    return nil
+  end
+
+  local login_user = nil
+  local dest = nil
+  local i = 2
+  while i <= #argv do
+    local arg = argv[i]
+    if arg == "--" then
+      if i + 1 <= #argv then dest = argv[i + 1] end
+      break
+    elseif type(arg) ~= "string" or arg == "" then
+      i = i + 1
+    elseif arg:sub(1, 1) ~= "-" or arg == "-" then
+      dest = arg
+      break
+    else
+      local user, consumed_next = parse_ssh_flag_cluster(arg:sub(2), argv, i)
+      if user ~= nil then login_user = user end
+      if consumed_next then i = i + 1 end
+      i = i + 1
+    end
+  end
+
+  return normalize_ssh_destination(dest, login_user)
+end
+
+local function split_nul_args(raw)
+  local argv = {}
+  local start = 1
+  local len = #raw
+  while start <= len do
+    local nul = raw:find("\0", start, true)
+    local stop = nul and (nul - 1) or len
+    if stop >= start then
+      argv[#argv + 1] = raw:sub(start, stop)
+    end
+    if not nul then break end
+    start = nul + 1
+  end
+  return argv
+end
+
+local function split_shell_args(line)
+  local argv = {}
+  local cur = {}
+  local quote = nil
+  local escaped = false
+
+  for i = 1, #line do
+    local ch = line:sub(i, i)
+    if escaped then
+      cur[#cur + 1] = ch
+      escaped = false
+    elseif quote == "'" then
+      if ch == "'" then
+        quote = nil
+      else
+        cur[#cur + 1] = ch
+      end
+    elseif ch == "\\" then
+      escaped = true
+    elseif quote == '"' then
+      if ch == '"' then
+        quote = nil
+      else
+        cur[#cur + 1] = ch
+      end
+    elseif ch == "'" or ch == '"' then
+      quote = ch
+    elseif ch == " " or ch == "\t" or ch == "\n" or ch == "\r" then
+      if #cur > 0 then
+        argv[#argv + 1] = table.concat(cur)
+        cur = {}
+      end
+    else
+      cur[#cur + 1] = ch
+    end
+  end
+  if #cur > 0 then
+    argv[#argv + 1] = table.concat(cur)
+  end
+  return argv
+end
+
+function M.parse_ssh_cmdline(raw)
+  if type(raw) ~= "string" or raw == "" then return nil end
+  if raw:find("\0", 1, true) then
+    return M.parse_ssh_argv(split_nul_args(raw))
+  end
+  return M.parse_ssh_argv(split_shell_args(raw))
+end
+
+local function default_exec(argv, exec_opts)
+  if type(rex) == "table" and rex.exec ~= nil then
+    return rex.exec(argv, exec_opts or { timeout = 10 })
+  end
+  error("termcast-browser: rex.exec is unavailable in this Lua runtime", 0)
+end
+
+local function default_read_cmdline(pid, exec_fn)
+  if type(pid) ~= "number" or pid <= 0 then return nil end
+  local proc_path = "/proc/" .. tostring(math.floor(pid)) .. "/cmdline"
+  local file = io.open(proc_path, "rb")
+  if file ~= nil then
+    local raw = file:read("*a")
+    file:close()
+    if type(raw) == "string" and raw ~= "" then
+      return split_nul_args(raw)
+    end
+  end
+
+  local res = exec_fn({ "ps", "-o", "args=", "-p", tostring(math.floor(pid)) }, { timeout = 5 })
+  if type(res) == "table" and res.ok and type(res.stdout) == "string" and trim(res.stdout) ~= "" then
+    return split_shell_args(res.stdout)
+  end
+  return nil
+end
+
+local function looks_like_ssh_process(proc)
+  if type(proc) ~= "table" then return false end
+  return is_ssh_binary(proc.name)
+    or is_ssh_binary(proc.path)
+    or is_ssh_binary(proc.invoked_path)
+    or is_ssh_binary(proc.argv0)
+end
+
+function M.extract_ssh_destination(proc_info, read_cmdline_fn)
+  if type(proc_info) ~= "table" then return nil end
+  local candidates = {}
+  if type(proc_info.foreground) == "table" then
+    candidates[#candidates + 1] = proc_info.foreground
+  end
+  if type(proc_info.ancestors) == "table" then
+    for _, anc in ipairs(proc_info.ancestors) do
+      if type(anc) == "table" then candidates[#candidates + 1] = anc end
+    end
+  end
+  if type(proc_info.child) == "table" then
+    candidates[#candidates + 1] = proc_info.child
+  end
+
+  for _, proc in ipairs(candidates) do
+    if looks_like_ssh_process(proc) and type(proc.pid) == "number" and proc.pid > 0 then
+      local cmdline = read_cmdline_fn(proc.pid)
+      local host = nil
+      if type(cmdline) == "table" then
+        host = M.parse_ssh_argv(cmdline)
+      elseif type(cmdline) == "string" then
+        host = M.parse_ssh_cmdline(cmdline)
+      end
+      if host ~= nil then return host end
+    end
+  end
+  return nil
+end
+
+local function normalize_ratio(ratio)
+  if ratio == nil then return DEFAULT_RATIO end
+  if type(ratio) ~= "number" then
+    error("termcast-browser: split ratio must be a number", 0)
+  end
+  if ratio > 0 and ratio < 1 then
+    ratio = math.floor(ratio * 100 + 0.5)
+  else
+    ratio = math.floor(ratio + 0.5)
+  end
+  if ratio < 1 or ratio > 99 then
+    error("termcast-browser: split ratio must be between 1 and 99 (got " .. tostring(ratio) .. ")", 0)
+  end
+  return ratio
+end
+
+local function normalize_bin(bin)
+  if bin == nil then return { DEFAULT_BIN } end
+  if type(bin) == "string" then
+    if trim(bin) == "" then return { DEFAULT_BIN } end
+    return { bin }
+  end
+  if type(bin) == "table" and #bin > 0 then
+    local out = {}
+    for _, part in ipairs(bin) do out[#out + 1] = tostring(part) end
+    return out
+  end
+  error("termcast-browser: bin must be a non-empty string or argv table", 0)
+end
+
+function M.build_split_command(spec)
+  spec = spec or {}
+  local block_id = trim(spec.block_id)
+  if block_id == "" then
+    error("termcast-browser: block_id is required to open a Rex split", 0)
+  end
+  local host = trim(spec.host)
+  if host == "" then
+    error("termcast-browser: SSH host is required to open a Rex split", 0)
+  end
+
+  local rex_bin = trim(spec.rex_bin)
+  if rex_bin == "" then rex_bin = DEFAULT_REX_BIN end
+  local ratio = normalize_ratio(spec.ratio)
+  local label = spec.label
+  if type(label) == "function" then
+    label = label(host)
+  end
+  if type(label) ~= "string" or trim(label) == "" then
+    label = "browser:" .. host
+  end
+
+  local argv = {
+    rex_bin,
+    "split",
+  }
+  local session_id = trim(spec.session_id)
+  if session_id ~= "" then
+    argv[#argv + 1] = "--session"
+    argv[#argv + 1] = session_id
+  end
+  argv[#argv + 1] = "--block"
+  argv[#argv + 1] = block_id
+  argv[#argv + 1] = "--split"
+  argv[#argv + 1] = "right"
+  argv[#argv + 1] = "--ratio"
+  argv[#argv + 1] = tostring(ratio)
+  argv[#argv + 1] = "--label"
+  argv[#argv + 1] = label
+  if spec.focus == false then
+    argv[#argv + 1] = "--focus=false"
+  end
+  argv[#argv + 1] = "--"
+
+  for _, part in ipairs(normalize_bin(spec.bin)) do
+    argv[#argv + 1] = part
+  end
+  argv[#argv + 1] = "attach"
+  if type(spec.attach_args) == "table" then
+    for _, extra in ipairs(spec.attach_args) do
+      argv[#argv + 1] = tostring(extra)
+    end
+  end
+  argv[#argv + 1] = host
+  return argv
+end
+
+local function rex_cli_json(exec_fn, rex_bin, ...)
+  local argv = { rex_bin }
+  for _, part in ipairs({ ... }) do argv[#argv + 1] = part end
+  local res = exec_fn(argv, { timeout = 10 })
+  if type(res) ~= "table" or not res.ok then
+    return nil
+  end
+  if type(rex) ~= "table" or type(rex.json) ~= "table" or type(rex.json.decode) ~= "function" then
+    return nil
+  end
+  local ok, decoded = pcall(rex.json.decode, res.stdout or "")
+  if not ok or type(decoded) ~= "table" then return nil end
+  return decoded
+end
+
+local function list_blocks(exec_fn, rex_bin, session_id)
+  local data
+  if session_id ~= nil and session_id ~= "" then
+    data = rex_cli_json(exec_fn, rex_bin, "block", "ls", "--session", session_id, "--json")
+  else
+    data = rex_cli_json(exec_fn, rex_bin, "block", "ls", "--json")
+  end
+  if type(data) == "table" and type(data.blocks) == "table" then
+    return data.blocks
+  end
+  return nil
+end
+
+local function resolve_session_id(ctx, args, opts)
+  local getenv = opts.getenv or os.getenv
+  local explicit = (type(args) == "table" and trim(args.session_id)) or ""
+  if explicit ~= "" then return explicit end
+  local ctx_id = (type(ctx) == "table" and trim(ctx.session_id)) or ""
+  if ctx_id ~= "" then return ctx_id end
+  return trim(getenv("REX_SESSION"))
+end
+
+local function resolve_block_id(ctx, args, opts, exec_fn, rex_bin, session_id)
+  local getenv = opts.getenv or os.getenv
+  local explicit = (type(args) == "table" and trim(args.block_id)) or ""
+  if explicit ~= "" then return explicit end
+
+  local ctx_id = (type(ctx) == "table" and trim(ctx.block_id)) or ""
+  if ctx_id ~= "" then return ctx_id end
+
+  local env_id = trim(getenv("REX_BLOCK"))
+  if env_id ~= "" then return env_id end
+
+  if trim(getenv("TERM_PROGRAM")) ~= "rex" then
+    error("termcast-browser: not running inside a Rex terminal (set REX_BLOCK or trigger from a Rex pane).", 0)
+  end
+
+  local blocks = list_blocks(exec_fn, rex_bin, session_id)
+  if blocks ~= nil then
+    for _, block in ipairs(blocks) do
+      if block.creator_name == TERMINAL and block.placement == "placed" and trim(block.block_id) ~= "" then
+        return block.block_id
+      end
+    end
+  end
+  error("termcast-browser: no active Rex terminal pane found.", 0)
+end
+
+local function fetch_process_info(block_id, session_id, opts, exec_fn, rex_bin)
+  if not opts.use_cli
+    and type(rex) == "table"
+    and type(rex.block) == "table"
+    and type(rex.block.call) == "function"
+  then
+    local call_args = { block_id = block_id }
+    if session_id ~= nil and session_id ~= "" then
+      call_args.session_id = session_id
+    end
+    local ok, info = pcall(rex.block.call, TERMINAL, "process", call_args)
+    if ok and type(info) == "table" then return info end
+  end
+  if session_id ~= nil and session_id ~= "" then
+    return rex_cli_json(exec_fn, rex_bin, "block", "call", "process", "--session", session_id, "--block", block_id)
+  end
+  return rex_cli_json(exec_fn, rex_bin, "block", "call", "process", "--block", block_id)
+end
+
+local function endpoint_to_ssh_host(host_detail)
+  if type(host_detail) ~= "table" then return nil end
+  if type(host_detail.endpoints) == "table" then
+    for _, ep in ipairs(host_detail.endpoints) do
+      if type(ep) == "string" and ep:sub(1, 6) == "ssh://" then
+        local normalized = normalize_ssh_destination(ep, nil)
+        if normalized ~= nil then return normalized end
+      end
+    end
+  end
+  local label = trim(host_detail.label)
+  if label ~= "" then return label end
+  return nil
+end
+
+function M.resolve_remote_host(block_host_id, server_label, hosts_payload)
+  if type(hosts_payload) ~= "table" or type(hosts_payload.hosts) ~= "table" then
+    return nil
+  end
+  for _, entry in ipairs(hosts_payload.hosts) do
+    local detail = type(entry) == "table" and entry.host or nil
+    if type(detail) == "table" then
+      local id_match = block_host_id ~= nil and block_host_id ~= "" and detail.host_id == block_host_id
+      local label_match = server_label ~= nil and server_label ~= "" and detail.label == server_label
+      if id_match or label_match then
+        local resolved = endpoint_to_ssh_host(detail)
+        if resolved ~= nil then return resolved end
+      end
+    end
+  end
+  return nil
+end
+
+local function resolve_remote_rex_host(ctx, block_id, session_id, exec_fn, rex_bin)
+  local server_label = (type(ctx) == "table" and trim(ctx.server)) or ""
+  local block_host_id = ""
+  local blocks = list_blocks(exec_fn, rex_bin, session_id)
+  if blocks ~= nil then
+    for _, block in ipairs(blocks) do
+      if block.block_id == block_id then
+        block_host_id = trim(block.host_id)
+        break
+      end
+    end
+  end
+  if block_host_id == "" and server_label == "" then return nil end
+  local hosts = rex_cli_json(exec_fn, rex_bin, "hosts", "--json")
+  return M.resolve_remote_host(block_host_id, server_label, hosts)
+end
+
+local function prompt_for_host()
+  if type(rex) ~= "table" or type(rex.ui) ~= "table" or type(rex.ui.input) ~= "function" then
+    return nil, false
+  end
+  local answer = rex.ui.input({
+    title = "Termcast Browser",
+    placeholder = "SSH host (e.g. user@devbox)",
+    confirm = "Open Personal Browser",
+  })
+  if answer == nil then return nil, true end
+  local text = trim(type(answer) == "table" and answer.text or answer)
+  if text == "" then return nil, true end
+  return text, true
+end
+
+function M.open(ctx, args, opts)
+  ctx = ctx or {}
+  args = args or {}
+  opts = opts or {}
+
+  local exec_fn = opts.exec or default_exec
+  local rex_bin = trim(opts.rex_bin)
+  if rex_bin == "" then rex_bin = DEFAULT_REX_BIN end
+
+  local session_id = resolve_session_id(ctx, args, opts)
+  local block_id = resolve_block_id(ctx, args, opts, exec_fn, rex_bin, session_id)
+
+  local host = trim(args.host)
+  if host == "" then
+    local proc_info = fetch_process_info(block_id, session_id, opts, exec_fn, rex_bin)
+    local read_fn = opts.read_cmdline or function(pid) return default_read_cmdline(pid, exec_fn) end
+    host = M.extract_ssh_destination(proc_info, read_fn) or ""
+  end
+  if host == "" then
+    host = resolve_remote_rex_host(ctx, block_id, session_id, exec_fn, rex_bin) or ""
+  end
+  if host == "" and opts.prompt_on_missing == true then
+    local prompted, handled = prompt_for_host()
+    if handled then
+      if prompted == nil then return nil end
+      host = prompted
+    end
+  end
+  if host == "" then
+    error(
+      "termcast-browser: no active SSH host detected in Rex pane "
+        .. block_id
+        .. ". Connect with `ssh <host>` first or invoke with host=<ssh-host>.",
+      0
+    )
+  end
+
+  local split_argv = M.build_split_command({
+    rex_bin = rex_bin,
+    session_id = session_id,
+    block_id = block_id,
+    host = host,
+    ratio = opts.ratio,
+    bin = opts.bin,
+    attach_args = opts.attach_args,
+    label = opts.label,
+    focus = opts.focus,
+  })
+
+  local res = exec_fn(split_argv, { timeout = 15 })
+  if type(res) ~= "table" or not res.ok then
+    local why = type(res) == "table" and trim(res.stderr) or "rex split failed"
+    if why == "" then why = "rex split exited with code " .. tostring(type(res) == "table" and res.code or "?") end
+    error("termcast-browser: couldn't open right split for " .. host .. ": " .. why, 0)
+  end
+
+  return {
+    block_id = block_id,
+    host = host,
+    argv = split_argv,
+  }
+end
+
+function M.setup(opts)
+  opts = opts or {}
+  local action_name = trim(opts.action_name)
+  if action_name == "" then action_name = DEFAULT_ACTION end
+
+  rex.action({
+    name = action_name,
+    title = "Termcast Browser: Open Personal Browser",
+    description = "Inspect the active Rex pane's SSH host and open the remote Personal Browser in a right split.",
+    category = "Termcast Browser",
+    keywords = "termcast browser ssh personal browser viewer split",
+    args = {
+      host = "string?",
+      block_id = "string?",
+    },
+    run = function(ctx, args)
+      return M.open(ctx, args, opts)
+    end,
+  })
+
+  local key = opts.key
+  if key == nil then key = DEFAULT_KEY end
+  if key ~= false and type(key) == "string" and trim(key) ~= "" then
+    rex.bind(key, action_name)
+  end
+
+  return M
 end
 
 return M
