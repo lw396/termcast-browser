@@ -1,0 +1,151 @@
+#!/bin/sh
+set -eu
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+plugin_path="$script_dir/init.lua"
+
+rex_bin="${REX_BIN:-rex}"
+termcast_bin="${TERMCAST_BROWSER_BIN:-termcast-browser}"
+session_id="${REX_SESSION:-}"
+block_id="${REX_BLOCK:-}"
+host=""
+ratio=""
+label=""
+focus="true"
+attach_args=""
+sep=$(printf '\037')
+
+usage() {
+  cat <<'EOF'
+Usage: termcast-browser-rex [options] [-- <extra attach flags>...]
+
+Open the remote Personal Browser in a right Rex split for the active SSH pane.
+
+Options:
+  -s, --session ID     Rex session ID (defaults to $REX_SESSION or active Rex session)
+  -b, --block ID       Anchor Rex block ID (defaults to $REX_BLOCK or active Rex pane)
+  -H, --host HOST      Explicit SSH host override
+  -r, --ratio PCT      Split width percent for the browser pane (1-99, default 50)
+      --bin PATH       Path to termcast-browser binary (default: termcast-browser)
+      --rex-bin PATH   Path to rex CLI binary (default: rex)
+      --label TEXT     Custom pane label (default: browser:<host>)
+      --no-focus       Keep focus on the current pane
+  -h, --help           Show this help
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -s|--session)
+      session_id="${2:?missing value for $1}"
+      shift 2
+      ;;
+    -b|--block)
+      block_id="${2:?missing value for $1}"
+      shift 2
+      ;;
+    -H|--host)
+      host="${2:?missing value for $1}"
+      shift 2
+      ;;
+    -r|--ratio)
+      ratio="${2:?missing value for $1}"
+      shift 2
+      ;;
+    --bin)
+      termcast_bin="${2:?missing value for $1}"
+      shift 2
+      ;;
+    --rex-bin)
+      rex_bin="${2:?missing value for $1}"
+      shift 2
+      ;;
+    --label)
+      label="${2:?missing value for $1}"
+      shift 2
+      ;;
+    --no-focus)
+      focus="false"
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      while [ "$#" -gt 0 ]; do
+        if [ -n "$attach_args" ]; then
+          attach_args="$attach_args$sep$1"
+        else
+          attach_args="$1"
+        fi
+        shift
+      done
+      ;;
+    *)
+      printf 'termcast-browser-rex: unknown option: %s\n' "$1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ -z "$block_id" ] && [ "${TERM_PROGRAM:-}" != "rex" ]; then
+  printf 'termcast-browser-rex: not running inside a Rex terminal (set REX_BLOCK, run in Rex with TERM_PROGRAM=rex, or pass --block).\n' >&2
+  exit 1
+fi
+
+lua_runner="${REX_LUA_BIN:-$rex_bin}"
+use_cli=""
+if [ -n "${REX_LUA_BIN:-}" ] && [ "$REX_LUA_BIN" != "$rex_bin" ]; then
+  use_cli="1"
+fi
+
+TCB_PLUGIN_PATH="$plugin_path" \
+TCB_REX_BIN="$rex_bin" \
+TCB_BIN="$termcast_bin" \
+TCB_SESSION_ID="$session_id" \
+TCB_BLOCK_ID="$block_id" \
+TCB_HOST="$host" \
+TCB_RATIO="$ratio" \
+TCB_LABEL="$label" \
+TCB_FOCUS="$focus" \
+TCB_USE_CLI="$use_cli" \
+TCB_ATTACH_ARGS="$attach_args" \
+exec "$lua_runner" do -e '
+local plugin = dofile(os.getenv("TCB_PLUGIN_PATH"))
+local ratio_str = os.getenv("TCB_RATIO") or ""
+local attach_raw = os.getenv("TCB_ATTACH_ARGS") or ""
+local attach_args = {}
+if attach_raw ~= "" then
+  local sep = string.char(31)
+  local start = 1
+  while start <= #attach_raw do
+    local pos = attach_raw:find(sep, start, true)
+    local stop = pos and (pos - 1) or #attach_raw
+    attach_args[#attach_args + 1] = attach_raw:sub(start, stop)
+    if not pos then break end
+    start = pos + 1
+  end
+end
+local opts = {
+  rex_bin = os.getenv("TCB_REX_BIN"),
+  bin = os.getenv("TCB_BIN"),
+  ratio = ratio_str ~= "" and tonumber(ratio_str) or nil,
+  label = os.getenv("TCB_LABEL"),
+  focus = os.getenv("TCB_FOCUS") ~= "false",
+  use_cli = os.getenv("TCB_USE_CLI") == "1",
+  attach_args = attach_args,
+}
+local args = {
+  session_id = os.getenv("TCB_SESSION_ID"),
+  block_id = os.getenv("TCB_BLOCK_ID"),
+  host = os.getenv("TCB_HOST"),
+}
+local ctx = { block_id = rex.block_id }
+if not opts.use_cli then
+  ctx.session_id = rex.session_id
+end
+return plugin.open(ctx, args, opts)
+' --json
