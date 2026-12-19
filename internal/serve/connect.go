@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	defaultStartTimeout = 5 * time.Second
+	defaultStartTimeout = 15 * time.Second
 	daemonPollInterval  = 15 * time.Millisecond
 )
 

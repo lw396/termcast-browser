@@ -5,6 +5,7 @@ go 1.27.4
 require github.com/urfave/cli/v2 v2.27.7
 
 require (
+	github.com/coder/websocket v1.8.17 // indirect
 	github.com/cpuguy83/go-md2man/v2 v2.0.7 // indirect
 	github.com/creack/pty v1.1.24 // indirect
 	github.com/russross/blackfriday/v2 v2.1.0 // indirect

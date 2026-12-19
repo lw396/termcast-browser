@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"sync"
 
@@ -25,6 +26,9 @@ type Config struct {
 	SocketPath string
 	Codec      media.Codec
 	Viewport   protocol.Viewport
+	FFmpegBin  string
+	Stdin      io.Reader
+	Stdout     io.Writer
 }
 
 type Client struct {
@@ -86,10 +90,31 @@ func (c *Client) Session() transport.Session {
 func (c *Client) Run(ctx context.Context) error {
 	if c.Session() == nil {
 		if _, err := c.Connect(ctx); err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
 			return err
 		}
 	}
-	return drainSession(ctx, c.Session())
+
+	codec := media.Codec(cmp.Or(c.negotiatedCodec(), string(c.cfg.Codec)))
+	dec, err := media.NewFFmpegDecoder(media.DecoderConfig{
+		Codec:     codec,
+		FFmpegBin: c.cfg.FFmpegBin,
+	})
+	if err != nil {
+		return err
+	}
+	defer dec.Close()
+
+	out := c.cfg.Stdout
+	if out == nil {
+		out = os.Stdout
+	}
+	renderer := term.NewRenderer(out)
+	defer renderer.Close()
+
+	return runViewerLoop(ctx, c.Session(), dec, renderer)
 }
 
 func (c *Client) Close() error {
@@ -109,6 +134,12 @@ func (c *Client) Close() error {
 	return nil
 }
 
+func (c *Client) negotiatedCodec() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.serverHello.Codec
+}
+
 func (c *Client) performHandshake(ctx context.Context, pipe *ssh.Pipe) (protocol.ServerHello, error) {
 	stopCancel := context.AfterFunc(ctx, func() {
 		_ = pipe.Close()
@@ -123,6 +154,9 @@ func (c *Client) performHandshake(ctx context.Context, pipe *ssh.Pipe) (protocol
 	hello, err := transport.ClientHandshake(ctx, pipeReadWriter{pipe: pipe}, req)
 	if err != nil {
 		_ = pipe.Close()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return protocol.ServerHello{}, ctxErr
+		}
 		if stderr := strings.TrimSpace(pipe.Stderr()); stderr != "" {
 			return protocol.ServerHello{}, fmt.Errorf("handshake with %s failed: %w (ssh stderr: %s)", c.cfg.Host, err, stderr)
 		}
@@ -131,30 +165,67 @@ func (c *Client) performHandshake(ctx context.Context, pipe *ssh.Pipe) (protocol
 	return hello, nil
 }
 
-func drainSession(ctx context.Context, sess transport.Session) error {
+func runViewerLoop(ctx context.Context, sess transport.Session, dec media.Decoder, renderer *term.Renderer) error {
+	loopCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	videoErrCh := make(chan error, 1)
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		for {
-			if _, err := sess.RecvVideo(ctx); err != nil {
-				return
-			}
+		err := renderVideoStream(loopCtx, sess, dec, renderer)
+		videoErrCh <- err
+		if err != nil {
+			cancel()
 		}
 	})
 
 	var ctrlErr error
 	for {
-		if _, err := sess.RecvControl(ctx); err != nil {
+		if _, err := sess.RecvControl(loopCtx); err != nil {
 			ctrlErr = err
 			break
 		}
 	}
 
+	cancel()
 	_ = sess.Close()
 	wg.Wait()
-	if ctx.Err() != nil || errors.Is(ctrlErr, io.EOF) || errors.Is(ctrlErr, transport.ErrSessionClosed) {
+
+	if videoErr := <-videoErrCh; videoErr != nil && !isExpectedClose(ctx, videoErr) {
+		return videoErr
+	}
+	if isExpectedClose(ctx, ctrlErr) {
 		return nil
 	}
 	return ctrlErr
+}
+
+func renderVideoStream(ctx context.Context, sess transport.Session, dec media.Decoder, renderer *term.Renderer) error {
+	for {
+		pkt, err := sess.RecvVideo(ctx)
+		if err != nil {
+			return err
+		}
+		frame, err := dec.Decode(&media.EncodedPacket{
+			Codec:     media.Codec(pkt.Codec),
+			Data:      pkt.Data,
+			Timestamp: pkt.Timestamp,
+			KeyFrame:  pkt.KeyFrame,
+		})
+		if err != nil {
+			return err
+		}
+		if err := renderer.RenderRGBA(frame.Width, frame.Height, frame.Data); err != nil {
+			return err
+		}
+	}
+}
+
+func isExpectedClose(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return true
+	}
+	return errors.Is(err, io.EOF) || errors.Is(err, transport.ErrSessionClosed) || errors.Is(err, context.Canceled)
 }
 
 func preferredCodecs(primary media.Codec) []string {

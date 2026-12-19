@@ -4,12 +4,15 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/lw396/termcast-browser/internal/media"
 	"github.com/lw396/termcast-browser/internal/protocol"
 	"github.com/lw396/termcast-browser/internal/transport"
 )
@@ -72,6 +75,79 @@ func TestDaemonSessionPreemptionAndSurvivalAfterDisconnect(t *testing.T) {
 	defer sess3.Close()
 	assertFocusedPage(t, ctx, sess3, "session-3")
 	assertResizeEcho(t, ctx, sess3, 800, 600)
+}
+
+func TestDaemonStreamsRealBrowserVideoToSession(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real Chrome + ffmpeg daemon test in short mode")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	pageSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<!doctype html><html><body style="margin:0;background:#20c840;"></body></html>`))
+	}))
+	defer pageSrv.Close()
+
+	sockPath := filepath.Join(t.TempDir(), "browser.sock")
+	daemon, err := NewDaemon(DaemonConfig{
+		SocketPath:    sockPath,
+		UserDataDir:   filepath.Join(t.TempDir(), "profile"),
+		InitialURL:    pageSrv.URL,
+		InitialWidth:  320,
+		InitialHeight: 240,
+	})
+	if err != nil {
+		t.Fatalf("NewDaemon() error = %v", err)
+	}
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- daemon.Run(runCtx) }()
+	t.Cleanup(func() {
+		runCancel()
+		<-done
+	})
+	waitReady(t, daemon.Ready(), done)
+
+	sess, hello := dialAndHandshake(t, ctx, sockPath)
+	defer sess.Close()
+
+	state, err := sess.RecvControl(ctx)
+	if err != nil || state.WorkspaceState == nil || state.WorkspaceState.FocusedPageID == "" {
+		t.Fatalf("initial WorkspaceState = %+v, err = %v", state, err)
+	}
+
+	dec, err := media.NewFFmpegDecoder(media.DecoderConfig{Codec: media.Codec(hello.Codec)})
+	if err != nil {
+		t.Fatalf("NewFFmpegDecoder() error = %v", err)
+	}
+	defer dec.Close()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		pkt, err := sess.RecvVideo(ctx)
+		if err != nil {
+			t.Fatalf("RecvVideo() error = %v", err)
+		}
+		frame, err := dec.Decode(&media.EncodedPacket{
+			Codec:     media.Codec(pkt.Codec),
+			Data:      pkt.Data,
+			Timestamp: pkt.Timestamp,
+			KeyFrame:  pkt.KeyFrame,
+		})
+		if err != nil {
+			t.Fatalf("Decode() error = %v", err)
+		}
+		idx := ((frame.Height/2)*frame.Width + (frame.Width / 2)) * 4
+		r, g, b := frame.Data[idx], frame.Data[idx+1], frame.Data[idx+2]
+		if r < 80 && g > 150 && b < 100 {
+			return
+		}
+	}
+	t.Fatal("timed out waiting for green page video frame from Host Daemon")
 }
 
 func startEchoDaemon(t *testing.T, ctx context.Context, sockPath string) {

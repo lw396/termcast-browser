@@ -56,6 +56,7 @@ func TestRunConnectAutostartDetachedAndDoesNotHoldStdio(t *testing.T) {
 	defer cancel()
 
 	tmpDir := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", filepath.Join(tmpDir, "xdg-data"))
 	binPath := buildServeBinary(t, ctx, tmpDir)
 	sockPath := filepath.Join(tmpDir, "d.sock")
 	t.Cleanup(func() { killDaemonAtSocket(sockPath) })

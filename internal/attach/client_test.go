@@ -2,11 +2,18 @@ package attach_test
 
 import (
 	"bytes"
+	"compress/zlib"
 	"context"
+	"encoding/base64"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -54,6 +61,8 @@ func TestAttachAutostartsRemoteHostDaemon(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 
+	t.Setenv("XDG_DATA_HOME", filepath.Join(t.TempDir(), "xdg-data"))
+
 	env := newAttachTestEnv(t, ctx)
 	t.Cleanup(func() { killDaemonAtSocket(env.sockPath) })
 
@@ -70,6 +79,170 @@ func TestAttachAutostartsRemoteHostDaemon(t *testing.T) {
 	if _, err := client2.Session().RecvControl(ctx); err != nil {
 		t.Fatalf("reconnect RecvControl() error = %v", err)
 	}
+}
+
+func TestAttachStreamsBrowserToKittyOutputWithSeams(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real Chrome + ffmpeg attach integration test in short mode")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	pageSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<!doctype html><html><body style="margin:0;background:#2040e0;"></body></html>`))
+	}))
+	defer pageSrv.Close()
+
+	env := newAttachTestEnv(t, ctx)
+	daemon, err := serve.NewDaemon(serve.DaemonConfig{
+		SocketPath:    env.sockPath,
+		UserDataDir:   filepath.Join(t.TempDir(), "profile"),
+		InitialURL:    pageSrv.URL,
+		InitialWidth:  320,
+		InitialHeight: 240,
+	})
+	if err != nil {
+		t.Fatalf("NewDaemon() error = %v", err)
+	}
+
+	daemonCtx, daemonCancel := context.WithCancel(ctx)
+	daemonDone := make(chan error, 1)
+	go func() { daemonDone <- daemon.Run(daemonCtx) }()
+	t.Cleanup(func() {
+		daemonCancel()
+		<-daemonDone
+	})
+	select {
+	case <-daemon.Ready():
+	case err := <-daemonDone:
+		t.Fatalf("daemon exited before ready: %v", err)
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for Host Daemon")
+	}
+
+	out := &syncBuffer{}
+	runCtx, runCancel := context.WithCancel(ctx)
+	client := attach.NewClient(attach.Config{
+		Host:       "local-test-host",
+		SSHBin:     env.sshHelper,
+		RemoteBin:  env.binPath,
+		SocketPath: env.sockPath,
+		Codec:      media.CodecVP8,
+		Stdout:     out,
+	})
+	t.Cleanup(func() { _ = client.Close() })
+
+	runDone := make(chan error, 1)
+	go func() { runDone <- client.Run(runCtx) }()
+
+	waitForMatchingKittyBlueFrame(t, out)
+	runCancel()
+	if err := <-runDone; err != nil {
+		t.Fatalf("client.Run() shutdown error = %v", err)
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func waitForMatchingKittyBlueFrame(t *testing.T, out *syncBuffer) {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		frames := decodeAllKittyFrames(out.String())
+		for _, f := range frames {
+			if f.width <= 0 || f.height <= 0 || len(f.rgba) != f.width*f.height*4 {
+				continue
+			}
+			idx := ((f.height/2)*f.width + (f.width / 2)) * 4
+			r, g, b := f.rgba[idx], f.rgba[idx+1], f.rgba[idx+2]
+			if r < 80 && g < 110 && b > 170 {
+				return
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for blue Kitty Graphics frame; captured %d bytes", len(out.String()))
+}
+
+type decodedKittyImage struct {
+	width  int
+	height int
+	rgba   []byte
+}
+
+func decodeAllKittyFrames(stream string) []decodedKittyImage {
+	var images []decodedKittyImage
+	rest := stream
+	var curW, curH int
+	var b64 strings.Builder
+	inFrame := false
+
+	for {
+		_, after, ok := strings.Cut(rest, "\x1b_G")
+		if !ok {
+			break
+		}
+		body, tail, ok := strings.Cut(after, "\x1b\\")
+		if !ok {
+			break
+		}
+		rest = tail
+
+		ctrl, payload, _ := strings.Cut(body, ";")
+		params := make(map[string]string)
+		for kv := range strings.SplitSeq(ctrl, ",") {
+			if k, v, ok := strings.Cut(kv, "="); ok {
+				params[k] = v
+			}
+		}
+		if params["a"] == "T" && params["t"] == "d" && params["o"] == "z" {
+			curW, _ = strconv.Atoi(params["s"])
+			curH, _ = strconv.Atoi(params["v"])
+			b64.Reset()
+			inFrame = true
+		}
+		if !inFrame {
+			continue
+		}
+		b64.WriteString(payload)
+		if params["m"] == "0" {
+			inFrame = false
+			if rgba, err := decompressKittyPayload(b64.String()); err == nil {
+				images = append(images, decodedKittyImage{width: curW, height: curH, rgba: rgba})
+			}
+		}
+	}
+	return images
+}
+
+func decompressKittyPayload(b64 string) ([]byte, error) {
+	compressed, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil {
+		return nil, err
+	}
+	zr, err := zlib.NewReader(bytes.NewReader(compressed))
+	if err != nil {
+		return nil, err
+	}
+	defer zr.Close()
+	return io.ReadAll(zr)
 }
 
 type attachTestEnv struct {

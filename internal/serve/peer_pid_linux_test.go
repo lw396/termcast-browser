@@ -6,6 +6,7 @@ import (
 	"context"
 	"net"
 	"syscall"
+	"time"
 )
 
 func killDaemonAtSocket(sockPath string) {
@@ -17,7 +18,19 @@ func killDaemonAtSocket(sockPath string) {
 
 	if pid := peerPID(conn); pid > 0 {
 		_ = syscall.Kill(pid, syscall.SIGTERM)
+		waitPIDExit(pid)
 	}
+}
+
+func waitPIDExit(pid int) {
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(pid, 0); err != nil {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	_ = syscall.Kill(pid, syscall.SIGKILL)
 }
 
 func peerPID(conn net.Conn) int {

@@ -5,6 +5,7 @@ package attach_test
 import (
 	"context"
 	"syscall"
+	"time"
 
 	"github.com/lw396/termcast-browser/internal/serve"
 )
@@ -33,5 +34,13 @@ func killDaemonAtSocket(sockPath string) {
 	})
 	if pid > 0 {
 		_ = syscall.Kill(pid, syscall.SIGTERM)
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if err := syscall.Kill(pid, 0); err != nil {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		_ = syscall.Kill(pid, syscall.SIGKILL)
 	}
 }

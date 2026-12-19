@@ -35,6 +35,7 @@ type Harness struct {
 	t          *testing.T
 	BinaryPath string
 	TempDir    string
+	DataHome   string
 	SocketPath string
 	SSHShim    string
 }
@@ -70,11 +71,32 @@ func NewHarness(t *testing.T, binaryPath string) *Harness {
 		t:          t,
 		BinaryPath: binaryPath,
 		TempDir:    tempDir,
+		DataHome:   filepath.Join(tempDir, "xdg-data"),
 		SocketPath: sockPath,
 		SSHShim:    shimPath,
 	}
 	t.Cleanup(h.StopDaemon)
 	return h
+}
+
+func (h *Harness) Env() []string {
+	return append(os.Environ(), "XDG_DATA_HOME="+h.DataHome)
+}
+
+func (h *Harness) StartServe(extraArgs ...string) (*exec.Cmd, error) {
+	args := []string{
+		"serve",
+		"--socket", h.SocketPath,
+		"--user-data-dir", filepath.Join(h.TempDir, "profile"),
+	}
+	args = append(args, extraArgs...)
+
+	cmd := exec.Command(h.BinaryPath, args...)
+	cmd.Env = h.Env()
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("start serve: %w", err)
+	}
+	return cmd, nil
 }
 
 func (h *Harness) RunCommand(ctx context.Context, args ...string) (CommandResult, error) {
@@ -111,6 +133,7 @@ func (h *Harness) StartAttach(ctx context.Context, size pty.Winsize, extraArgs .
 	return StartPTY(ctx, PTYConfig{
 		Command: h.BinaryPath,
 		Args:    args,
+		Env:     h.Env(),
 		Size:    size,
 	})
 }

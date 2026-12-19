@@ -3,12 +3,18 @@
 package e2e
 
 import (
+	"bytes"
+	"compress/zlib"
 	"context"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -159,6 +165,161 @@ func TestConnectBinaryHandshakeAndControlExchange(t *testing.T) {
 	}
 }
 
+func TestE2EFirstFrameRenderColorBlocksOverPTY(t *testing.T) {
+	pageSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<!doctype html>
+<html>
+<body style="margin:0;display:flex;width:100vw;height:100vh;overflow:hidden;">
+  <div style="width:50vw;height:100vh;background:#e02020;"></div>
+  <div style="width:50vw;height:100vh;background:#2040e0;"></div>
+</body>
+</html>`))
+	}))
+	defer pageSrv.Close()
+
+	for _, codec := range []string{"h264", "vp8"} {
+		t.Run(codec, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+
+			h := NewHarness(t, testBinaryPath)
+			serveCmd, err := h.StartServe("--initial-url", pageSrv.URL, "--codec", codec)
+			if err != nil {
+				t.Fatalf("StartServe() error = %v", err)
+			}
+			t.Cleanup(func() {
+				h.StopDaemon()
+				_ = serveCmd.Wait()
+			})
+
+			if err := h.WaitForSocket(ctx, 15*time.Second); err != nil {
+				t.Fatalf("WaitForSocket() error = %v", err)
+			}
+
+			viewer, err := h.StartAttach(ctx, pty.Winsize{Rows: 30, Cols: 100, X: 1000, Y: 600}, "--codec", codec)
+			if err != nil {
+				t.Fatalf("StartAttach() error = %v", err)
+			}
+			defer viewer.Close()
+
+			waitForCondition(t, 15*time.Second, func() error {
+				out := viewer.Output()
+				if !strings.Contains(out, "\x1b[?2026h") || !strings.Contains(out, "\x1b[?2026l") {
+					return fmt.Errorf("missing synchronized output wrapper (captured %d bytes)", len(out))
+				}
+				frames := extractDecodedKittyFrames(out)
+				if len(frames) == 0 {
+					return fmt.Errorf("no complete Kitty Graphics frames decoded yet (captured %d bytes)", len(out))
+				}
+				for _, f := range frames {
+					if matchesSplitRedBlue(f) {
+						return nil
+					}
+				}
+				last := frames[len(frames)-1]
+				lr, lg, lb := samplePixel(last, last.width/4, last.height/2)
+				rr, rg, rb := samplePixel(last, (last.width*3)/4, last.height/2)
+				return fmt.Errorf("decoded %dx%d frame did not match red/blue split: left=(%d,%d,%d) right=(%d,%d,%d)",
+					last.width, last.height, lr, lg, lb, rr, rg, rb)
+			})
+
+			if err := viewer.Signal(syscall.SIGTERM); err != nil {
+				t.Fatalf("Signal(SIGTERM) error = %v", err)
+			}
+			waitCtx, waitCancel := context.WithTimeout(ctx, 5*time.Second)
+			defer waitCancel()
+			if err := viewer.Wait(waitCtx); err != nil {
+				t.Fatalf("viewer exit error = %v", err)
+			}
+			if h.DaemonPID() <= 0 {
+				t.Fatal("expected host daemon to remain alive after viewer disconnects")
+			}
+		})
+	}
+}
+
+type decodedKittyFrame struct {
+	width  int
+	height int
+	rgba   []byte
+}
+
+func extractDecodedKittyFrames(stream string) []decodedKittyFrame {
+	var frames []decodedKittyFrame
+	rest := stream
+	var w, h int
+	var b64 strings.Builder
+	inFrame := false
+
+	for {
+		_, after, ok := strings.Cut(rest, "\x1b_G")
+		if !ok {
+			break
+		}
+		body, tail, ok := strings.Cut(after, "\x1b\\")
+		if !ok {
+			break
+		}
+		rest = tail
+
+		ctrl, payload, _ := strings.Cut(body, ";")
+		params := make(map[string]string)
+		for kv := range strings.SplitSeq(ctrl, ",") {
+			if k, v, ok := strings.Cut(kv, "="); ok {
+				params[k] = v
+			}
+		}
+		if params["a"] == "T" && params["f"] == "32" && params["t"] == "d" && params["o"] == "z" {
+			w, _ = strconv.Atoi(params["s"])
+			h, _ = strconv.Atoi(params["v"])
+			b64.Reset()
+			inFrame = true
+		}
+		if !inFrame {
+			continue
+		}
+		b64.WriteString(payload)
+		if params["m"] == "0" {
+			inFrame = false
+			rgba, err := inflateBase64Zlib(b64.String())
+			if err == nil && w > 0 && h > 0 && len(rgba) == w*h*4 {
+				frames = append(frames, decodedKittyFrame{width: w, height: h, rgba: rgba})
+			}
+		}
+	}
+	return frames
+}
+
+func inflateBase64Zlib(encoded string) ([]byte, error) {
+	compressed, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return nil, err
+	}
+	zr, err := zlib.NewReader(bytes.NewReader(compressed))
+	if err != nil {
+		return nil, err
+	}
+	defer zr.Close()
+	return io.ReadAll(zr)
+}
+
+func matchesSplitRedBlue(f decodedKittyFrame) bool {
+	lr, lg, lb := samplePixel(f, f.width/4, f.height/2)
+	rr, rg, rb := samplePixel(f, (f.width*3)/4, f.height/2)
+	leftRed := lr > 170 && lg < 80 && lb < 80
+	rightBlue := rr < 80 && rg < 110 && rb > 170
+	return leftRed && rightBlue
+}
+
+func samplePixel(f decodedKittyFrame, x, y int) (uint8, uint8, uint8) {
+	idx := (y*f.width + x) * 4
+	if idx < 0 || idx+2 >= len(f.rgba) {
+		return 0, 0, 0
+	}
+	return f.rgba[idx], f.rgba[idx+1], f.rgba[idx+2]
+}
+
 type connectPipes struct {
 	cmd    *exec.Cmd
 	stdin  io.WriteCloser
@@ -177,6 +338,7 @@ func startConnectPipes(t *testing.T, h *Harness) *connectPipes {
 	t.Helper()
 
 	cmd := exec.CommandContext(t.Context(), h.BinaryPath, "connect", "--socket", h.SocketPath)
+	cmd.Env = h.Env()
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatalf("StdinPipe() error = %v", err)
