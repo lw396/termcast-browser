@@ -22,7 +22,19 @@ import (
 const (
 	fallbackCellWidthPx  = 10
 	fallbackCellHeightPx = 20
+	defaultTerminalCols  = 80
 )
+
+type lockedWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}
 
 var ErrNotImplemented = errors.New("attach: not implemented")
 
@@ -127,10 +139,11 @@ func (c *Client) Run(ctx context.Context) error {
 		}
 	}
 
-	out := c.cfg.Stdout
-	if out == nil {
-		out = os.Stdout
+	rawOut := c.cfg.Stdout
+	if rawOut == nil {
+		rawOut = os.Stdout
 	}
+	out := &lockedWriter{w: rawOut}
 	terminal, err := term.Open(c.cfg.Stdin, out)
 	if err != nil {
 		return err
@@ -144,20 +157,25 @@ func (c *Client) Run(ctx context.Context) error {
 	defer dec.Close()
 
 	renderer, probeRes := c.initRenderer(ctx, out)
+	renderer.SetOrigin(term.TopBarRows+1, 1)
 	defer renderer.Close()
 
+	topBar := term.NewTopBar(out)
 	parser := term.NewInputParser()
 	parser.SetWinSize(initialWS)
+	parser.SetTopBarRows(term.TopBarRows)
 
 	rt := &viewerRuntime{
 		sess:       c.Session(),
 		dec:        dec,
 		renderer:   renderer,
+		topBar:     topBar,
 		parser:     parser,
 		in:         probeRes.Input,
 		prefetched: probeRes.Prefetched,
 		winSrc:     winSrc,
 	}
+	rt.setCols(initialWS.Cols)
 	return rt.run(ctx)
 }
 
@@ -228,19 +246,33 @@ func (c *Client) resolveWinSizeSource() WinSizeSource {
 func viewportFromWinSize(ws term.WinSize) protocol.Viewport {
 	if ws.WidthPx > 0 && ws.HeightPx > 0 {
 		return protocol.Viewport{
-			Width:             ws.WidthPx,
-			Height:            ws.HeightPx,
+			Width:             max(2, ws.WidthPx&^1),
+			Height:            canvasHeightPx(ws),
 			DeviceScaleFactor: 1,
 		}
 	}
 	if ws.Cols > 0 && ws.Rows > 0 {
 		return protocol.Viewport{
-			Width:             ws.Cols * fallbackCellWidthPx,
-			Height:            ws.Rows * fallbackCellHeightPx,
+			Width:             max(2, (ws.Cols*fallbackCellWidthPx)&^1),
+			Height:            canvasHeightPx(ws),
 			DeviceScaleFactor: 1,
 		}
 	}
 	return protocol.Viewport{}
+}
+
+func canvasHeightPx(ws term.WinSize) int {
+	if ws.HeightPx > 0 {
+		if ws.Rows > term.TopBarRows {
+			barPx := (ws.HeightPx * term.TopBarRows) / ws.Rows
+			return max(2, (ws.HeightPx-barPx)&^1)
+		}
+		return max(2, ws.HeightPx&^1)
+	}
+	if ws.Rows > 0 {
+		return max(1, ws.Rows-term.TopBarRows) * fallbackCellHeightPx
+	}
+	return 0
 }
 
 func (c *Client) negotiatedCodec() string {
@@ -278,21 +310,40 @@ type viewerRuntime struct {
 	sess          transport.Session
 	dec           media.Decoder
 	renderer      *term.Renderer
+	topBar        *term.TopBar
 	parser        *term.InputParser
 	in            io.Reader
 	prefetched    []byte
 	winSrc        WinSizeSource
+	termCols      atomic.Int64
 	exitRequested atomic.Bool
+}
+
+func (v *viewerRuntime) setCols(cols int) {
+	if cols <= 0 {
+		cols = defaultTerminalCols
+	}
+	v.termCols.Store(int64(cols))
+}
+
+func (v *viewerRuntime) cols() int {
+	cols := int(v.termCols.Load())
+	if cols <= 0 {
+		return defaultTerminalCols
+	}
+	return cols
 }
 
 func (v *viewerRuntime) run(ctx context.Context) error {
 	loopCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	_ = v.topBar.Render(v.cols())
+
 	videoErrCh := make(chan error, 1)
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		err := renderVideoStream(loopCtx, v.sess, v.dec, v.renderer)
+		err := v.renderVideoStream(loopCtx)
 		videoErrCh <- err
 		if err != nil {
 			cancel()
@@ -306,7 +357,7 @@ func (v *viewerRuntime) run(ctx context.Context) error {
 		wg.Go(func() { v.pumpInput(loopCtx, cancel) })
 	}
 
-	ctrlErr := v.drainControl(loopCtx)
+	ctrlErr := v.pumpControlFromServer(loopCtx)
 	cancel()
 	_ = v.sess.Close()
 	wg.Wait()
@@ -323,10 +374,15 @@ func (v *viewerRuntime) run(ctx context.Context) error {
 	return ctrlErr
 }
 
-func (v *viewerRuntime) drainControl(ctx context.Context) error {
+func (v *viewerRuntime) pumpControlFromServer(ctx context.Context) error {
 	for {
-		if _, err := v.sess.RecvControl(ctx); err != nil {
+		msg, err := v.sess.RecvControl(ctx)
+		if err != nil {
 			return err
+		}
+		if msg.Type == protocol.MessageTypeWorkspaceState && msg.WorkspaceState != nil {
+			v.topBar.SetState(*msg.WorkspaceState)
+			_ = v.topBar.Render(v.cols())
 		}
 	}
 }
@@ -344,7 +400,9 @@ func (v *viewerRuntime) watchResize(ctx context.Context) {
 			if !ok {
 				return
 			}
+			v.setCols(ws.Cols)
 			v.parser.SetWinSize(ws)
+			_ = v.topBar.Render(v.cols())
 			vp := viewportFromWinSize(ws)
 			if vp.Width <= 0 || vp.Height <= 0 {
 				continue
@@ -388,9 +446,9 @@ func (v *viewerRuntime) pumpInput(ctx context.Context, cancel context.CancelFunc
 }
 
 func (v *viewerRuntime) handleInputBytes(ctx context.Context, data []byte, cancel context.CancelFunc) bool {
-	msgs, err := v.parser.Feed(data)
-	for _, msg := range msgs {
-		if sendErr := v.sess.SendControl(ctx, msg); sendErr != nil {
+	events, err := v.parser.FeedEvents(data)
+	for _, ev := range events {
+		if sendErr := v.handleInputEvent(ctx, ev); sendErr != nil {
 			return true
 		}
 	}
@@ -401,6 +459,154 @@ func (v *viewerRuntime) handleInputBytes(ctx context.Context, data []byte, cance
 		return true
 	}
 	return false
+}
+
+func (v *viewerRuntime) handleInputEvent(ctx context.Context, ev term.InputEvent) error {
+	switch ev.Kind {
+	case term.InputEventTopBarMouse:
+		if ev.Mouse == nil {
+			return nil
+		}
+		return v.handleTopBarMouse(ctx, *ev.Mouse)
+	case term.InputEventShortcut:
+		return v.handleShortcut(ctx, ev.Shortcut)
+	case term.InputEventPaste:
+		return v.handlePaste(ctx, ev.Paste)
+	case term.InputEventControl:
+		if ev.Control == nil {
+			return nil
+		}
+		return v.handleControlInput(ctx, *ev.Control)
+	default:
+		return nil
+	}
+}
+
+func (v *viewerRuntime) handleTopBarMouse(ctx context.Context, m term.MouseCellEvent) error {
+	if m.Action != protocol.MouseDown || m.Button != protocol.MouseButtonLeft {
+		return nil
+	}
+	act := v.topBar.HitTest(m.Col, m.Row)
+	switch act.Kind {
+	case term.TopBarActionFocusAddress:
+		v.topBar.SetFocus(term.FocusAddressBar)
+		_ = v.topBar.Render(v.cols())
+		return nil
+	case term.TopBarActionSelectTab:
+		v.exitAddressFocusIfNeeded()
+		return v.sendTab(ctx, protocol.TabEvent{Action: protocol.TabSelect, PageID: act.PageID})
+	case term.TopBarActionCloseTab:
+		v.exitAddressFocusIfNeeded()
+		return v.sendTab(ctx, protocol.TabEvent{Action: protocol.TabClose, PageID: act.PageID})
+	case term.TopBarActionNewTab:
+		v.exitAddressFocusIfNeeded()
+		return v.sendTab(ctx, protocol.TabEvent{Action: protocol.TabNew})
+	case term.TopBarActionBack:
+		v.exitAddressFocusIfNeeded()
+		return v.sendNavigate(ctx, protocol.NavigateEvent{Action: protocol.NavigateBack})
+	case term.TopBarActionForward:
+		v.exitAddressFocusIfNeeded()
+		return v.sendNavigate(ctx, protocol.NavigateEvent{Action: protocol.NavigateForward})
+	case term.TopBarActionReload:
+		v.exitAddressFocusIfNeeded()
+		return v.sendNavigate(ctx, protocol.NavigateEvent{Action: protocol.NavigateReload})
+	default:
+		return nil
+	}
+}
+
+func (v *viewerRuntime) handleShortcut(ctx context.Context, sc term.ShortcutKind) error {
+	if sc == term.ShortcutFocusAddressBar {
+		v.topBar.SetFocus(term.FocusAddressBar)
+		_ = v.topBar.Render(v.cols())
+		return nil
+	}
+	if v.topBar.Focus() != term.FocusCanvas {
+		return nil
+	}
+	switch sc {
+	case term.ShortcutNewTab:
+		return v.sendTab(ctx, protocol.TabEvent{Action: protocol.TabNew})
+	case term.ShortcutCloseTab:
+		return v.sendTab(ctx, protocol.TabEvent{Action: protocol.TabClose, PageID: v.topBar.FocusedPageID()})
+	case term.ShortcutNextTab:
+		if nextID := v.topBar.AdjacentPageID(1); nextID != "" {
+			return v.sendTab(ctx, protocol.TabEvent{Action: protocol.TabSelect, PageID: nextID})
+		}
+	case term.ShortcutPrevTab:
+		if prevID := v.topBar.AdjacentPageID(-1); prevID != "" {
+			return v.sendTab(ctx, protocol.TabEvent{Action: protocol.TabSelect, PageID: prevID})
+		}
+	}
+	return nil
+}
+
+func (v *viewerRuntime) handlePaste(ctx context.Context, text string) error {
+	if text == "" {
+		return nil
+	}
+	if v.topBar.Focus() == term.FocusAddressBar {
+		v.topBar.InsertText(text)
+		_ = v.topBar.Render(v.cols())
+		return nil
+	}
+	for _, r := range text {
+		s := string(r)
+		evt := protocol.KeyEvent{Action: protocol.KeyDown, Key: s, Text: s}
+		if err := v.sess.SendControl(ctx, protocol.ControlMessage{Type: protocol.MessageTypeKey, Key: &evt}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (v *viewerRuntime) handleControlInput(ctx context.Context, msg protocol.ControlMessage) error {
+	if v.topBar.Focus() != term.FocusAddressBar {
+		return v.sess.SendControl(ctx, msg)
+	}
+	if msg.Type == protocol.MessageTypeKey && msg.Key != nil {
+		res := v.topBar.HandleAddressKey(*msg.Key)
+		if res.Submitted {
+			v.topBar.SetFocus(term.FocusCanvas)
+			_ = v.topBar.Render(v.cols())
+			return v.sendNavigate(ctx, protocol.NavigateEvent{Action: protocol.NavigateURL, URL: res.SubmitURL})
+		}
+		if res.Canceled {
+			v.topBar.SetFocus(term.FocusCanvas)
+			_ = v.topBar.Render(v.cols())
+			return nil
+		}
+		if res.Changed {
+			_ = v.topBar.Render(v.cols())
+		}
+		return nil
+	}
+	if msg.Type == protocol.MessageTypeMouse && msg.Mouse != nil && msg.Mouse.Action == protocol.MouseDown {
+		v.exitAddressFocusIfNeeded()
+	}
+	return v.sess.SendControl(ctx, msg)
+}
+
+func (v *viewerRuntime) exitAddressFocusIfNeeded() {
+	if v.topBar.Focus() != term.FocusAddressBar {
+		return
+	}
+	v.topBar.SetFocus(term.FocusCanvas)
+	_ = v.topBar.Render(v.cols())
+}
+
+func (v *viewerRuntime) sendNavigate(ctx context.Context, evt protocol.NavigateEvent) error {
+	return v.sess.SendControl(ctx, protocol.ControlMessage{
+		Type:     protocol.MessageTypeNavigate,
+		Navigate: &evt,
+	})
+}
+
+func (v *viewerRuntime) sendTab(ctx context.Context, evt protocol.TabEvent) error {
+	return v.sess.SendControl(ctx, protocol.ControlMessage{
+		Type: protocol.MessageTypeTab,
+		Tab:  &evt,
+	})
 }
 
 type inputChunk struct {
@@ -434,13 +640,13 @@ func startInputReader(ctx context.Context, r io.Reader) <-chan inputChunk {
 	return ch
 }
 
-func renderVideoStream(ctx context.Context, sess transport.Session, dec media.Decoder, renderer *term.Renderer) error {
+func (v *viewerRuntime) renderVideoStream(ctx context.Context) error {
 	for {
-		pkt, err := sess.RecvVideo(ctx)
+		pkt, err := v.sess.RecvVideo(ctx)
 		if err != nil {
 			return err
 		}
-		frame, err := dec.Decode(&media.EncodedPacket{
+		frame, err := v.dec.Decode(&media.EncodedPacket{
 			Codec:     media.Codec(pkt.Codec),
 			Data:      pkt.Data,
 			Timestamp: pkt.Timestamp,
@@ -452,9 +658,10 @@ func renderVideoStream(ctx context.Context, sess transport.Session, dec media.De
 		if err != nil {
 			return err
 		}
-		if err := renderer.RenderRGBA(frame.Width, frame.Height, frame.Data); err != nil {
+		if err := v.renderer.RenderRGBA(frame.Width, frame.Height, frame.Data); err != nil {
 			return err
 		}
+		_ = v.topBar.PlaceCursor()
 	}
 }
 

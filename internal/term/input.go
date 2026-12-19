@@ -12,19 +12,64 @@ import (
 	"github.com/lw396/termcast-browser/internal/protocol"
 )
 
-const wheelScrollDelta = 120
+const (
+	wheelScrollDelta = 120
+	pasteEndSeq      = "\x1b[201~"
+)
 
 var ErrExitRequested = errors.New("term: exit requested")
 
+type InputEventKind uint8
+
+const (
+	InputEventControl InputEventKind = iota
+	InputEventTopBarMouse
+	InputEventShortcut
+	InputEventPaste
+)
+
+type ShortcutKind uint8
+
+const (
+	ShortcutNone ShortcutKind = iota
+	ShortcutFocusAddressBar
+	ShortcutNewTab
+	ShortcutCloseTab
+	ShortcutNextTab
+	ShortcutPrevTab
+	ShortcutTogglePause
+)
+
+type MouseCellEvent struct {
+	Col       int
+	Row       int
+	Action    protocol.MouseAction
+	Button    protocol.MouseButton
+	DeltaX    float64
+	DeltaY    float64
+	Modifiers protocol.Modifiers
+}
+
+type InputEvent struct {
+	Kind     InputEventKind
+	Control  *protocol.ControlMessage
+	Mouse    *MouseCellEvent
+	Shortcut ShortcutKind
+	Paste    string
+}
+
 type InputParser struct {
-	mu      sync.Mutex
-	buf     []byte
-	winSize WinSize
+	mu         sync.Mutex
+	buf        []byte
+	winSize    WinSize
+	topBarRows int
+	inPaste    bool
+	pasteBuf   bytes.Buffer
 }
 
 type parseResult struct {
 	consumed int
-	msg      *protocol.ControlMessage
+	event    *InputEvent
 	needMore bool
 	exit     bool
 }
@@ -39,24 +84,41 @@ func (p *InputParser) SetWinSize(ws WinSize) {
 	p.mu.Unlock()
 }
 
+func (p *InputParser) SetTopBarRows(rows int) {
+	p.mu.Lock()
+	p.topBarRows = max(0, rows)
+	p.mu.Unlock()
+}
+
 func (p *InputParser) Feed(data []byte) ([]protocol.ControlMessage, error) {
+	events, err := p.FeedEvents(data)
+	var msgs []protocol.ControlMessage
+	for _, ev := range events {
+		if ev.Control != nil {
+			msgs = append(msgs, *ev.Control)
+		}
+	}
+	return msgs, err
+}
+
+func (p *InputParser) FeedEvents(data []byte) ([]InputEvent, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	p.buf = append(p.buf, data...)
-	var msgs []protocol.ControlMessage
+	var events []InputEvent
 
 	for len(p.buf) > 0 {
-		res := p.parseNext(p.buf)
+		res := p.parseStep()
 		if res.needMore {
 			break
 		}
 		p.buf = p.buf[res.consumed:]
 		if res.exit {
-			return msgs, ErrExitRequested
+			return events, ErrExitRequested
 		}
-		if res.msg != nil {
-			msgs = append(msgs, *res.msg)
+		if res.event != nil {
+			events = append(events, *res.event)
 		}
 	}
 
@@ -65,7 +127,46 @@ func (p *InputParser) Feed(data []byte) ([]protocol.ControlMessage, error) {
 	} else {
 		p.buf = bytes.Clone(p.buf)
 	}
-	return msgs, nil
+	return events, nil
+}
+
+func (p *InputParser) parseStep() parseResult {
+	if p.inPaste {
+		return p.consumePaste(p.buf)
+	}
+	return p.parseNext(p.buf)
+}
+
+func (p *InputParser) consumePaste(buf []byte) parseResult {
+	end := []byte(pasteEndSeq)
+	idx := bytes.Index(buf, end)
+	if idx >= 0 {
+		p.pasteBuf.Write(buf[:idx])
+		text := p.pasteBuf.String()
+		p.pasteBuf.Reset()
+		p.inPaste = false
+		return parseResult{
+			consumed: idx + len(end),
+			event:    &InputEvent{Kind: InputEventPaste, Paste: text},
+		}
+	}
+
+	safe := safePastePrefixLen(buf, end)
+	if safe > 0 {
+		p.pasteBuf.Write(buf[:safe])
+		return parseResult{consumed: safe}
+	}
+	return parseResult{needMore: true}
+}
+
+func safePastePrefixLen(buf, marker []byte) int {
+	maxTail := min(len(buf), len(marker)-1)
+	for tail := maxTail; tail > 0; tail-- {
+		if bytes.HasPrefix(marker, buf[len(buf)-tail:]) {
+			return len(buf) - tail
+		}
+	}
+	return len(buf)
 }
 
 func (p *InputParser) parseNext(buf []byte) parseResult {
@@ -122,6 +223,11 @@ func (p *InputParser) parseCSI(buf []byte) parseResult {
 	if strings.HasPrefix(body, "<") && (final == 'M' || final == 'm') {
 		return p.parseSGRMouse(consumed, body[1:], final)
 	}
+	if final == '~' && body == "200" {
+		p.inPaste = true
+		p.pasteBuf.Reset()
+		return parseResult{consumed: consumed}
+	}
 	if final == 'u' {
 		return parseKittyKey(consumed, body)
 	}
@@ -143,11 +249,33 @@ func (p *InputParser) parseSGRMouse(consumed int, body string, final byte) parse
 		return parseResult{consumed: consumed}
 	}
 
+	if p.topBarRows > 0 && py <= p.topBarRows {
+		raw := buildMouseEvent(sgrMouseInput{pb: pb, final: final, x: float64(px), y: float64(py)})
+		return parseResult{
+			consumed: consumed,
+			event: &InputEvent{
+				Kind: InputEventTopBarMouse,
+				Mouse: &MouseCellEvent{
+					Col:       px,
+					Row:       py,
+					Action:    raw.Action,
+					Button:    raw.Button,
+					DeltaX:    raw.DeltaX,
+					DeltaY:    raw.DeltaY,
+					Modifiers: raw.Modifiers,
+				},
+			},
+		}
+	}
+
 	x, y := p.cellToCoords(px, py)
 	evt := buildMouseEvent(sgrMouseInput{pb: pb, final: final, x: x, y: y})
 	return parseResult{
 		consumed: consumed,
-		msg:      &protocol.ControlMessage{Type: protocol.MessageTypeMouse, Mouse: &evt},
+		event: &InputEvent{
+			Kind:    InputEventControl,
+			Control: &protocol.ControlMessage{Type: protocol.MessageTypeMouse, Mouse: &evt},
+		},
 	}
 }
 
@@ -160,13 +288,14 @@ type sgrMouseInput struct {
 
 func (p *InputParser) cellToCoords(col, row int) (float64, float64) {
 	ws := p.winSize
+	canvasRow := max(1, row-p.topBarRows)
 	if ws.Cols <= 0 || ws.Rows <= 0 || ws.WidthPx <= 0 || ws.HeightPx <= 0 {
-		return float64(col), float64(row)
+		return float64(col), float64(canvasRow)
 	}
 	cellW := float64(ws.WidthPx) / float64(ws.Cols)
 	cellH := float64(ws.HeightPx) / float64(ws.Rows)
 	x := (float64(max(col-1, 0)) + 0.5) * cellW
-	y := (float64(max(row-1, 0)) + 0.5) * cellH
+	y := (float64(max(canvasRow-1, 0)) + 0.5) * cellH
 	return x, y
 }
 
@@ -263,6 +392,12 @@ func parseKittyKey(consumed int, body string) parseResult {
 	if isExitChord(cps, mods) {
 		if action == protocol.KeyDown {
 			return parseResult{consumed: consumed, exit: true}
+		}
+		return parseResult{consumed: consumed}
+	}
+	if sc := matchLocalShortcut(cps, mods); sc != ShortcutNone {
+		if action == protocol.KeyDown {
+			return shortcutResult(consumed, sc)
 		}
 		return parseResult{consumed: consumed}
 	}
@@ -390,6 +525,47 @@ func isExitChord(cps kittyCodepoints, mods protocol.Modifiers) bool {
 	return cps.key == '\\' || cps.base == '\\'
 }
 
+func matchLocalShortcut(cps kittyCodepoints, mods protocol.Modifiers) ShortcutKind {
+	if mods&protocol.ModCtrl == 0 || mods&(protocol.ModAlt|protocol.ModMeta) != 0 {
+		return ShortcutNone
+	}
+	if cps.key == 9 || cps.base == 9 {
+		if mods&protocol.ModShift != 0 {
+			return ShortcutPrevTab
+		}
+		return ShortcutNextTab
+	}
+	if mods&protocol.ModShift == 0 {
+		return ShortcutNone
+	}
+	ch := lowerASCIICodepoint(cps.key)
+	if ch == 0 {
+		ch = lowerASCIICodepoint(cps.base)
+	}
+	switch ch {
+	case 'l':
+		return ShortcutFocusAddressBar
+	case 't':
+		return ShortcutNewTab
+	case 'w':
+		return ShortcutCloseTab
+	case 'p':
+		return ShortcutTogglePause
+	default:
+		return ShortcutNone
+	}
+}
+
+func lowerASCIICodepoint(cp int) rune {
+	if cp >= 'A' && cp <= 'Z' {
+		return rune(cp - 'A' + 'a')
+	}
+	if cp >= 'a' && cp <= 'z' {
+		return rune(cp)
+	}
+	return 0
+}
+
 func decodeCodepointText(section string) string {
 	var b strings.Builder
 	for part := range strings.SplitSeq(section, ":") {
@@ -403,6 +579,10 @@ func decodeCodepointText(section string) string {
 }
 
 func parseFunctionalCSI(consumed int, body string, final byte) parseResult {
+	if sc, ok := matchFunctionalShortcut(body, final); ok {
+		return shortcutResult(consumed, sc)
+	}
+
 	first, rest, _ := strings.Cut(body, ";")
 	mods := protocol.Modifiers(0)
 	action := protocol.KeyDown
@@ -420,6 +600,34 @@ func parseFunctionalCSI(consumed int, body string, final byte) parseResult {
 		Code:      keyName,
 		Modifiers: mods,
 	})
+}
+
+func matchFunctionalShortcut(body string, final byte) (ShortcutKind, bool) {
+	if final == 'Z' {
+		_, rest, ok := strings.Cut(body, ";")
+		if ok {
+			mods, _ := parseKittyModifiersAndEvent(rest)
+			if mods&protocol.ModCtrl != 0 && mods&(protocol.ModAlt|protocol.ModMeta) == 0 {
+				return ShortcutPrevTab, true
+			}
+		}
+		return ShortcutNone, false
+	}
+	if final != '~' {
+		return ShortcutNone, false
+	}
+	parts := strings.Split(body, ";")
+	if len(parts) != 3 || parts[0] != "27" || parts[2] != "9" {
+		return ShortcutNone, false
+	}
+	mods, _ := parseKittyModifiersAndEvent(parts[1])
+	if mods&protocol.ModCtrl == 0 || mods&(protocol.ModAlt|protocol.ModMeta) != 0 {
+		return ShortcutNone, false
+	}
+	if mods&protocol.ModShift != 0 {
+		return ShortcutPrevTab, true
+	}
+	return ShortcutNextTab, true
 }
 
 func functionalCSIKey(param string, final byte) string {
@@ -637,6 +845,16 @@ func codeForRune(r rune) string {
 func keyResult(consumed int, evt protocol.KeyEvent) parseResult {
 	return parseResult{
 		consumed: consumed,
-		msg:      &protocol.ControlMessage{Type: protocol.MessageTypeKey, Key: &evt},
+		event: &InputEvent{
+			Kind:    InputEventControl,
+			Control: &protocol.ControlMessage{Type: protocol.MessageTypeKey, Key: &evt},
+		},
+	}
+}
+
+func shortcutResult(consumed int, sc ShortcutKind) parseResult {
+	return parseResult{
+		consumed: consumed,
+		event:    &InputEvent{Kind: InputEventShortcut, Shortcut: sc},
 	}
 }

@@ -49,6 +49,14 @@ func (c *Client) SetViewport(ctx context.Context, evt protocol.ResizeEvent) erro
 	if sessionID == "" {
 		return errors.New("chrome: no focused page attached")
 	}
+	if err := c.applyViewportToSession(ctx, sessionID, evt); err != nil {
+		return err
+	}
+	c.recordViewport(evt)
+	return nil
+}
+
+func (c *Client) applyViewportToSession(ctx context.Context, sessionID string, evt protocol.ResizeEvent) error {
 	if evt.Width <= 0 || evt.Height <= 0 {
 		return fmt.Errorf("chrome: invalid viewport %dx%d", evt.Width, evt.Height)
 	}

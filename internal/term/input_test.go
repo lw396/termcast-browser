@@ -269,3 +269,101 @@ func TestInputParserBuffersSplitSequencesAndIgnoresKittyReplies(t *testing.T) {
 		t.Fatalf("third Feed() msgs = %+v, want Ctrl+a", msgs)
 	}
 }
+
+func TestInputParserTopBarMouseIsolationAndCanvasOffset(t *testing.T) {
+	p := term.NewInputParser()
+	p.SetWinSize(term.WinSize{Cols: 80, Rows: 24, WidthPx: 800, HeightPx: 480})
+	p.SetTopBarRows(term.TopBarRows)
+
+	events, err := p.FeedEvents([]byte("\x1b[<0;6;2M\x1b[<0;15;3M\x1b[<0;15;5M"))
+	if err != nil {
+		t.Fatalf("FeedEvents() error = %v", err)
+	}
+	if len(events) != 3 {
+		t.Fatalf("event count = %d, want 3 (%+v)", len(events), events)
+	}
+
+	if events[0].Kind != term.InputEventTopBarMouse || events[0].Control != nil || events[0].Mouse == nil {
+		t.Fatalf("row 2 event = %+v, want InputEventTopBarMouse without Control", events[0])
+	}
+	if events[0].Mouse.Col != 6 || events[0].Mouse.Row != 2 || events[0].Mouse.Action != protocol.MouseDown {
+		t.Fatalf("row 2 mouse = %+v, want col=6 row=2 down", events[0].Mouse)
+	}
+
+	if events[1].Kind != term.InputEventControl || events[1].Control == nil || events[1].Control.Mouse == nil {
+		t.Fatalf("row 3 event = %+v, want canvas InputEventControl", events[1])
+	}
+	if got := *events[1].Control.Mouse; got.X != 145 || got.Y != 10 {
+		t.Fatalf("row 3 canvas coords = (%v, %v), want (145, 10)", got.X, got.Y)
+	}
+
+	if events[2].Kind != term.InputEventControl || events[2].Control == nil || events[2].Control.Mouse == nil {
+		t.Fatalf("row 5 event = %+v, want canvas InputEventControl", events[2])
+	}
+	if got := *events[2].Control.Mouse; got.X != 145 || got.Y != 50 {
+		t.Fatalf("row 5 canvas coords = (%v, %v), want (145, 50)", got.X, got.Y)
+	}
+}
+
+func TestInputParserLocalShortcutsAndSwallowedReleases(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want term.ShortcutKind
+	}{
+		{name: "ctrl+shift+l lowercase", raw: "\x1b[108;6u", want: term.ShortcutFocusAddressBar},
+		{name: "ctrl+shift+l shifted", raw: "\x1b[108:76;6u", want: term.ShortcutFocusAddressBar},
+		{name: "ctrl+shift+t", raw: "\x1b[116;6u", want: term.ShortcutNewTab},
+		{name: "ctrl+shift+w", raw: "\x1b[119;6u", want: term.ShortcutCloseTab},
+		{name: "ctrl+shift+p", raw: "\x1b[112;6u", want: term.ShortcutTogglePause},
+		{name: "ctrl+tab kitty", raw: "\x1b[9;5u", want: term.ShortcutNextTab},
+		{name: "ctrl+tab modifyOtherKeys", raw: "\x1b[27;5;9~", want: term.ShortcutNextTab},
+		{name: "ctrl+shift+tab kitty", raw: "\x1b[9;6u", want: term.ShortcutPrevTab},
+		{name: "ctrl+shift+tab csi Z", raw: "\x1b[1;6Z", want: term.ShortcutPrevTab},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p := term.NewInputParser()
+			events, err := p.FeedEvents([]byte(tc.raw))
+			if err != nil {
+				t.Fatalf("FeedEvents() error = %v", err)
+			}
+			if len(events) != 1 || events[0].Kind != term.InputEventShortcut || events[0].Shortcut != tc.want {
+				t.Fatalf("events = %+v, want single shortcut %v", events, tc.want)
+			}
+			if events[0].Control != nil {
+				t.Fatalf("shortcut leaked control message: %+v", events[0].Control)
+			}
+		})
+	}
+
+	p := term.NewInputParser()
+	events, err := p.FeedEvents([]byte("\x1b[108;6:3u\x1b[116;6:2u\x1b[9;5:3u"))
+	if err != nil {
+		t.Fatalf("FeedEvents(releases) error = %v", err)
+	}
+	if len(events) != 0 {
+		t.Fatalf("shortcut release/repeat leaked events: %+v", events)
+	}
+}
+
+func TestInputParserBracketedPasteSplitChunks(t *testing.T) {
+	p := term.NewInputParser()
+
+	events, err := p.FeedEvents([]byte("\x1b[200~https://example.com/"))
+	if err != nil {
+		t.Fatalf("first FeedEvents() error = %v", err)
+	}
+	if len(events) != 0 {
+		t.Fatalf("expected buffered paste, got %+v", events)
+	}
+
+	events, err = p.FeedEvents([]byte("中文\x1b[201~"))
+	if err != nil {
+		t.Fatalf("second FeedEvents() error = %v", err)
+	}
+	if len(events) != 1 || events[0].Kind != term.InputEventPaste || events[0].Paste != "https://example.com/中文" {
+		t.Fatalf("events = %+v, want paste https://example.com/中文", events)
+	}
+}

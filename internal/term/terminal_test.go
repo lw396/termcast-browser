@@ -18,7 +18,7 @@ func TestTerminalOpenAndCloseEmitProtocolSequencesIdempotently(t *testing.T) {
 	}
 
 	enter := out.String()
-	for _, want := range []string{"\x1b[?1049h", "\x1b[?25l", "\x1b[>31u", "\x1b[?1000h", "\x1b[?1003h", "\x1b[?1006h"} {
+	for _, want := range []string{"\x1b[?1049h", "\x1b[?25l", "\x1b[>31u", "\x1b[?1000h", "\x1b[?1003h", "\x1b[?1006h", "\x1b[?2004h"} {
 		if !strings.Contains(enter, want) {
 			t.Fatalf("Open() output %q missing %q", enter, want)
 		}
@@ -29,7 +29,7 @@ func TestTerminalOpenAndCloseEmitProtocolSequencesIdempotently(t *testing.T) {
 		t.Fatalf("first Close() error = %v", err)
 	}
 	exit := out.String()
-	for _, want := range []string{"\x1b_Ga=d,d=a,q=2\x1b\\", "\x1b[?1006l", "\x1b[?1003l", "\x1b[?1000l", "\x1b[<u", "\x1b[?25h", "\x1b[?1049l"} {
+	for _, want := range []string{"\x1b_Ga=d,d=a,q=2\x1b\\", "\x1b[?2004l", "\x1b[?1006l", "\x1b[?1003l", "\x1b[?1000l", "\x1b[<u", "\x1b[?25h", "\x1b[?1049l"} {
 		if !strings.Contains(exit, want) {
 			t.Fatalf("Close() output %q missing %q", exit, want)
 		}
