@@ -121,6 +121,195 @@ func TestAttachStreamsBrowserToKittyOutputWithSeams(t *testing.T) {
 	}
 }
 
+func TestAttachProbesAndRendersSHMFrameViaTerminalSeam(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping subprocess build test in short mode")
+	}
+	if _, err := os.Stat("/dev/shm"); err != nil {
+		t.Skip("/dev/shm unavailable on this platform")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+
+	env := newAttachTestEnv(t, ctx)
+	startSolidBlueVideoDaemon(t, ctx, env.sockPath)
+
+	termInR, termInW := io.Pipe()
+	termOutR, termOutW := io.Pipe()
+	defer termInR.Close()
+	defer termInW.Close()
+	defer termOutR.Close()
+	defer termOutW.Close()
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	client := attach.NewClient(attach.Config{
+		Host:       "local-test-host",
+		SSHBin:     env.sshHelper,
+		RemoteBin:  env.binPath,
+		SocketPath: env.sockPath,
+		Codec:      media.CodecVP8,
+		Stdin:      termInR,
+		Stdout:     termOutW,
+	})
+	t.Cleanup(func() { _ = client.Close() })
+
+	runDone := make(chan error, 1)
+	go func() { runDone <- client.Run(runCtx) }()
+
+	shmName := driveVirtualSHMTerminalForBlueFrame(t, termOutR, termInW)
+	go func() { _, _ = io.Copy(io.Discard, termOutR) }()
+
+	runCancel()
+	if err := <-runDone; err != nil {
+		t.Fatalf("client.Run() shutdown error = %v", err)
+	}
+
+	shmPath := filepath.Join("/dev/shm", strings.TrimPrefix(shmName, "/"))
+	if _, err := os.Stat(shmPath); !os.IsNotExist(err) {
+		t.Fatalf("shm %s leaked after attach exit, err = %v", shmPath, err)
+	}
+}
+
+func startSolidBlueVideoDaemon(t *testing.T, ctx context.Context, sockPath string) {
+	t.Helper()
+	daemon, err := serve.NewDaemon(serve.DaemonConfig{
+		SocketPath: sockPath,
+		OnSession: func(sessCtx context.Context, vs *serve.ViewingSession) error {
+			return streamSolidBlueFrames(sessCtx, vs)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewDaemon() error = %v", err)
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- daemon.Run(runCtx) }()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	select {
+	case <-daemon.Ready():
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for test daemon")
+	}
+}
+
+func streamSolidBlueFrames(ctx context.Context, vs *serve.ViewingSession) error {
+	enc, err := media.NewFFmpegEncoder(media.EncoderConfig{
+		Codec:  media.Codec(vs.ServerHello.Codec),
+		Width:  64,
+		Height: 48,
+		FPS:    15,
+	})
+	if err != nil {
+		return err
+	}
+	defer enc.Close()
+
+	rgba := make([]byte, 64*48*4)
+	for i := 0; i < len(rgba); i += 4 {
+		rgba[i] = 20
+		rgba[i+1] = 50
+		rgba[i+2] = 230
+		rgba[i+3] = 255
+	}
+
+	ticker := time.NewTicker(40 * time.Millisecond)
+	defer ticker.Stop()
+
+	for seq := range 100 {
+		pkt, err := enc.Encode(&media.Frame{
+			Width:     64,
+			Height:    48,
+			Stride:    64 * 4,
+			Format:    media.PixelFormatRGBA,
+			Data:      rgba,
+			Timestamp: time.Duration(seq) * 40 * time.Millisecond,
+		})
+		if err != nil {
+			return err
+		}
+		if pkt != nil {
+			if err := vs.Session.SendVideo(ctx, transport.VideoPacket{
+				Codec:     string(pkt.Codec),
+				Data:      pkt.Data,
+				Timestamp: pkt.Timestamp,
+				KeyFrame:  pkt.KeyFrame,
+			}); err != nil {
+				return err
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+		}
+	}
+	return nil
+}
+
+func driveVirtualSHMTerminalForBlueFrame(t *testing.T, out io.Reader, in io.Writer) string {
+	t.Helper()
+	var buf bytes.Buffer
+	tmp := make([]byte, 4096)
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		n, err := out.Read(tmp)
+		if n > 0 {
+			buf.Write(tmp[:n])
+			for {
+				s := buf.String()
+				_, after, ok := strings.Cut(s, "\x1b_G")
+				if !ok {
+					break
+				}
+				body, tail, ok := strings.Cut(after, "\x1b\\")
+				if !ok {
+					break
+				}
+				buf.Reset()
+				buf.WriteString(tail)
+
+				ctrl, payload, _ := strings.Cut(body, ";")
+				params := make(map[string]string)
+				for kv := range strings.SplitSeq(ctrl, ",") {
+					if k, v, found := strings.Cut(kv, "="); found {
+						params[k] = v
+					}
+				}
+				if params["a"] == "q" && params["t"] == "s" {
+					_, _ = io.WriteString(in, "\x1b_Gi="+params["i"]+";OK\x1b\\")
+					continue
+				}
+				if params["a"] == "T" && params["t"] == "s" {
+					nameBytes, decErr := base64.StdEncoding.DecodeString(payload)
+					if decErr != nil {
+						t.Fatalf("decode shm name: %v", decErr)
+					}
+					shmName := string(nameBytes)
+					shmPath := filepath.Join("/dev/shm", strings.TrimPrefix(shmName, "/"))
+					rgba, readErr := os.ReadFile(shmPath)
+					if readErr != nil {
+						t.Fatalf("ReadFile(%s) error = %v", shmPath, readErr)
+					}
+					if len(rgba) >= 4 && rgba[0] < 80 && rgba[1] < 110 && rgba[2] > 170 {
+						return shmName
+					}
+				}
+			}
+		}
+		if err != nil {
+			t.Fatalf("virtual terminal read error before SHM frame: %v", err)
+		}
+	}
+	t.Fatal("timed out waiting for t=s blue frame from attach")
+	return ""
+}
+
 func startBrowserDaemonForAttach(t *testing.T, ctx context.Context, sockPath, pageURL string) {
 	t.Helper()
 	daemon, err := serve.NewDaemon(serve.DaemonConfig{
@@ -644,4 +833,134 @@ func (p *attachInteractivePage) waitFor(t *testing.T, timeout time.Duration, pre
 		time.Sleep(25 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for attach page state, last = %+v", p.snapshot())
+}
+
+func TestAttachOpensTerminalBeforeProbeAndForwardsPrefetchedInput(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping subprocess build test in short mode")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	gotKeyCh := make(chan protocol.KeyEvent, 4)
+	env := newAttachTestEnv(t, ctx)
+	startControlCaptureDaemon(t, ctx, env.sockPath, gotKeyCh)
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	t.Cleanup(func() {
+		_ = inW.Close()
+		_ = inR.Close()
+		_ = outW.Close()
+		_ = outR.Close()
+	})
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	client := attach.NewClient(attach.Config{
+		Host:       "local-test-host",
+		SSHBin:     env.sshHelper,
+		RemoteBin:  env.binPath,
+		SocketPath: env.sockPath,
+		Codec:      media.CodecVP8,
+		Stdin:      inR,
+		Stdout:     outW,
+	})
+	t.Cleanup(func() { _ = client.Close() })
+
+	runDone := make(chan error, 1)
+	go func() { runDone <- client.Run(runCtx) }()
+
+	replyProbeWithPrefetchedKeys(t, outR, inW)
+	go func() { _, _ = io.Copy(io.Discard, outR) }()
+
+	select {
+	case key := <-gotKeyCh:
+		if key.Text != "a" || key.Action != protocol.KeyDown {
+			t.Fatalf("first forwarded key = %+v, want KeyDown 'a'", key)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for prefetched keystroke to be forwarded")
+	}
+
+	runCancel()
+	if err := <-runDone; err != nil {
+		t.Fatalf("client.Run() shutdown error = %v", err)
+	}
+}
+
+func startControlCaptureDaemon(t *testing.T, ctx context.Context, sockPath string, keyCh chan<- protocol.KeyEvent) {
+	t.Helper()
+	daemon, err := serve.NewDaemon(serve.DaemonConfig{
+		SocketPath: sockPath,
+		OnSession: func(sessCtx context.Context, vs *serve.ViewingSession) error {
+			for {
+				msg, err := vs.Session.RecvControl(sessCtx)
+				if err != nil {
+					return err
+				}
+				if msg.Type == protocol.MessageTypeKey && msg.Key != nil {
+					keyCh <- *msg.Key
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewDaemon() error = %v", err)
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- daemon.Run(runCtx) }()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	select {
+	case <-daemon.Ready():
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for control capture daemon")
+	}
+}
+
+func replyProbeWithPrefetchedKeys(t *testing.T, out io.Reader, in io.Writer) {
+	t.Helper()
+	var buf bytes.Buffer
+	tmp := make([]byte, 4096)
+	for {
+		n, err := out.Read(tmp)
+		if n > 0 {
+			buf.Write(tmp[:n])
+			s := buf.String()
+			probeIdx := strings.Index(s, "\x1b_Ga=q,")
+			if probeIdx < 0 {
+				continue
+			}
+			enterIdx := strings.Index(s, "\x1b[?1049h")
+			if enterIdx < 0 || enterIdx > probeIdx {
+				t.Fatalf("expected alt-screen enter sequence before Kitty probe, got %q", s)
+			}
+			after := s[probeIdx+3:]
+			body, _, ok := strings.Cut(after, "\x1b\\")
+			if !ok {
+				continue
+			}
+			ctrl, _, _ := strings.Cut(body, ";")
+			id := ""
+			for kv := range strings.SplitSeq(ctrl, ",") {
+				if k, v, found := strings.Cut(kv, "="); found && k == "i" {
+					id = v
+				}
+			}
+			// Interleave early user keystroke 'a' (Kitty CSI 97u) alongside probe reply.
+			if _, err := io.WriteString(in, "\x1b[97u\x1b_Gi="+id+";OK\x1b\\"); err != nil {
+				t.Fatalf("write probe reply + early key error = %v", err)
+			}
+			return
+		}
+		if err != nil {
+			t.Fatalf("read terminal output before probe: %v", err)
+		}
+	}
 }

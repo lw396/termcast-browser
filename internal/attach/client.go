@@ -143,21 +143,31 @@ func (c *Client) Run(ctx context.Context) error {
 	}
 	defer dec.Close()
 
-	renderer := initRenderer(out)
+	renderer, probeRes := c.initRenderer(ctx, out)
 	defer renderer.Close()
 
 	parser := term.NewInputParser()
 	parser.SetWinSize(initialWS)
 
 	rt := &viewerRuntime{
-		sess:     c.Session(),
-		dec:      dec,
-		renderer: renderer,
-		parser:   parser,
-		in:       c.cfg.Stdin,
-		winSrc:   winSrc,
+		sess:       c.Session(),
+		dec:        dec,
+		renderer:   renderer,
+		parser:     parser,
+		in:         probeRes.Input,
+		prefetched: probeRes.Prefetched,
+		winSrc:     winSrc,
 	}
 	return rt.run(ctx)
+}
+
+func (c *Client) initRenderer(ctx context.Context, out io.Writer) (*term.Renderer, term.ProbeResult) {
+	renderer := term.NewRenderer(out)
+	res, err := renderer.Probe(ctx, c.cfg.Stdin)
+	if err != nil {
+		return renderer, term.ProbeResult{Input: c.cfg.Stdin}
+	}
+	return renderer, res
 }
 
 func (c *Client) Close() error {
@@ -183,10 +193,6 @@ func (c *Client) newDecoder() (media.Decoder, error) {
 		Codec:     codec,
 		FFmpegBin: c.cfg.FFmpegBin,
 	})
-}
-
-func initRenderer(out io.Writer) *term.Renderer {
-	return term.NewRenderer(out)
 }
 
 func (c *Client) prepareInitialViewport() (WinSizeSource, term.WinSize) {
@@ -274,6 +280,7 @@ type viewerRuntime struct {
 	renderer      *term.Renderer
 	parser        *term.InputParser
 	in            io.Reader
+	prefetched    []byte
 	winSrc        WinSizeSource
 	exitRequested atomic.Bool
 }
@@ -295,7 +302,7 @@ func (v *viewerRuntime) run(ctx context.Context) error {
 	if v.winSrc != nil {
 		wg.Go(func() { v.watchResize(loopCtx) })
 	}
-	if v.in != nil {
+	if v.in != nil || len(v.prefetched) > 0 {
 		wg.Go(func() { v.pumpInput(loopCtx, cancel) })
 	}
 
@@ -355,6 +362,12 @@ func (v *viewerRuntime) watchResize(ctx context.Context) {
 }
 
 func (v *viewerRuntime) pumpInput(ctx context.Context, cancel context.CancelFunc) {
+	if len(v.prefetched) > 0 && v.handleInputBytes(ctx, v.prefetched, cancel) {
+		return
+	}
+	if v.in == nil {
+		return
+	}
 	chunks := startInputReader(ctx, v.in)
 	for {
 		select {
