@@ -106,6 +106,7 @@ func TestAttachPreemptsExistingViewingSession(t *testing.T) {
 	if err := h.WaitForSocket(t.Context(), 3*time.Second); err != nil {
 		t.Fatalf("WaitForSocket() error = %v", err)
 	}
+	waitForViewerFrame(t, first)
 
 	second, err := h.StartAttach(t.Context(), pty.Winsize{})
 	if err != nil {
@@ -118,10 +119,22 @@ func TestAttachPreemptsExistingViewingSession(t *testing.T) {
 	if err := first.Wait(preemptCtx); err != nil {
 		t.Fatalf("first viewer wait after preemption = %v, output=%q", err, first.Output())
 	}
+	waitForViewerFrame(t, second)
 
 	if gotPID := h.DaemonPID(); gotPID != daemonPID {
 		t.Fatalf("daemon pid changed across preemption: got %d, want %d", gotPID, daemonPID)
 	}
+}
+
+func waitForViewerFrame(t *testing.T, viewer *PTYProcess) {
+	t.Helper()
+	waitForCondition(t, 10*time.Second, func() error {
+		out := viewer.Output()
+		if strings.Contains(out, "\x1b_Ga=T,") {
+			return nil
+		}
+		return fmt.Errorf("viewer has not rendered a Kitty frame yet (captured %d bytes)", len(out))
+	})
 }
 
 func TestConnectBinaryHandshakeAndControlExchange(t *testing.T) {
