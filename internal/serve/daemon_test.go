@@ -487,3 +487,190 @@ func assertResizeEcho(t *testing.T, ctx context.Context, sess transport.Session,
 		t.Fatalf("echo = %+v, err = %v, want %dx%d", resp, err, width, height)
 	}
 }
+
+func TestDaemonDispatchesInputAndReconfiguresViewportAndEncoder(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real Chrome + ffmpeg daemon interaction test in short mode")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	page := newDaemonInteractivePage(t)
+	sockPath := filepath.Join(t.TempDir(), "interactive.sock")
+	startBrowserDaemon(t, ctx, DaemonConfig{
+		SocketPath:    sockPath,
+		CDPProxyAddr:  "127.0.0.1:0",
+		UserDataDir:   filepath.Join(t.TempDir(), "profile"),
+		InitialURL:    page.url,
+		InitialWidth:  320,
+		InitialHeight: 240,
+		Codec:         media.CodecVP8,
+	})
+
+	sess, hello := dialAndHandshakeWithViewport(t, ctx, sockPath, protocol.Viewport{Width: 500, Height: 340})
+	defer sess.Close()
+	assertNonEmptyFocusedPage(t, ctx, sess)
+
+	dec, err := media.NewFFmpegDecoder(media.DecoderConfig{Codec: media.Codec(hello.Codec)})
+	if err != nil {
+		t.Fatalf("NewFFmpegDecoder() error = %v", err)
+	}
+	defer dec.Close()
+
+	page.waitFor(t, 5*time.Second, func(s daemonPageState) bool {
+		return s.width == 500 && s.height == 340
+	})
+	waitForDecodedFrameSize(t, ctx, sess, dec, 500, 340)
+
+	for _, msg := range []protocol.ControlMessage{
+		{Type: protocol.MessageTypeMouse, Mouse: &protocol.MouseEvent{Action: protocol.MouseDown, Button: protocol.MouseButtonLeft, X: 60, Y: 40}},
+		{Type: protocol.MessageTypeMouse, Mouse: &protocol.MouseEvent{Action: protocol.MouseUp, Button: protocol.MouseButtonLeft, X: 60, Y: 40}},
+		{Type: protocol.MessageTypeKey, Key: &protocol.KeyEvent{Action: protocol.KeyDown, Key: "o", Code: "KeyO", Text: "o"}},
+		{Type: protocol.MessageTypeKey, Key: &protocol.KeyEvent{Action: protocol.KeyDown, Key: "k", Code: "KeyK", Text: "k"}},
+	} {
+		if err := sess.SendControl(ctx, msg); err != nil {
+			t.Fatalf("SendControl(%s) error = %v", msg.Type, err)
+		}
+	}
+	page.waitFor(t, 5*time.Second, func(s daemonPageState) bool {
+		return s.clicks >= 1 && s.text == "ok"
+	})
+
+	if err := sess.SendControl(ctx, protocol.ControlMessage{
+		Type:   protocol.MessageTypeResize,
+		Resize: &protocol.ResizeEvent{Width: 620, Height: 420},
+	}); err != nil {
+		t.Fatalf("SendControl(resize) error = %v", err)
+	}
+	page.waitFor(t, 5*time.Second, func(s daemonPageState) bool {
+		return s.width == 620 && s.height == 420
+	})
+	waitForDecodedFrameSize(t, ctx, sess, dec, 620, 420)
+}
+
+func dialAndHandshakeWithViewport(
+	t *testing.T,
+	ctx context.Context,
+	sockPath string,
+	vp protocol.Viewport,
+) (*transport.StreamSession, protocol.ServerHello) {
+	t.Helper()
+	conn, err := DialSocket(ctx, sockPath)
+	if err != nil {
+		t.Fatalf("DialSocket() error = %v", err)
+	}
+	hello, err := transport.ClientHandshake(ctx, conn, protocol.ClientHello{
+		Version:  protocol.Version,
+		Viewport: vp,
+		Codecs:   []string{"vp8", "h264"},
+	})
+	if err != nil {
+		_ = conn.Close()
+		t.Fatalf("ClientHandshake() error = %v", err)
+	}
+	return transport.NewStreamSession(conn, conn, conn), hello
+}
+
+func waitForDecodedFrameSize(
+	t *testing.T,
+	ctx context.Context,
+	sess transport.Session,
+	dec media.Decoder,
+	wantW, wantH int,
+) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		pkt, err := sess.RecvVideo(readCtx)
+		cancel()
+		if err != nil {
+			t.Fatalf("RecvVideo() error = %v", err)
+		}
+		frame, err := dec.Decode(&media.EncodedPacket{
+			Codec:     media.Codec(pkt.Codec),
+			Data:      pkt.Data,
+			Timestamp: pkt.Timestamp,
+			KeyFrame:  pkt.KeyFrame,
+		})
+		if err != nil {
+			continue
+		}
+		if frame.Width == wantW && frame.Height == wantH {
+			return
+		}
+	}
+	t.Fatalf("timed out waiting for decoded video frame %dx%d", wantW, wantH)
+}
+
+type daemonPageState struct {
+	clicks int
+	text   string
+	width  int
+	height int
+}
+
+type daemonInteractivePage struct {
+	url string
+	mu  sync.Mutex
+	cur daemonPageState
+}
+
+func newDaemonInteractivePage(t *testing.T) *daemonInteractivePage {
+	t.Helper()
+	page := &daemonInteractivePage{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/report" {
+			q := r.URL.Query()
+			page.mu.Lock()
+			page.cur.clicks, _ = strconv.Atoi(q.Get("clicks"))
+			page.cur.text = q.Get("text")
+			page.cur.width, _ = strconv.Atoi(q.Get("w"))
+			page.cur.height, _ = strconv.Atoi(q.Get("h"))
+			page.mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<!doctype html>
+<html>
+<body style="margin:0;background:#1080c0;">
+<button id="btn" style="position:fixed;left:0;top:0;width:200px;height:120px;">Click</button>
+<input id="box" style="position:fixed;left:0;top:140px;width:200px;height:40px;" />
+<script>
+let clicks = 0;
+const box = document.getElementById('box');
+function report() {
+  fetch('/report?clicks=' + clicks + '&text=' + encodeURIComponent(box.value) + '&w=' + window.innerWidth + '&h=' + window.innerHeight);
+}
+document.getElementById('btn').addEventListener('click', () => { clicks++; box.focus(); report(); });
+box.addEventListener('input', report);
+window.addEventListener('resize', report);
+window.addEventListener('load', report);
+</script>
+</body>
+</html>`))
+	}))
+	t.Cleanup(srv.Close)
+	page.url = srv.URL
+	return page
+}
+
+func (p *daemonInteractivePage) waitFor(t *testing.T, timeout time.Duration, pred func(daemonPageState) bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		p.mu.Lock()
+		snap := p.cur
+		p.mu.Unlock()
+		if pred(snap) {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	p.mu.Lock()
+	snap := p.cur
+	p.mu.Unlock()
+	t.Fatalf("timed out waiting for daemon page state, last = %+v", snap)
+}

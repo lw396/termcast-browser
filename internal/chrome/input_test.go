@@ -1,0 +1,335 @@
+package chrome_test
+
+import (
+	"context"
+	json "encoding/json/v2"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/lw396/termcast-browser/internal/chrome"
+	"github.com/lw396/termcast-browser/internal/protocol"
+)
+
+type recordedCDPCommand struct {
+	Method    string         `json:"method"`
+	SessionID string         `json:"sessionId"`
+	Params    map[string]any `json:"params"`
+}
+
+func TestClientInputAndViewportDispatchCDPCommands(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	var mu sync.Mutex
+	var recorded []recordedCDPCommand
+
+	srv := startFakeInputCDPServer(t, func(cmd recordedCDPCommand) {
+		mu.Lock()
+		recorded = append(recorded, cmd)
+		mu.Unlock()
+	})
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	client := chrome.NewClient(wsURL)
+	t.Cleanup(func() { _ = client.Close() })
+	if err := client.Connect(ctx); err != nil {
+		t.Fatalf("Connect() error = %v", err)
+	}
+
+	if err := client.DispatchMouse(ctx, protocol.MouseEvent{
+		Action:    protocol.MouseDown,
+		Button:    protocol.MouseButtonLeft,
+		X:         120,
+		Y:         80,
+		Modifiers: protocol.ModShift,
+	}); err != nil {
+		t.Fatalf("DispatchMouse(down) error = %v", err)
+	}
+	if err := client.DispatchMouse(ctx, protocol.MouseEvent{
+		Action: protocol.MouseWheel,
+		X:      120,
+		Y:      80,
+		DeltaY: 120,
+	}); err != nil {
+		t.Fatalf("DispatchMouse(wheel) error = %v", err)
+	}
+	if err := client.DispatchKey(ctx, protocol.KeyEvent{
+		Action:    protocol.KeyDown,
+		Key:       "c",
+		Code:      "KeyC",
+		Modifiers: protocol.ModCtrl,
+	}); err != nil {
+		t.Fatalf("DispatchKey(Ctrl+C) error = %v", err)
+	}
+	if err := client.DispatchKey(ctx, protocol.KeyEvent{
+		Action: protocol.KeyRepeat,
+		Key:    "a",
+		Code:   "KeyA",
+		Text:   "a",
+	}); err != nil {
+		t.Fatalf("DispatchKey(repeat) error = %v", err)
+	}
+	if err := client.SetViewport(ctx, protocol.ResizeEvent{
+		Width:             640,
+		Height:            480,
+		DeviceScaleFactor: 2,
+	}); err != nil {
+		t.Fatalf("SetViewport() error = %v", err)
+	}
+
+	mu.Lock()
+	cmds := append([]recordedCDPCommand(nil), recorded...)
+	mu.Unlock()
+
+	if len(cmds) != 5 {
+		t.Fatalf("recorded %d commands, want 5: %+v", len(cmds), cmds)
+	}
+	assertCDPCommand(t, cmds[0], "Input.dispatchMouseEvent", "mousePressed", "left")
+	if cmds[0].Params["modifiers"] != float64(protocol.ModShift) {
+		t.Fatalf("mouse modifiers = %v, want %d", cmds[0].Params["modifiers"], protocol.ModShift)
+	}
+	assertCDPCommand(t, cmds[1], "Input.dispatchMouseEvent", "mouseWheel", "")
+	if cmds[1].Params["deltaY"] != float64(120) {
+		t.Fatalf("wheel deltaY = %v, want 120", cmds[1].Params["deltaY"])
+	}
+	assertCDPCommand(t, cmds[2], "Input.dispatchKeyEvent", "keyDown", "")
+	if cmds[2].Params["key"] != "c" || cmds[2].Params["modifiers"] != float64(protocol.ModCtrl) {
+		t.Fatalf("ctrl+c params = %+v", cmds[2].Params)
+	}
+	if cmds[3].Params["autoRepeat"] != true || cmds[3].Params["text"] != "a" {
+		t.Fatalf("repeat key params = %+v", cmds[3].Params)
+	}
+	if cmds[4].Method != "Emulation.setDeviceMetricsOverride" ||
+		cmds[4].Params["width"] != float64(640) ||
+		cmds[4].Params["height"] != float64(480) ||
+		cmds[4].Params["deviceScaleFactor"] != float64(2) {
+		t.Fatalf("viewport command = %+v", cmds[4])
+	}
+}
+
+func TestClientInputAndViewportRealChromium(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real Chromium input integration test in short mode")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	page := newInteractiveDOMPage(t)
+	proc := chrome.NewProcess(chrome.ProcessConfig{
+		UserDataDir:   filepath.Join(t.TempDir(), "profile"),
+		InitialURL:    page.URL,
+		InitialWidth:  400,
+		InitialHeight: 300,
+	})
+	t.Cleanup(func() { _ = proc.Close() })
+	if err := proc.Start(ctx); err != nil {
+		t.Fatalf("proc.Start() error = %v", err)
+	}
+
+	client := chrome.NewClient(proc.CDPAddr())
+	t.Cleanup(func() { _ = client.Close() })
+	if err := client.Connect(ctx); err != nil {
+		t.Fatalf("Connect() error = %v", err)
+	}
+
+	page.waitFor(t, 5*time.Second, func(s domSnapshot) bool { return s.innerWidth > 0 })
+
+	if err := client.SetViewport(ctx, protocol.ResizeEvent{Width: 520, Height: 360}); err != nil {
+		t.Fatalf("SetViewport() error = %v", err)
+	}
+	page.waitFor(t, 5*time.Second, func(s domSnapshot) bool {
+		return s.innerWidth == 520 && s.innerHeight == 360
+	})
+
+	if err := client.DispatchMouse(ctx, protocol.MouseEvent{
+		Action: protocol.MouseDown,
+		Button: protocol.MouseButtonLeft,
+		X:      80,
+		Y:      50,
+	}); err != nil {
+		t.Fatalf("DispatchMouse(down) error = %v", err)
+	}
+	if err := client.DispatchMouse(ctx, protocol.MouseEvent{
+		Action: protocol.MouseUp,
+		Button: protocol.MouseButtonLeft,
+		X:      80,
+		Y:      50,
+	}); err != nil {
+		t.Fatalf("DispatchMouse(up) error = %v", err)
+	}
+	page.waitFor(t, 5*time.Second, func(s domSnapshot) bool { return s.clicks >= 1 })
+
+	for _, evt := range []protocol.KeyEvent{
+		{Action: protocol.KeyDown, Key: "h", Code: "KeyH", Text: "h"},
+		{Action: protocol.KeyDown, Key: "i", Code: "KeyI", Text: "i"},
+		{Action: protocol.KeyDown, Key: "c", Code: "KeyC", Modifiers: protocol.ModCtrl},
+		{Action: protocol.KeyDown, Key: "Escape", Code: "Escape"},
+	} {
+		if err := client.DispatchKey(ctx, evt); err != nil {
+			t.Fatalf("DispatchKey(%+v) error = %v", evt, err)
+		}
+	}
+	page.waitFor(t, 5*time.Second, func(s domSnapshot) bool {
+		return s.text == "hi" && s.ctrlC && s.escaped
+	})
+}
+
+func assertCDPCommand(t *testing.T, cmd recordedCDPCommand, method, cdpType, button string) {
+	t.Helper()
+	if cmd.Method != method || cmd.SessionID != "sess-1" {
+		t.Fatalf("command = %+v, want method=%q session=sess-1", cmd, method)
+	}
+	if cdpType != "" && cmd.Params["type"] != cdpType {
+		t.Fatalf("command type = %v, want %q", cmd.Params["type"], cdpType)
+	}
+	if button != "" && cmd.Params["button"] != button {
+		t.Fatalf("command button = %v, want %q", cmd.Params["button"], button)
+	}
+}
+
+func startFakeInputCDPServer(t *testing.T, onCommand func(recordedCDPCommand)) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+
+		for {
+			_, raw, err := conn.Read(r.Context())
+			if err != nil {
+				return
+			}
+			var req struct {
+				ID        int64          `json:"id"`
+				Method    string         `json:"method"`
+				SessionID string         `json:"sessionId"`
+				Params    map[string]any `json:"params"`
+			}
+			if err := json.Unmarshal(raw, &req); err != nil {
+				return
+			}
+			var result any = map[string]any{}
+			switch req.Method {
+			case "Target.getTargets":
+				result = map[string]any{"targetInfos": []map[string]any{
+					{"targetId": "page-1", "type": "page", "url": "https://example.test"},
+				}}
+			case "Target.attachToTarget":
+				result = map[string]any{"sessionId": "sess-1"}
+			case "Target.activateTarget", "Page.enable":
+			default:
+				onCommand(recordedCDPCommand{
+					Method:    req.Method,
+					SessionID: req.SessionID,
+					Params:    req.Params,
+				})
+			}
+			resp, _ := json.Marshal(map[string]any{"id": req.ID, "result": result})
+			if err := conn.Write(r.Context(), websocket.MessageText, resp); err != nil {
+				return
+			}
+		}
+	}))
+}
+
+type domSnapshot struct {
+	clicks      int
+	text        string
+	ctrlC       bool
+	escaped     bool
+	innerWidth  int
+	innerHeight int
+}
+
+type interactiveDOMPage struct {
+	URL string
+	mu  sync.Mutex
+	cur domSnapshot
+}
+
+func newInteractiveDOMPage(t *testing.T) *interactiveDOMPage {
+	t.Helper()
+	page := &interactiveDOMPage{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/report" {
+			q := r.URL.Query()
+			page.mu.Lock()
+			page.cur.clicks, _ = strconv.Atoi(q.Get("clicks"))
+			page.cur.text = q.Get("text")
+			page.cur.ctrlC = q.Get("ctrlc") == "1"
+			page.cur.escaped = q.Get("esc") == "1"
+			page.cur.innerWidth, _ = strconv.Atoi(q.Get("w"))
+			page.cur.innerHeight, _ = strconv.Atoi(q.Get("h"))
+			page.mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<!doctype html>
+<html>
+<body style="margin:0;background:#ffffff;">
+<button id="btn" style="position:fixed;left:0;top:0;width:200px;height:120px;">Click</button>
+<input id="box" style="position:fixed;left:0;top:140px;width:200px;height:40px;" />
+<script>
+let clicks = 0, ctrlc = 0, esc = 0;
+const box = document.getElementById('box');
+function report() {
+  const p = new URLSearchParams({
+    clicks: String(clicks),
+    text: box.value,
+    ctrlc: String(ctrlc),
+    esc: String(esc),
+    w: String(window.innerWidth),
+    h: String(window.innerHeight),
+  });
+  fetch('/report?' + p.toString());
+}
+document.getElementById('btn').addEventListener('click', () => {
+  clicks++;
+  box.focus();
+  report();
+});
+box.addEventListener('input', report);
+window.addEventListener('keydown', (e) => {
+  if (e.ctrlKey && e.key.toLowerCase() === 'c') { ctrlc = 1; report(); }
+  if (e.key === 'Escape') { esc = 1; report(); }
+});
+window.addEventListener('resize', report);
+window.addEventListener('load', report);
+</script>
+</body>
+</html>`))
+	}))
+	t.Cleanup(srv.Close)
+	page.URL = srv.URL
+	return page
+}
+
+func (p *interactiveDOMPage) waitFor(t *testing.T, timeout time.Duration, pred func(domSnapshot) bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		p.mu.Lock()
+		snap := p.cur
+		p.mu.Unlock()
+		if pred(snap) {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	p.mu.Lock()
+	snap := p.cur
+	p.mu.Unlock()
+	t.Fatalf("timed out waiting for DOM state, last snapshot = %+v", snap)
+}

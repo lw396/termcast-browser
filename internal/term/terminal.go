@@ -2,20 +2,102 @@ package term
 
 import (
 	"errors"
+	"fmt"
 	"io"
+	"sync"
+
+	xterm "golang.org/x/term"
+)
+
+const (
+	enterAltScreen      = "\x1b[?1049h"
+	exitAltScreen       = "\x1b[?1049l"
+	hideCursor          = "\x1b[?25l"
+	showCursor          = "\x1b[?25h"
+	enableKittyKeyboard = "\x1b[>31u"
+	disableKittyKey     = "\x1b[<u"
+	enableSGRMouse      = "\x1b[?1000h\x1b[?1003h\x1b[?1006h"
+	disableSGRMouse     = "\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l"
+
+	terminalEnterSeq = enterAltScreen + hideCursor + enableKittyKeyboard + enableSGRMouse
+	terminalExitSeq  = kittyClearAll + disableSGRMouse + disableKittyKey + showCursor + exitAltScreen
 )
 
 var ErrNotImplemented = errors.New("term: not implemented")
 
+type fdProvider interface {
+	Fd() uintptr
+}
+
 type Terminal struct {
-	in  io.Reader
-	out io.Writer
+	in         io.Reader
+	out        io.Writer
+	rawFD      int
+	savedState *xterm.State
+	closeOnce  sync.Once
 }
 
 func Open(in io.Reader, out io.Writer) (*Terminal, error) {
-	return &Terminal{in: in, out: out}, ErrNotImplemented
+	t := &Terminal{
+		in:    in,
+		out:   out,
+		rawFD: -1,
+	}
+
+	if err := t.enterRawMode(); err != nil {
+		return nil, err
+	}
+	if out != nil {
+		if _, err := io.WriteString(out, terminalEnterSeq); err != nil {
+			_ = t.restoreRawMode()
+			return nil, fmt.Errorf("term: write enter sequences: %w", err)
+		}
+	}
+	return t, nil
 }
 
 func (t *Terminal) Close() error {
+	var closeErr error
+	t.closeOnce.Do(func() {
+		var writeErr error
+		if t.out != nil {
+			if _, err := io.WriteString(t.out, terminalExitSeq); err != nil {
+				writeErr = fmt.Errorf("term: write restore sequences: %w", err)
+			}
+		}
+		restoreErr := t.restoreRawMode()
+		closeErr = errors.Join(writeErr, restoreErr)
+	})
+	return closeErr
+}
+
+func (t *Terminal) enterRawMode() error {
+	fp, ok := t.in.(fdProvider)
+	if !ok {
+		return nil
+	}
+	fd := int(fp.Fd())
+	if !xterm.IsTerminal(fd) {
+		return nil
+	}
+	state, err := xterm.MakeRaw(fd)
+	if err != nil {
+		return fmt.Errorf("term: make raw: %w", err)
+	}
+	t.rawFD = fd
+	t.savedState = state
+	return nil
+}
+
+func (t *Terminal) restoreRawMode() error {
+	if t.savedState == nil || t.rawFD < 0 {
+		return nil
+	}
+	err := xterm.Restore(t.rawFD, t.savedState)
+	t.savedState = nil
+	t.rawFD = -1
+	if err != nil {
+		return fmt.Errorf("term: restore raw mode: %w", err)
+	}
 	return nil
 }
