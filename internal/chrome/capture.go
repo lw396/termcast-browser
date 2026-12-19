@@ -82,12 +82,27 @@ func (b *latestFrameBox) take() (rawScreencastFrame, bool) {
 }
 
 type captureRunner struct {
-	client    *Client
-	sessionID string
-	opts      CaptureOptions
-	box       *latestFrameBox
-	out       chan CapturedFrame
-	received  atomic.Bool
+	client   *Client
+	mu       sync.Mutex
+	session  string
+	opts     CaptureOptions
+	box      *latestFrameBox
+	out      chan CapturedFrame
+	received atomic.Bool
+}
+
+func (r *captureRunner) currentSessionID() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.session
+}
+
+func (r *captureRunner) swapSessionID(next string) string {
+	r.mu.Lock()
+	prev := r.session
+	r.session = next
+	r.mu.Unlock()
+	return prev
 }
 
 func (c *Client) StartCapture(ctx context.Context) (<-chan CapturedFrame, error) {
@@ -101,15 +116,17 @@ func (c *Client) StartCaptureWithOptions(ctx context.Context, opts CaptureOption
 	}
 
 	runner := &captureRunner{
-		client:    c,
-		sessionID: sessionID,
-		opts:      normalizeCaptureOptions(opts),
-		box:       newLatestFrameBox(),
-		out:       make(chan CapturedFrame, 1),
+		client:  c,
+		session: sessionID,
+		opts:    normalizeCaptureOptions(opts),
+		box:     newLatestFrameBox(),
+		out:     make(chan CapturedFrame, 1),
 	}
 
 	unsub := c.subscribe("Page.screencastFrame", runner.handleEvent)
+	focusCh, unsubFocus := c.watchFocus()
 	if err := c.startScreencastCommand(ctx, sessionID, runner.opts); err != nil {
+		unsubFocus()
 		unsub()
 		return nil, err
 	}
@@ -117,7 +134,7 @@ func (c *Client) StartCaptureWithOptions(ctx context.Context, opts CaptureOption
 	captureCtx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
 	wg.Go(func() { runner.decodeLoop(captureCtx) })
-	wg.Go(func() { runner.firstFrameFallback(captureCtx) })
+	wg.Go(func() { runner.focusAndFallbackLoop(captureCtx, focusCh) })
 
 	go func() {
 		select {
@@ -125,8 +142,9 @@ func (c *Client) StartCaptureWithOptions(ctx context.Context, opts CaptureOption
 		case <-c.done:
 		}
 		cancel()
+		unsubFocus()
 		unsub()
-		c.stopScreencastBestEffort(sessionID)
+		c.stopScreencastBestEffort(runner.currentSessionID())
 		wg.Wait()
 		close(runner.out)
 	}()
@@ -135,7 +153,8 @@ func (c *Client) StartCaptureWithOptions(ctx context.Context, opts CaptureOption
 }
 
 func (r *captureRunner) handleEvent(evt cdpEvent) {
-	if evt.sessionID != r.sessionID {
+	curSession := r.currentSessionID()
+	if evt.sessionID != curSession {
 		return
 	}
 
@@ -154,7 +173,7 @@ func (r *captureRunner) handleEvent(evt cdpEvent) {
 	ackCtx, cancel := context.WithTimeout(context.Background(), cdpAckTimeout)
 	_ = r.client.sendAsync(ackCtx, cdpRequest{
 		Method:    "Page.screencastFrameAck",
-		SessionID: r.sessionID,
+		SessionID: curSession,
 		Params:    map[string]any{"sessionId": payload.SessionID},
 	})
 	cancel()
@@ -188,26 +207,37 @@ func (r *captureRunner) decodeLoop(ctx context.Context) {
 	}
 }
 
-func (r *captureRunner) firstFrameFallback(ctx context.Context) {
+func (r *captureRunner) focusAndFallbackLoop(ctx context.Context, focusCh <-chan string) {
 	timer := time.NewTimer(r.opts.FirstFrameFallback)
 	defer timer.Stop()
 
-	select {
-	case <-ctx.Done():
-		return
-	case <-r.client.done:
-		return
-	case <-timer.C:
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-r.client.done:
+			return
+		case nextSession := <-focusCh:
+			if nextSession == "" || nextSession == r.currentSessionID() {
+				continue
+			}
+			prevSession := r.swapSessionID(nextSession)
+			r.client.stopScreencastBestEffort(prevSession)
+			r.received.Store(false)
+			_ = r.client.startScreencastCommand(ctx, nextSession, r.opts)
+			timer.Reset(r.opts.FirstFrameFallback)
+		case <-timer.C:
+			if r.received.Load() {
+				continue
+			}
+			sessionID := r.currentSessionID()
+			frame, err := r.client.captureScreenshotForSession(ctx, sessionID)
+			if err != nil || r.received.Load() || sessionID != r.currentSessionID() {
+				continue
+			}
+			publishLatestFrame(r.out, frame)
+		}
 	}
-
-	if r.received.Load() {
-		return
-	}
-	frame, err := r.client.CaptureScreenshot(ctx)
-	if err != nil || r.received.Load() {
-		return
-	}
-	publishLatestFrame(r.out, frame)
 }
 
 func (c *Client) startScreencastCommand(ctx context.Context, sessionID string, opts CaptureOptions) error {

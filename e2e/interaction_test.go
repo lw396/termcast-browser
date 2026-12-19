@@ -41,9 +41,9 @@ func TestE2EInteractionResizeAndSafeExitOverPTY(t *testing.T) {
 
 	waitForRawMode(t, viewer)
 	page.WaitFor(t, 10*time.Second, func(s InteractionState) bool {
-		return s.InnerWidth == 800 && s.InnerHeight == 480
+		return s.InnerWidth == 800 && s.InnerHeight == 440
 	})
-	waitForKittyDimensions(t, viewer, 800, 480)
+	waitForKittyDimensions(t, viewer, 800, 440)
 
 	// Click button via SGR Mouse, then type "hi", Ctrl+C, and Escape via Kitty Keyboard.
 	if _, err := viewer.Write([]byte("\x1b[<0;12;5M\x1b[<0;12;5m\x1b[104u\x1b[105u\x1b[99;5u\x1b[27u")); err != nil {
@@ -57,9 +57,9 @@ func TestE2EInteractionResizeAndSafeExitOverPTY(t *testing.T) {
 		t.Fatalf("Resize() error = %v", err)
 	}
 	page.WaitFor(t, 5*time.Second, func(s InteractionState) bool {
-		return s.InnerWidth == 600 && s.InnerHeight == 400
+		return s.InnerWidth == 600 && s.InnerHeight == 360
 	})
-	waitForKittyDimensions(t, viewer, 600, 400)
+	waitForKittyDimensions(t, viewer, 600, 360)
 
 	if _, err := viewer.Write([]byte("\x1b[92;5u")); err != nil {
 		t.Fatalf("Write(Ctrl+\\) error = %v", err)

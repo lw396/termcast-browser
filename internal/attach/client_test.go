@@ -646,11 +646,11 @@ func TestAttachInteractiveInputDynamicResizeAndCtrlBackslashExit(t *testing.T) {
 	go func() { runDone <- client.Run(ctx) }()
 
 	page.waitFor(t, 10*time.Second, func(s attachPageState) bool {
-		return s.width == 480 && s.height == 320
+		return s.width == 480 && s.height == 294
 	})
-	waitForKittyFrameSize(t, out, 480, 320)
+	waitForKittyFrameSize(t, out, 480, 294)
 
-	// Click button at cell (10, 4) -> px (57, 46.7), then type "hi", Ctrl+C, and Esc.
+	// Click button at cell (10, 4) -> canvas row 2 -> px (57, 20), then type "hi", Ctrl+C, and Esc.
 	if _, err := io.WriteString(inW, "\x1b[<0;10;4M\x1b[<0;10;4m\x1b[104u\x1b[105u\x1b[99;5u\x1b[27u"); err != nil {
 		t.Fatalf("write input error = %v", err)
 	}
@@ -660,9 +660,9 @@ func TestAttachInteractiveInputDynamicResizeAndCtrlBackslashExit(t *testing.T) {
 
 	winSrc.push(term.WinSize{Cols: 60, Rows: 20, WidthPx: 600, HeightPx: 400})
 	page.waitFor(t, 5*time.Second, func(s attachPageState) bool {
-		return s.width == 600 && s.height == 400
+		return s.width == 600 && s.height == 360
 	})
-	waitForKittyFrameSize(t, out, 600, 400)
+	waitForKittyFrameSize(t, out, 600, 360)
 
 	if _, err := io.WriteString(inW, "\x1b[92;5u"); err != nil {
 		t.Fatalf("write Ctrl+\\ error = %v", err)
@@ -963,4 +963,160 @@ func replyProbeWithPrefetchedKeys(t *testing.T, out io.Reader, in io.Writer) {
 			t.Fatalf("read terminal output before probe: %v", err)
 		}
 	}
+}
+
+func TestAttachTopBarAddressNavigationMultiTabAndHistory(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real Chrome + ffmpeg topbar attach test in short mode")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 35*time.Second)
+	defer cancel()
+
+	var redClicks int
+	var redMu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/clicked":
+			redMu.Lock()
+			redClicks++
+			redMu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		case "/green":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<!doctype html><html><head><title>Green Page</title></head><body style="margin:0;background:#20c840;"></body></html>`))
+		case "/blue":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<!doctype html><html><head><title>Blue Page</title></head><body style="margin:0;background:#2040e0;"></body></html>`))
+		default:
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<!doctype html><html><head><title>Red Page</title></head><body style="margin:0;background:#e02020;"><button id="b" style="position:fixed;left:0;top:0;width:300px;height:140px;opacity:0;" onclick="fetch('/clicked')">btn</button></body></html>`))
+		}
+	}))
+	defer srv.Close()
+
+	env := newAttachTestEnv(t, ctx)
+	startBrowserDaemonForAttach(t, ctx, env.sockPath, srv.URL+"/red")
+
+	inR, inW := io.Pipe()
+	t.Cleanup(func() {
+		_ = inW.Close()
+		_ = inR.Close()
+	})
+	out := &syncBuffer{}
+	winSrc := newFakeWinSizeSource(term.WinSize{Cols: 80, Rows: 24, WidthPx: 480, HeightPx: 320})
+
+	client := attach.NewClient(attach.Config{
+		Host:       "local-test-host",
+		SSHBin:     env.sshHelper,
+		RemoteBin:  env.binPath,
+		SocketPath: env.sockPath,
+		Codec:      media.CodecVP8,
+		Stdin:      inR,
+		Stdout:     out,
+		WinSize:    winSrc,
+	})
+	t.Cleanup(func() { _ = client.Close() })
+
+	runDone := make(chan error, 1)
+	go func() { runDone <- client.Run(ctx) }()
+
+	waitForOutputContains(t, out, "\x1b[1;1H", "\x1b[2;1H", "\x1b[3;1H", "Red Page")
+	waitForKittyCenterColor(t, out, func(r, g, b byte) bool {
+		return r > 170 && g < 80 && b < 80
+	})
+
+	// Click top bar row 1 & row 2 (address bar), then cancel with Esc: must NOT click webpage button.
+	_, _ = io.WriteString(inW, "\x1b[<0;2;1M\x1b[<0;2;1m\x1b[<0;20;2M\x1b[<0;20;2m\x1b[27u")
+	time.Sleep(150 * time.Millisecond)
+	redMu.Lock()
+	leakedClicks := redClicks
+	redMu.Unlock()
+	if leakedClicks != 0 {
+		t.Fatalf("top bar clicks leaked to underlying webpage: clicks = %d", leakedClicks)
+	}
+
+	// Ctrl+Shift+L -> type /green URL -> Enter.
+	_, _ = io.WriteString(inW, "\x1b[108;6u"+srv.URL+"/green\r")
+	waitForOutputContains(t, out, "Green Page")
+	waitForKittyCenterColor(t, out, func(r, g, b byte) bool {
+		return r < 80 && g > 150 && b < 100
+	})
+
+	// Click Back button (col 2, row 2).
+	_, _ = io.WriteString(inW, "\x1b[<0;2;2M\x1b[<0;2;2m")
+	waitForKittyCenterColor(t, out, func(r, g, b byte) bool {
+		return r > 170 && g < 80 && b < 80
+	})
+
+	// Click Forward button (col 6, row 2).
+	_, _ = io.WriteString(inW, "\x1b[<0;6;2M\x1b[<0;6;2m")
+	waitForKittyCenterColor(t, out, func(r, g, b byte) bool {
+		return r < 80 && g > 150 && b < 100
+	})
+
+	// Ctrl+Shift+T (new tab), then Ctrl+Shift+L -> /blue -> Enter.
+	_, _ = io.WriteString(inW, "\x1b[116;6u")
+	waitForOutputContains(t, out, "about:blank")
+	_, _ = io.WriteString(inW, "\x1b[108;6u"+srv.URL+"/blue\r")
+	waitForOutputContains(t, out, "Blue Page")
+	waitForKittyCenterColor(t, out, func(r, g, b byte) bool {
+		return r < 80 && g < 110 && b > 170
+	})
+
+	// Ctrl+Tab switches back to green tab.
+	_, _ = io.WriteString(inW, "\x1b[9;5u")
+	waitForKittyCenterColor(t, out, func(r, g, b byte) bool {
+		return r < 80 && g > 150 && b < 100
+	})
+
+	// Enter address bar focus and press Ctrl+\ -> must still exit cleanly!
+	_, _ = io.WriteString(inW, "\x1b[108;6u\x1b[92;5u")
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("client.Run() after Ctrl+\\ in address bar returned %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for client.Run() to exit after Ctrl+\\")
+	}
+}
+
+func waitForOutputContains(t *testing.T, out *syncBuffer, wants ...string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		s := out.String()
+		all := true
+		for _, w := range wants {
+			if !strings.Contains(s, w) {
+				all = false
+				break
+			}
+		}
+		if all {
+			return
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for output to contain %v", wants)
+}
+
+func waitForKittyCenterColor(t *testing.T, out *syncBuffer, match func(r, g, b byte) bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		frames := decodeAllKittyFrames(out.String())
+		if len(frames) > 0 {
+			f := frames[len(frames)-1]
+			if f.width > 0 && f.height > 0 && len(f.rgba) == f.width*f.height*4 {
+				idx := ((f.height/2)*f.width + (f.width / 2)) * 4
+				if match(f.rgba[idx], f.rgba[idx+1], f.rgba[idx+2]) {
+					return
+				}
+			}
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for latest Kitty frame to match expected color")
 }

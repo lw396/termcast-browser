@@ -1,0 +1,238 @@
+package term_test
+
+import (
+	"bytes"
+	"strings"
+	"testing"
+
+	"github.com/lw396/termcast-browser/internal/protocol"
+	"github.com/lw396/termcast-browser/internal/term"
+)
+
+func TestTopBarRendersTwoRowsWithTabsNavAndAddressBar(t *testing.T) {
+	var out bytes.Buffer
+	bar := term.NewTopBar(&out)
+	bar.SetState(protocol.WorkspaceState{
+		FocusedPageID: "p2",
+		Pages: []protocol.PageSummary{
+			{PageID: "p1", Space: "user", Kind: protocol.WorkspaceUser, Title: "Alpha", URL: "https://alpha.test"},
+			{PageID: "p2", Space: "user", Kind: protocol.WorkspaceUser, Title: "Beta 页", URL: "https://beta.test/path"},
+			{PageID: "p3", Space: "coder", Kind: protocol.WorkspaceAgent, Title: "Agent Task", URL: "https://agent.test", AgentPaused: true},
+		},
+	})
+
+	if err := bar.Render(100); err != nil {
+		t.Fatalf("Render() error = %v", err)
+	}
+
+	raw := out.String()
+	if !strings.HasPrefix(raw, "\x1b[?2026h") || !strings.HasSuffix(raw, "\x1b[?2026l") {
+		t.Fatalf("Render() output missing synchronized output wrapper: %q", raw)
+	}
+	for _, want := range []string{"\x1b[1;1H", "\x1b[2;1H", "Alpha", "Beta 页", "[coder]", "https://beta.test/path", "\x1b[?25l"} {
+		if !strings.Contains(raw, want) {
+			t.Fatalf("Render() output missing %q in %q", want, raw)
+		}
+	}
+}
+
+func TestTopBarHitTestingRow1AndRow2(t *testing.T) {
+	var out bytes.Buffer
+	bar := term.NewTopBar(&out)
+	bar.SetState(protocol.WorkspaceState{
+		FocusedPageID: "p1",
+		Pages: []protocol.PageSummary{
+			{PageID: "p1", Space: "user", Kind: protocol.WorkspaceUser, Title: "One", URL: "https://one.test"},
+			{PageID: "p2", Space: "user", Kind: protocol.WorkspaceUser, Title: "Two", URL: "https://two.test"},
+		},
+	})
+	if err := bar.Render(80); err != nil {
+		t.Fatalf("Render() error = %v", err)
+	}
+
+	var foundSelect1, foundClose1, foundSelect2, foundClose2, foundNew bool
+	for col := 1; col <= 80; col++ {
+		act := bar.HitTest(col, 1)
+		switch act.Kind {
+		case term.TopBarActionSelectTab:
+			if act.PageID == "p1" {
+				foundSelect1 = true
+			}
+			if act.PageID == "p2" {
+				foundSelect2 = true
+			}
+		case term.TopBarActionCloseTab:
+			if act.PageID == "p1" {
+				foundClose1 = true
+			}
+			if act.PageID == "p2" {
+				foundClose2 = true
+			}
+		case term.TopBarActionNewTab:
+			foundNew = true
+		}
+	}
+	if !foundSelect1 || !foundClose1 || !foundSelect2 || !foundClose2 || !foundNew {
+		t.Fatalf("row 1 hit regions incomplete: sel1=%v close1=%v sel2=%v close2=%v new=%v",
+			foundSelect1, foundClose1, foundSelect2, foundClose2, foundNew)
+	}
+
+	if got := bar.HitTest(2, 2); got.Kind != term.TopBarActionBack {
+		t.Fatalf("HitTest(2, 2) = %+v, want Back", got)
+	}
+	if got := bar.HitTest(6, 2); got.Kind != term.TopBarActionForward {
+		t.Fatalf("HitTest(6, 2) = %+v, want Forward", got)
+	}
+	if got := bar.HitTest(10, 2); got.Kind != term.TopBarActionReload {
+		t.Fatalf("HitTest(10, 2) = %+v, want Reload", got)
+	}
+	if got := bar.HitTest(25, 2); got.Kind != term.TopBarActionFocusAddress {
+		t.Fatalf("HitTest(25, 2) = %+v, want FocusAddress", got)
+	}
+	if got := bar.HitTest(25, 3); got.Kind != term.TopBarActionNone {
+		t.Fatalf("HitTest(25, 3) = %+v, want None for canvas row", got)
+	}
+}
+
+func TestTopBarAgentSpacePauseBadgeHitTest(t *testing.T) {
+	var out bytes.Buffer
+	bar := term.NewTopBar(&out)
+	bar.SetState(protocol.WorkspaceState{
+		FocusedPageID: "a1",
+		Pages: []protocol.PageSummary{
+			{PageID: "a1", Space: "research", Kind: protocol.WorkspaceAgent, Title: "Docs", URL: "https://docs.test", AgentPaused: true},
+		},
+	})
+	if err := bar.Render(80); err != nil {
+		t.Fatalf("Render() error = %v", err)
+	}
+
+	var foundPause bool
+	for col := 1; col <= 80; col++ {
+		act := bar.HitTest(col, 2)
+		if act.Kind == term.TopBarActionTogglePause && act.Space == "research" {
+			foundPause = true
+			break
+		}
+	}
+	if !foundPause {
+		t.Fatalf("expected row 2 TogglePause hit region for agent space, rendered=%q", out.String())
+	}
+}
+
+func TestTopBarAddressBarEditingCJKAndSubmitCancel(t *testing.T) {
+	var out bytes.Buffer
+	bar := term.NewTopBar(&out)
+	bar.SetState(protocol.WorkspaceState{
+		FocusedPageID: "p1",
+		Pages: []protocol.PageSummary{
+			{PageID: "p1", Space: "user", Kind: protocol.WorkspaceUser, Title: "Init", URL: "http://127.0.0.1:8080/start"},
+		},
+	})
+
+	bar.SetFocus(term.FocusAddressBar)
+	if bar.Focus() != term.FocusAddressBar {
+		t.Fatalf("Focus() = %v, want FocusAddressBar", bar.Focus())
+	}
+
+	// First typed character replaces selected-all initial URL.
+	res := bar.HandleAddressKey(protocol.KeyEvent{Action: protocol.KeyDown, Key: "e", Text: "e"})
+	if !res.Changed || res.Submitted || res.Canceled {
+		t.Fatalf("first char result = %+v", res)
+	}
+	// KeyUp must be ignored.
+	upRes := bar.HandleAddressKey(protocol.KeyEvent{Action: protocol.KeyUp, Key: "e"})
+	if upRes.Changed || upRes.Submitted || upRes.Canceled {
+		t.Fatalf("KeyUp result = %+v, want no-op", upRes)
+	}
+
+	bar.InsertText("xample.com/中文")
+	if got := bar.EditText(); got != "example.com/中文" {
+		t.Fatalf("EditText() = %q, want %q", got, "example.com/中文")
+	}
+
+	// Move left past "文", insert "测", then backspace "测".
+	bar.HandleAddressKey(protocol.KeyEvent{Action: protocol.KeyDown, Key: "ArrowLeft"})
+	bar.InsertText("测")
+	if got := bar.EditText(); got != "example.com/中测文" {
+		t.Fatalf("EditText() after mid-insert = %q, want %q", got, "example.com/中测文")
+	}
+	bar.HandleAddressKey(protocol.KeyEvent{Action: protocol.KeyDown, Key: "Backspace"})
+	if got := bar.EditText(); got != "example.com/中文" {
+		t.Fatalf("EditText() after Backspace = %q, want %q", got, "example.com/中文")
+	}
+
+	// Render while focused shows cursor on row 2.
+	out.Reset()
+	if err := bar.Render(80); err != nil {
+		t.Fatalf("Render(FocusAddressBar) error = %v", err)
+	}
+	if !strings.Contains(out.String(), "\x1b[?25h") {
+		t.Fatalf("expected visible cursor in FocusAddressBar, got %q", out.String())
+	}
+
+	submit := bar.HandleAddressKey(protocol.KeyEvent{Action: protocol.KeyDown, Key: "Enter", Text: "\r"})
+	if !submit.Submitted || submit.SubmitURL != "https://example.com/中文" {
+		t.Fatalf("Enter result = %+v, want Submitted https://example.com/中文", submit)
+	}
+
+	// Re-enter focus, edit, then cancel with Escape.
+	bar.SetFocus(term.FocusAddressBar)
+	bar.InsertText("discard-me")
+	cancel := bar.HandleAddressKey(protocol.KeyEvent{Action: protocol.KeyDown, Key: "Escape"})
+	if !cancel.Canceled || cancel.Submitted {
+		t.Fatalf("Escape result = %+v, want Canceled", cancel)
+	}
+	if got := bar.EditText(); got != "http://127.0.0.1:8080/start" {
+		t.Fatalf("EditText() after Escape = %q, want restored URL", got)
+	}
+}
+
+func TestTopBarURLNormalizationAndAdjacentPage(t *testing.T) {
+	bar := term.NewTopBar(&bytes.Buffer{})
+	bar.SetState(protocol.WorkspaceState{
+		FocusedPageID: "p2",
+		Pages: []protocol.PageSummary{
+			{PageID: "p1", Space: "user", Kind: protocol.WorkspaceUser},
+			{PageID: "p2", Space: "user", Kind: protocol.WorkspaceUser},
+			{PageID: "p3", Space: "user", Kind: protocol.WorkspaceUser},
+		},
+	})
+
+	if got := bar.AdjacentPageID(1); got != "p3" {
+		t.Fatalf("AdjacentPageID(+1) = %q, want p3", got)
+	}
+	if got := bar.AdjacentPageID(-1); got != "p1" {
+		t.Fatalf("AdjacentPageID(-1) = %q, want p1", got)
+	}
+
+	bar.SetState(protocol.WorkspaceState{
+		FocusedPageID: "p3",
+		Pages: []protocol.PageSummary{
+			{PageID: "p1", Space: "user", Kind: protocol.WorkspaceUser},
+			{PageID: "p3", Space: "user", Kind: protocol.WorkspaceUser},
+		},
+	})
+	if got := bar.AdjacentPageID(1); got != "p1" {
+		t.Fatalf("AdjacentPageID wrap = %q, want p1", got)
+	}
+
+	cases := []struct {
+		input string
+		want  string
+	}{
+		{input: "http://127.0.0.1:9000/a", want: "http://127.0.0.1:9000/a"},
+		{input: "127.0.0.1:8080/test", want: "http://127.0.0.1:8080/test"},
+		{input: "localhost:3000", want: "http://localhost:3000"},
+		{input: "about:blank", want: "about:blank"},
+		{input: "golang.org", want: "https://golang.org"},
+	}
+	for _, tc := range cases {
+		bar.SetFocus(term.FocusAddressBar)
+		bar.InsertText(tc.input)
+		res := bar.HandleAddressKey(protocol.KeyEvent{Action: protocol.KeyDown, Key: "Enter"})
+		if !res.Submitted || res.SubmitURL != tc.want {
+			t.Fatalf("submit(%q) = %+v, want %q", tc.input, res, tc.want)
+		}
+	}
+}

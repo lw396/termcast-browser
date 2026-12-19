@@ -241,7 +241,7 @@ func (d *Daemon) attachAndStream(ctx context.Context, vs *ViewingSession, cdpAdd
 		return fmt.Errorf("%w: %v", errBrowserDisconnected, err)
 	}
 
-	if err := sendInitialWorkspaceState(ctx, vs.Session, client.FocusedPageID()); err != nil {
+	if err := sendWorkspaceState(ctx, vs.Session, client.WorkspaceState()); err != nil {
 		return err
 	}
 
@@ -280,6 +280,9 @@ func streamSession(ctx context.Context, sess transport.Session, client *chrome.C
 		return fmt.Errorf("%w: %v", errBrowserDisconnected, err)
 	}
 
+	stateCh, unsubState := client.WatchState()
+	defer unsubState()
+
 	var browserDropped atomic.Bool
 	var wg sync.WaitGroup
 	wg.Go(func() {
@@ -289,6 +292,10 @@ func streamSession(ctx context.Context, sess transport.Session, client *chrome.C
 			cancel()
 		case <-streamCtx.Done():
 		}
+	})
+
+	wg.Go(func() {
+		pumpWorkspaceStates(streamCtx, sess, stateCh)
 	})
 
 	videoErrCh := make(chan error, 1)
@@ -378,26 +385,70 @@ func handleControlMessage(ctx context.Context, msg protocol.ControlMessage, clie
 			return err
 		}
 		return enc.Reconfigure(msg.Resize.Width, msg.Resize.Height)
+	case protocol.MessageTypeNavigate:
+		if msg.Navigate == nil {
+			return nil
+		}
+		return handleNavigateControl(ctx, client, *msg.Navigate)
+	case protocol.MessageTypeTab:
+		if msg.Tab == nil {
+			return nil
+		}
+		return handleTabControl(ctx, client, *msg.Tab)
 	default:
 		return nil
 	}
 }
 
-func sendInitialWorkspaceState(ctx context.Context, sess transport.Session, focusedPageID string) error {
-	var pages []protocol.PageSummary
-	if focusedPageID != "" {
-		pages = []protocol.PageSummary{{
-			PageID: focusedPageID,
-			Space:  "user",
-			Kind:   protocol.WorkspaceUser,
-		}}
+func handleNavigateControl(ctx context.Context, client *chrome.Client, evt protocol.NavigateEvent) error {
+	switch evt.Action {
+	case protocol.NavigateURL:
+		return client.Navigate(ctx, evt.URL)
+	case protocol.NavigateBack:
+		return client.Back(ctx)
+	case protocol.NavigateForward:
+		return client.Forward(ctx)
+	case protocol.NavigateReload:
+		return client.Reload(ctx)
+	default:
+		return nil
 	}
+}
+
+func handleTabControl(ctx context.Context, client *chrome.Client, evt protocol.TabEvent) error {
+	switch evt.Action {
+	case protocol.TabNew:
+		_, err := client.NewTab(ctx, evt.URL)
+		return err
+	case protocol.TabClose:
+		return client.CloseTab(ctx, evt.PageID)
+	case protocol.TabSelect:
+		return client.SelectPage(ctx, evt.PageID)
+	default:
+		return nil
+	}
+}
+
+func pumpWorkspaceStates(ctx context.Context, sess transport.Session, states <-chan protocol.WorkspaceState) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case state, ok := <-states:
+			if !ok {
+				return
+			}
+			if err := sendWorkspaceState(ctx, sess, state); err != nil {
+				return
+			}
+		}
+	}
+}
+
+func sendWorkspaceState(ctx context.Context, sess transport.Session, state protocol.WorkspaceState) error {
 	return sess.SendControl(ctx, protocol.ControlMessage{
-		Type: protocol.MessageTypeWorkspaceState,
-		WorkspaceState: &protocol.WorkspaceState{
-			FocusedPageID: focusedPageID,
-			Pages:         pages,
-		},
+		Type:           protocol.MessageTypeWorkspaceState,
+		WorkspaceState: &state,
 	})
 }
 

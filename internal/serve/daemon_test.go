@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -520,4 +521,189 @@ func (p *daemonInteractivePage) waitFor(t *testing.T, timeout time.Duration, pre
 	snap := p.cur
 	p.mu.Unlock()
 	t.Fatalf("timed out waiting for daemon page state, last = %+v", snap)
+}
+
+func TestDaemonHandlesNavigationMultiTabAndPushesWorkspaceState(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real Chrome + ffmpeg multi-tab daemon test in short mode")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		switch r.URL.Path {
+		case "/green":
+			_, _ = w.Write([]byte(`<!doctype html><html><head><title>Green Page</title></head><body style="margin:0;background:#20c840;"></body></html>`))
+		case "/blue":
+			_, _ = w.Write([]byte(`<!doctype html><html><head><title>Blue Page</title></head><body style="margin:0;background:#2040e0;"></body></html>`))
+		default:
+			_, _ = w.Write([]byte(`<!doctype html><html><head><title>Red Page</title></head><body style="margin:0;background:#e02020;"></body></html>`))
+		}
+	}))
+	defer srv.Close()
+
+	sockPath := filepath.Join(t.TempDir(), "multitab.sock")
+	startBrowserDaemon(t, ctx, DaemonConfig{
+		SocketPath:    sockPath,
+		UserDataDir:   filepath.Join(t.TempDir(), "profile"),
+		InitialURL:    srv.URL + "/red",
+		InitialWidth:  320,
+		InitialHeight: 240,
+		Codec:         media.CodecVP8,
+	})
+
+	sess, hello := dialAndHandshakeWithViewport(t, ctx, sockPath, protocol.Viewport{Width: 320, Height: 240})
+	defer sess.Close()
+
+	dec, err := media.NewFFmpegDecoder(media.DecoderConfig{Codec: media.Codec(hello.Codec)})
+	if err != nil {
+		t.Fatalf("NewFFmpegDecoder() error = %v", err)
+	}
+	defer dec.Close()
+
+	initial := waitForSessionWorkspaceState(t, ctx, sess, func(s protocol.WorkspaceState) bool {
+		return len(s.Pages) == 1 && s.FocusedPageID != ""
+	})
+	tab1 := initial.FocusedPageID
+
+	if err := sess.SendControl(ctx, protocol.ControlMessage{
+		Type:     protocol.MessageTypeNavigate,
+		Navigate: &protocol.NavigateEvent{Action: protocol.NavigateURL, URL: srv.URL + "/green"},
+	}); err != nil {
+		t.Fatalf("SendControl(navigate /green) error = %v", err)
+	}
+	waitForSessionWorkspaceState(t, ctx, sess, func(s protocol.WorkspaceState) bool {
+		return hasFocusedTitleURL(s, "Green Page", "/green")
+	})
+	waitForDecodedColor(t, ctx, sess, dec, func(r, g, b byte) bool {
+		return r < 80 && g > 150 && b < 100
+	})
+
+	if err := sess.SendControl(ctx, protocol.ControlMessage{
+		Type:     protocol.MessageTypeNavigate,
+		Navigate: &protocol.NavigateEvent{Action: protocol.NavigateBack},
+	}); err != nil {
+		t.Fatalf("SendControl(back) error = %v", err)
+	}
+	waitForSessionWorkspaceState(t, ctx, sess, func(s protocol.WorkspaceState) bool {
+		return hasFocusedTitleURL(s, "Red Page", "/red")
+	})
+
+	if err := sess.SendControl(ctx, protocol.ControlMessage{
+		Type:     protocol.MessageTypeNavigate,
+		Navigate: &protocol.NavigateEvent{Action: protocol.NavigateForward},
+	}); err != nil {
+		t.Fatalf("SendControl(forward) error = %v", err)
+	}
+	waitForSessionWorkspaceState(t, ctx, sess, func(s protocol.WorkspaceState) bool {
+		return hasFocusedTitleURL(s, "Green Page", "/green")
+	})
+
+	if err := sess.SendControl(ctx, protocol.ControlMessage{
+		Type: protocol.MessageTypeTab,
+		Tab:  &protocol.TabEvent{Action: protocol.TabNew, URL: srv.URL + "/blue"},
+	}); err != nil {
+		t.Fatalf("SendControl(tab new) error = %v", err)
+	}
+	stateWithTwo := waitForSessionWorkspaceState(t, ctx, sess, func(s protocol.WorkspaceState) bool {
+		return len(s.Pages) == 2 && hasFocusedTitleURL(s, "Blue Page", "/blue")
+	})
+	tab2 := stateWithTwo.FocusedPageID
+	waitForDecodedColor(t, ctx, sess, dec, func(r, g, b byte) bool {
+		return r < 80 && g < 110 && b > 170
+	})
+
+	if err := sess.SendControl(ctx, protocol.ControlMessage{
+		Type: protocol.MessageTypeTab,
+		Tab:  &protocol.TabEvent{Action: protocol.TabSelect, PageID: tab1},
+	}); err != nil {
+		t.Fatalf("SendControl(tab select) error = %v", err)
+	}
+	waitForSessionWorkspaceState(t, ctx, sess, func(s protocol.WorkspaceState) bool {
+		return s.FocusedPageID == tab1
+	})
+	waitForDecodedColor(t, ctx, sess, dec, func(r, g, b byte) bool {
+		return r < 80 && g > 150 && b < 100
+	})
+
+	if err := sess.SendControl(ctx, protocol.ControlMessage{
+		Type: protocol.MessageTypeTab,
+		Tab:  &protocol.TabEvent{Action: protocol.TabClose, PageID: tab2},
+	}); err != nil {
+		t.Fatalf("SendControl(tab close) error = %v", err)
+	}
+	waitForSessionWorkspaceState(t, ctx, sess, func(s protocol.WorkspaceState) bool {
+		return len(s.Pages) == 1 && s.FocusedPageID == tab1
+	})
+}
+
+func waitForSessionWorkspaceState(
+	t *testing.T,
+	ctx context.Context,
+	sess transport.Session,
+	pred func(protocol.WorkspaceState) bool,
+) protocol.WorkspaceState {
+	t.Helper()
+	deadline := time.Now().Add(8 * time.Second)
+	var last protocol.WorkspaceState
+	for time.Now().Before(deadline) {
+		readCtx, cancel := context.WithTimeout(ctx, time.Until(deadline))
+		msg, err := sess.RecvControl(readCtx)
+		cancel()
+		if err != nil {
+			t.Fatalf("RecvControl() error = %v (last state = %+v)", err, last)
+		}
+		if msg.Type == protocol.MessageTypeWorkspaceState && msg.WorkspaceState != nil {
+			last = *msg.WorkspaceState
+			if pred(last) {
+				return last
+			}
+		}
+	}
+	t.Fatalf("timed out waiting for WorkspaceState, last = %+v", last)
+	return last
+}
+
+func hasFocusedTitleURL(s protocol.WorkspaceState, titleSubstr, urlSubstr string) bool {
+	for _, p := range s.Pages {
+		if p.PageID == s.FocusedPageID {
+			return strings.Contains(p.Title, titleSubstr) && strings.Contains(p.URL, urlSubstr)
+		}
+	}
+	return false
+}
+
+func waitForDecodedColor(
+	t *testing.T,
+	ctx context.Context,
+	sess transport.Session,
+	dec media.Decoder,
+	match func(r, g, b byte) bool,
+) {
+	t.Helper()
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		pkt, err := sess.RecvVideo(readCtx)
+		cancel()
+		if err != nil {
+			t.Fatalf("RecvVideo() error = %v", err)
+		}
+		frame, err := dec.Decode(&media.EncodedPacket{
+			Codec:     media.Codec(pkt.Codec),
+			Data:      pkt.Data,
+			Timestamp: pkt.Timestamp,
+			KeyFrame:  pkt.KeyFrame,
+		})
+		if err != nil {
+			continue
+		}
+		idx := ((frame.Height/2)*frame.Width + (frame.Width / 2)) * 4
+		if match(frame.Data[idx], frame.Data[idx+1], frame.Data[idx+2]) {
+			return
+		}
+	}
+	t.Fatal("timed out waiting for decoded video frame matching color")
 }

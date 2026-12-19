@@ -227,7 +227,7 @@ func startFakeInputCDPServer(t *testing.T, onCommand func(recordedCDPCommand)) *
 				}}
 			case "Target.attachToTarget":
 				result = map[string]any{"sessionId": "sess-1"}
-			case "Target.activateTarget", "Page.enable":
+			case "Target.activateTarget", "Target.setDiscoverTargets", "Page.enable":
 			default:
 				onCommand(recordedCDPCommand{
 					Method:    req.Method,

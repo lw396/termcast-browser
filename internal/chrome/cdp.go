@@ -1,22 +1,25 @@
 package chrome
 
 import (
+	"cmp"
 	"context"
-	json "encoding/json/v2"
 	"encoding/json/jsontext"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/lw396/termcast-browser/internal/protocol"
 )
 
 const (
-	cdpReadLimit      = 64 << 20
-	cdpAckTimeout     = 2 * time.Second
-	cdpShutdownGrace  = 1 * time.Second
+	cdpReadLimit     = 64 << 20
+	cdpAckTimeout    = 2 * time.Second
+	cdpShutdownGrace = 1 * time.Second
 )
 
 var ErrClientClosed = errors.New("chrome: client closed")
@@ -63,6 +66,25 @@ type eventSubscription struct {
 	handler func(cdpEvent)
 }
 
+type managedPage struct {
+	pageID    string
+	sessionID string
+	space     string
+	kind      protocol.WorkspaceKind
+	title     string
+	url       string
+	width     int
+	height    int
+}
+
+type cdpTargetInfo struct {
+	TargetID string `json:"targetId"`
+	Type     string `json:"type"`
+	Title    string `json:"title"`
+	URL      string `json:"url"`
+	OpenerID string `json:"openerId"`
+}
+
 type Client struct {
 	cdpAddr string
 
@@ -76,6 +98,12 @@ type Client struct {
 
 	focusedPageID string
 	sessionID     string
+	pages         map[string]*managedPage
+	pageOrder     []string
+	sessionToPage map[string]string
+	lastViewport  protocol.ResizeEvent
+	stateWatchers map[int64]chan protocol.WorkspaceState
+	focusWatchers map[int64]chan string
 
 	done      chan struct{}
 	readDone  chan struct{}
@@ -84,9 +112,13 @@ type Client struct {
 
 func NewClient(cdpAddr string) *Client {
 	return &Client{
-		cdpAddr: cdpAddr,
-		pending: make(map[int64]chan cdpResponse),
-		done:    make(chan struct{}),
+		cdpAddr:       cdpAddr,
+		pending:       make(map[int64]chan cdpResponse),
+		pages:         make(map[string]*managedPage),
+		sessionToPage: make(map[string]string),
+		stateWatchers: make(map[int64]chan protocol.WorkspaceState),
+		focusWatchers: make(map[int64]chan string),
+		done:          make(chan struct{}),
 	}
 }
 
@@ -108,11 +140,16 @@ func (c *Client) Connect(ctx context.Context) error {
 	c.mu.Unlock()
 
 	go c.readLoop(conn)
+	c.registerLifecycleSubscriptions()
 
 	if err := c.attachInitialPage(ctx); err != nil {
 		_ = c.Close()
 		return err
 	}
+	_, _ = c.call(ctx, cdpRequest{
+		Method: "Target.setDiscoverTargets",
+		Params: map[string]any{"discover": true},
+	})
 	return nil
 }
 
@@ -122,11 +159,35 @@ func (c *Client) FocusedPageID() string {
 	return c.focusedPageID
 }
 
+func (c *Client) WorkspaceState() protocol.WorkspaceState {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.workspaceStateLocked()
+}
+
+func (c *Client) WatchState() (<-chan protocol.WorkspaceState, func()) {
+	id := c.nextID.Add(1)
+	ch := make(chan protocol.WorkspaceState, 1)
+
+	c.mu.Lock()
+	c.stateWatchers[id] = ch
+	c.mu.Unlock()
+
+	return ch, func() {
+		c.mu.Lock()
+		delete(c.stateWatchers, id)
+		c.mu.Unlock()
+	}
+}
+
 func (c *Client) Done() <-chan struct{} {
 	return c.done
 }
 
 func (c *Client) Navigate(ctx context.Context, targetURL string) error {
+	if targetURL == "" {
+		return nil
+	}
 	sessionID := c.focusedSessionID()
 	if sessionID == "" {
 		return errors.New("chrome: no focused page attached")
@@ -139,12 +200,155 @@ func (c *Client) Navigate(ctx context.Context, targetURL string) error {
 	return err
 }
 
+func (c *Client) Back(ctx context.Context) error {
+	return c.stepHistory(ctx, -1)
+}
+
+func (c *Client) Forward(ctx context.Context) error {
+	return c.stepHistory(ctx, 1)
+}
+
+func (c *Client) Reload(ctx context.Context) error {
+	sessionID := c.focusedSessionID()
+	if sessionID == "" {
+		return errors.New("chrome: no focused page attached")
+	}
+	_, err := c.call(ctx, cdpRequest{
+		Method:    "Page.reload",
+		SessionID: sessionID,
+	})
+	return err
+}
+
+func (c *Client) NewTab(ctx context.Context, targetURL string) (string, error) {
+	targetURL = cmp.Or(targetURL, "about:blank")
+	targetID, err := c.createPageTarget(ctx, targetURL)
+	if err != nil {
+		return "", err
+	}
+	sessionID, err := c.attachAndEnablePage(ctx, targetID)
+	if err != nil {
+		return "", err
+	}
+
+	c.mu.Lock()
+	c.upsertPageLocked(cdpTargetInfo{TargetID: targetID, Type: "page", URL: targetURL}, sessionID)
+	vp := c.lastViewport
+	c.focusedPageID = targetID
+	c.sessionID = sessionID
+	c.mu.Unlock()
+
+	if vp.Width > 0 && vp.Height > 0 {
+		_ = c.applyViewportToSession(ctx, sessionID, vp)
+	}
+	_, _ = c.call(ctx, cdpRequest{
+		Method: "Target.activateTarget",
+		Params: map[string]any{"targetId": targetID},
+	})
+	c.notifyFocus(sessionID)
+	c.notifyState()
+	return targetID, nil
+}
+
+func (c *Client) SelectPage(ctx context.Context, pageID string) error {
+	if pageID == "" {
+		return errors.New("chrome: empty page id")
+	}
+
+	c.mu.Lock()
+	page, ok := c.pages[pageID]
+	if !ok {
+		c.mu.Unlock()
+		return fmt.Errorf("chrome: unknown page %q", pageID)
+	}
+	if c.focusedPageID == pageID && page.sessionID != "" {
+		c.mu.Unlock()
+		return nil
+	}
+	sessionID := page.sessionID
+	kind := page.kind
+	curW, curH := page.width, page.height
+	vp := c.lastViewport
+	c.mu.Unlock()
+
+	if sessionID == "" {
+		var err error
+		sessionID, err = c.attachAndEnablePage(ctx, pageID)
+		if err != nil {
+			return err
+		}
+	}
+
+	if kind == protocol.WorkspaceUser && vp.Width > 0 && vp.Height > 0 && (curW != vp.Width || curH != vp.Height) {
+		_ = c.applyViewportToSession(ctx, sessionID, vp)
+	}
+	if _, err := c.call(ctx, cdpRequest{
+		Method: "Target.activateTarget",
+		Params: map[string]any{"targetId": pageID},
+	}); err != nil {
+		return fmt.Errorf("chrome: activate target %s: %w", pageID, err)
+	}
+
+	c.mu.Lock()
+	if p, exists := c.pages[pageID]; exists {
+		p.sessionID = sessionID
+		c.sessionToPage[sessionID] = pageID
+		c.focusedPageID = pageID
+		c.sessionID = sessionID
+	}
+	c.mu.Unlock()
+
+	c.notifyFocus(sessionID)
+	c.notifyState()
+	return nil
+}
+
+func (c *Client) CloseTab(ctx context.Context, pageID string) error {
+	c.mu.Lock()
+	if pageID == "" {
+		pageID = c.focusedPageID
+	}
+	if _, ok := c.pages[pageID]; !ok {
+		c.mu.Unlock()
+		return nil
+	}
+	isLast := len(c.pageOrder) <= 1
+	replacementID := c.pickReplacementLocked(pageID)
+	closingFocused := c.focusedPageID == pageID
+	c.mu.Unlock()
+
+	// Create a blank replacement before closing the final page so Chromium does not exit.
+	if isLast {
+		if _, err := c.NewTab(ctx, "about:blank"); err != nil {
+			return err
+		}
+	} else if closingFocused && replacementID != "" {
+		if err := c.SelectPage(ctx, replacementID); err != nil {
+			return err
+		}
+	}
+
+	if _, err := c.call(ctx, cdpRequest{
+		Method: "Target.closeTarget",
+		Params: map[string]any{"targetId": pageID},
+	}); err != nil {
+		return fmt.Errorf("chrome: close target %s: %w", pageID, err)
+	}
+
+	c.removePage(pageID)
+	c.notifyState()
+	return nil
+}
+
 func (c *Client) CaptureScreenshot(ctx context.Context) (CapturedFrame, error) {
 	sessionID := c.focusedSessionID()
 	if sessionID == "" {
 		return CapturedFrame{}, errors.New("chrome: no focused page attached")
 	}
+	return c.captureScreenshotForSession(ctx, sessionID)
+}
 
+func (c *Client) captureScreenshotForSession(ctx context.Context, sessionID string) (CapturedFrame, error) {
 	raw, err := c.call(ctx, cdpRequest{
 		Method:    "Page.captureScreenshot",
 		SessionID: sessionID,
@@ -196,12 +400,287 @@ func (c *Client) focusedSessionID() string {
 	return c.sessionID
 }
 
+func (c *Client) watchFocus() (<-chan string, func()) {
+	id := c.nextID.Add(1)
+	ch := make(chan string, 1)
+
+	c.mu.Lock()
+	c.focusWatchers[id] = ch
+	c.mu.Unlock()
+
+	return ch, func() {
+		c.mu.Lock()
+		delete(c.focusWatchers, id)
+		c.mu.Unlock()
+	}
+}
+
+func (c *Client) recordViewport(evt protocol.ResizeEvent) {
+	c.mu.Lock()
+	c.lastViewport = evt
+	if page, ok := c.pages[c.focusedPageID]; ok {
+		page.width = evt.Width
+		page.height = evt.Height
+	}
+	c.mu.Unlock()
+}
+
+func (c *Client) stepHistory(ctx context.Context, delta int) error {
+	sessionID := c.focusedSessionID()
+	if sessionID == "" {
+		return errors.New("chrome: no focused page attached")
+	}
+
+	raw, err := c.call(ctx, cdpRequest{
+		Method:    "Page.getNavigationHistory",
+		SessionID: sessionID,
+	})
+	if err != nil {
+		return fmt.Errorf("chrome: Page.getNavigationHistory: %w", err)
+	}
+
+	var hist struct {
+		CurrentIndex int `json:"currentIndex"`
+		Entries      []struct {
+			ID int `json:"id"`
+		} `json:"entries"`
+	}
+	if err := json.Unmarshal(raw, &hist); err != nil {
+		return fmt.Errorf("chrome: decode navigation history: %w", err)
+	}
+
+	nextIdx := hist.CurrentIndex + delta
+	if nextIdx < 0 || nextIdx >= len(hist.Entries) {
+		return nil
+	}
+	_, err = c.call(ctx, cdpRequest{
+		Method:    "Page.navigateToHistoryEntry",
+		SessionID: sessionID,
+		Params:    map[string]any{"entryId": hist.Entries[nextIdx].ID},
+	})
+	return err
+}
+
+func (c *Client) registerLifecycleSubscriptions() {
+	c.subscribe("Target.targetCreated", c.handleTargetCreated)
+	c.subscribe("Target.targetInfoChanged", c.handleTargetInfoChanged)
+	c.subscribe("Target.targetDestroyed", c.handleTargetDestroyed)
+	c.subscribe("Page.frameNavigated", c.handleFrameNavigated)
+	c.subscribe("Page.navigatedWithinDocument", c.handleNavigatedWithinDocument)
+	c.subscribe("Page.loadEventFired", c.handlePageLoaded)
+	c.subscribe("Page.frameStoppedLoading", c.handlePageLoaded)
+}
+
+func (c *Client) handleTargetCreated(evt cdpEvent) {
+	var payload struct {
+		TargetInfo cdpTargetInfo `json:"targetInfo"`
+	}
+	if err := json.Unmarshal(evt.params, &payload); err != nil {
+		return
+	}
+	info := payload.TargetInfo
+	if info.Type != "page" || info.TargetID == "" {
+		return
+	}
+
+	c.mu.Lock()
+	if _, exists := c.pages[info.TargetID]; exists {
+		changed := updateManagedPageMeta(c.pages[info.TargetID], info)
+		c.mu.Unlock()
+		if changed {
+			c.notifyState()
+		}
+		return
+	}
+	if info.OpenerID == "" {
+		c.mu.Unlock()
+		return
+	}
+	if _, fromUser := c.pages[info.OpenerID]; !fromUser {
+		c.mu.Unlock()
+		return
+	}
+	c.upsertPageLocked(info, "")
+	c.mu.Unlock()
+	c.notifyState()
+}
+
+func (c *Client) handleTargetInfoChanged(evt cdpEvent) {
+	var payload struct {
+		TargetInfo cdpTargetInfo `json:"targetInfo"`
+	}
+	if err := json.Unmarshal(evt.params, &payload); err != nil {
+		return
+	}
+	info := payload.TargetInfo
+	if info.TargetID == "" {
+		return
+	}
+
+	c.mu.Lock()
+	page, exists := c.pages[info.TargetID]
+	if !exists {
+		c.mu.Unlock()
+		return
+	}
+	changed := updateManagedPageMeta(page, info)
+	c.mu.Unlock()
+	if changed {
+		c.notifyState()
+	}
+}
+
+func (c *Client) handleTargetDestroyed(evt cdpEvent) {
+	var payload struct {
+		TargetID string `json:"targetId"`
+	}
+	if err := json.Unmarshal(evt.params, &payload); err != nil || payload.TargetID == "" {
+		return
+	}
+	if c.removePage(payload.TargetID) {
+		c.notifyState()
+	}
+}
+
+func (c *Client) handleFrameNavigated(evt cdpEvent) {
+	var payload struct {
+		Frame struct {
+			ParentID string `json:"parentId"`
+			URL      string `json:"url"`
+		} `json:"frame"`
+	}
+	if err := json.Unmarshal(evt.params, &payload); err != nil {
+		return
+	}
+	if payload.Frame.ParentID != "" || payload.Frame.URL == "" {
+		return
+	}
+	c.updateSessionURL(evt.sessionID, payload.Frame.URL)
+}
+
+func (c *Client) handleNavigatedWithinDocument(evt cdpEvent) {
+	var payload struct {
+		URL string `json:"url"`
+	}
+	if err := json.Unmarshal(evt.params, &payload); err != nil || payload.URL == "" {
+		return
+	}
+	c.updateSessionURL(evt.sessionID, payload.URL)
+	go c.refreshSessionMetadata(evt.sessionID)
+}
+
+func (c *Client) handlePageLoaded(evt cdpEvent) {
+	if evt.sessionID == "" {
+		return
+	}
+	go c.refreshSessionMetadata(evt.sessionID)
+}
+
+func (c *Client) refreshSessionMetadata(sessionID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), cdpAckTimeout)
+	defer cancel()
+
+	raw, err := c.call(ctx, cdpRequest{
+		Method:    "Page.getNavigationHistory",
+		SessionID: sessionID,
+	})
+	if err != nil {
+		return
+	}
+
+	var hist struct {
+		CurrentIndex int `json:"currentIndex"`
+		Entries      []struct {
+			Title string `json:"title"`
+			URL   string `json:"url"`
+		} `json:"entries"`
+	}
+	if err := json.Unmarshal(raw, &hist); err != nil {
+		return
+	}
+	if hist.CurrentIndex < 0 || hist.CurrentIndex >= len(hist.Entries) {
+		return
+	}
+	entry := hist.Entries[hist.CurrentIndex]
+
+	c.mu.Lock()
+	pageID := c.sessionToPage[sessionID]
+	page := c.pages[pageID]
+	changed := false
+	if page != nil {
+		if entry.Title != "" && page.title != entry.Title {
+			page.title = entry.Title
+			changed = true
+		}
+		if entry.URL != "" && page.url != entry.URL {
+			page.url = entry.URL
+			changed = true
+		}
+	}
+	c.mu.Unlock()
+	if changed {
+		c.notifyState()
+	}
+}
+
+func (c *Client) updateSessionURL(sessionID, nextURL string) {
+	if sessionID == "" || nextURL == "" {
+		return
+	}
+	c.mu.Lock()
+	pageID := c.sessionToPage[sessionID]
+	page := c.pages[pageID]
+	changed := false
+	if page != nil && page.url != nextURL {
+		page.url = nextURL
+		changed = true
+	}
+	c.mu.Unlock()
+	if changed {
+		c.notifyState()
+	}
+}
+
+func updateManagedPageMeta(page *managedPage, info cdpTargetInfo) bool {
+	changed := false
+	if info.Title != "" && page.title != info.Title {
+		page.title = info.Title
+		changed = true
+	}
+	if info.URL != "" && page.url != info.URL {
+		page.url = info.URL
+		changed = true
+	}
+	return changed
+}
+
 func (c *Client) attachInitialPage(ctx context.Context) error {
-	targetID, err := c.findOrCreatePageTarget(ctx)
+	info, err := c.findOrCreatePageTarget(ctx)
 	if err != nil {
 		return err
 	}
 
+	sessionID, err := c.attachAndEnablePage(ctx, info.TargetID)
+	if err != nil {
+		return err
+	}
+
+	c.mu.Lock()
+	c.upsertPageLocked(info, sessionID)
+	c.focusedPageID = info.TargetID
+	c.sessionID = sessionID
+	c.mu.Unlock()
+
+	if _, err := c.call(ctx, cdpRequest{
+		Method: "Target.activateTarget",
+		Params: map[string]any{"targetId": info.TargetID},
+	}); err != nil {
+		return fmt.Errorf("chrome: activate target %s: %w", info.TargetID, err)
+	}
+	return nil
+}
+
+func (c *Client) attachAndEnablePage(ctx context.Context, targetID string) (string, error) {
 	raw, err := c.call(ctx, cdpRequest{
 		Method: "Target.attachToTarget",
 		Params: map[string]any{
@@ -210,76 +689,68 @@ func (c *Client) attachInitialPage(ctx context.Context) error {
 		},
 	})
 	if err != nil {
-		return fmt.Errorf("chrome: attach target %s: %w", targetID, err)
+		return "", fmt.Errorf("chrome: attach target %s: %w", targetID, err)
 	}
 
 	var attached struct {
 		SessionID string `json:"sessionId"`
 	}
 	if err := json.Unmarshal(raw, &attached); err != nil {
-		return fmt.Errorf("chrome: decode attach response: %w", err)
+		return "", fmt.Errorf("chrome: decode attach response: %w", err)
 	}
 	if attached.SessionID == "" {
-		return errors.New("chrome: empty sessionId from Target.attachToTarget")
-	}
-
-	c.mu.Lock()
-	c.focusedPageID = targetID
-	c.sessionID = attached.SessionID
-	c.mu.Unlock()
-
-	if _, err := c.call(ctx, cdpRequest{
-		Method: "Target.activateTarget",
-		Params: map[string]any{"targetId": targetID},
-	}); err != nil {
-		return fmt.Errorf("chrome: activate target %s: %w", targetID, err)
+		return "", errors.New("chrome: empty sessionId from Target.attachToTarget")
 	}
 
 	if _, err := c.call(ctx, cdpRequest{
 		Method:    "Page.enable",
 		SessionID: attached.SessionID,
 	}); err != nil {
-		return fmt.Errorf("chrome: Page.enable: %w", err)
+		return "", fmt.Errorf("chrome: Page.enable: %w", err)
 	}
-	return nil
+	return attached.SessionID, nil
 }
 
-func (c *Client) findOrCreatePageTarget(ctx context.Context) (string, error) {
+func (c *Client) findOrCreatePageTarget(ctx context.Context) (cdpTargetInfo, error) {
 	raw, err := c.call(ctx, cdpRequest{Method: "Target.getTargets"})
 	if err != nil {
-		return "", fmt.Errorf("chrome: Target.getTargets: %w", err)
+		return cdpTargetInfo{}, fmt.Errorf("chrome: Target.getTargets: %w", err)
 	}
 
 	var list struct {
-		TargetInfos []struct {
-			TargetID string `json:"targetId"`
-			Type     string `json:"type"`
-			URL      string `json:"url"`
-		} `json:"targetInfos"`
+		TargetInfos []cdpTargetInfo `json:"targetInfos"`
 	}
 	if err := json.Unmarshal(raw, &list); err != nil {
-		return "", fmt.Errorf("chrome: decode Target.getTargets: %w", err)
+		return cdpTargetInfo{}, fmt.Errorf("chrome: decode Target.getTargets: %w", err)
 	}
 
-	var fallbackID string
+	var fallback cdpTargetInfo
 	for _, info := range list.TargetInfos {
 		if info.Type != "page" {
 			continue
 		}
 		if info.URL != "" && info.URL != "about:blank" {
-			return info.TargetID, nil
+			return info, nil
 		}
-		if fallbackID == "" {
-			fallbackID = info.TargetID
+		if fallback.TargetID == "" {
+			fallback = info
 		}
 	}
-	if fallbackID != "" {
-		return fallbackID, nil
+	if fallback.TargetID != "" {
+		return fallback, nil
 	}
 
+	targetID, err := c.createPageTarget(ctx, "about:blank")
+	if err != nil {
+		return cdpTargetInfo{}, err
+	}
+	return cdpTargetInfo{TargetID: targetID, Type: "page", URL: "about:blank"}, nil
+}
+
+func (c *Client) createPageTarget(ctx context.Context, targetURL string) (string, error) {
 	createdRaw, err := c.call(ctx, cdpRequest{
 		Method: "Target.createTarget",
-		Params: map[string]any{"url": "about:blank"},
+		Params: map[string]any{"url": targetURL},
 	})
 	if err != nil {
 		return "", fmt.Errorf("chrome: Target.createTarget: %w", err)
@@ -290,7 +761,146 @@ func (c *Client) findOrCreatePageTarget(ctx context.Context) (string, error) {
 	if err := json.Unmarshal(createdRaw, &created); err != nil {
 		return "", fmt.Errorf("chrome: decode Target.createTarget: %w", err)
 	}
+	if created.TargetID == "" {
+		return "", errors.New("chrome: empty targetId from Target.createTarget")
+	}
 	return created.TargetID, nil
+}
+
+func (c *Client) upsertPageLocked(info cdpTargetInfo, sessionID string) {
+	page, exists := c.pages[info.TargetID]
+	if !exists {
+		page = &managedPage{
+			pageID: info.TargetID,
+			space:  "user",
+			kind:   protocol.WorkspaceUser,
+		}
+		c.pages[info.TargetID] = page
+		c.pageOrder = append(c.pageOrder, info.TargetID)
+	}
+	if sessionID != "" {
+		page.sessionID = sessionID
+		c.sessionToPage[sessionID] = info.TargetID
+	}
+	updateManagedPageMeta(page, info)
+}
+
+func (c *Client) removePage(pageID string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	page, ok := c.pages[pageID]
+	if !ok {
+		return false
+	}
+	delete(c.pages, pageID)
+	if page.sessionID != "" {
+		delete(c.sessionToPage, page.sessionID)
+	}
+	if idx := slices.Index(c.pageOrder, pageID); idx >= 0 {
+		c.pageOrder = slices.Delete(c.pageOrder, idx, idx+1)
+	}
+	if c.focusedPageID == pageID {
+		c.focusedPageID = ""
+		c.sessionID = ""
+	}
+	return true
+}
+
+func (c *Client) pickReplacementLocked(closingID string) string {
+	idx := slices.Index(c.pageOrder, closingID)
+	if idx < 0 || len(c.pageOrder) <= 1 {
+		return ""
+	}
+	if idx+1 < len(c.pageOrder) {
+		return c.pageOrder[idx+1]
+	}
+	return c.pageOrder[idx-1]
+}
+
+func (c *Client) workspaceStateLocked() protocol.WorkspaceState {
+	pages := make([]protocol.PageSummary, 0, len(c.pageOrder))
+	for _, id := range c.pageOrder {
+		p, ok := c.pages[id]
+		if !ok {
+			continue
+		}
+		pages = append(pages, protocol.PageSummary{
+			PageID: p.pageID,
+			Space:  p.space,
+			Kind:   p.kind,
+			Title:  p.title,
+			URL:    p.url,
+			Width:  p.width,
+			Height: p.height,
+		})
+	}
+	return protocol.WorkspaceState{
+		FocusedPageID: c.focusedPageID,
+		Pages:         pages,
+	}
+}
+
+func (c *Client) notifyState() {
+	c.mu.Lock()
+	snap := c.workspaceStateLocked()
+	watchers := make([]chan protocol.WorkspaceState, 0, len(c.stateWatchers))
+	for _, ch := range c.stateWatchers {
+		watchers = append(watchers, ch)
+	}
+	c.mu.Unlock()
+
+	for _, ch := range watchers {
+		publishLatestState(ch, snap)
+	}
+}
+
+func (c *Client) notifyFocus(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	c.mu.Lock()
+	watchers := make([]chan string, 0, len(c.focusWatchers))
+	for _, ch := range c.focusWatchers {
+		watchers = append(watchers, ch)
+	}
+	c.mu.Unlock()
+
+	for _, ch := range watchers {
+		publishLatestString(ch, sessionID)
+	}
+}
+
+func publishLatestState(ch chan protocol.WorkspaceState, state protocol.WorkspaceState) {
+	select {
+	case ch <- state:
+		return
+	default:
+	}
+	select {
+	case <-ch:
+	default:
+	}
+	select {
+	case ch <- state:
+	default:
+	}
+}
+
+func publishLatestString(ch chan string, val string) {
+	select {
+	case ch <- val:
+		return
+	default:
+	}
+	select {
+	case <-ch:
+	default:
+	}
+	select {
+	case ch <- val:
+	default:
+	}
 }
 
 func (c *Client) subscribe(method string, handler func(cdpEvent)) func() {

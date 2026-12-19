@@ -16,11 +16,13 @@ const (
 	showCursor          = "\x1b[?25h"
 	enableKittyKeyboard = "\x1b[>31u"
 	disableKittyKey     = "\x1b[<u"
-	enableSGRMouse      = "\x1b[?1000h\x1b[?1003h\x1b[?1006h"
-	disableSGRMouse     = "\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l"
+	enableSGRMouse        = "\x1b[?1000h\x1b[?1003h\x1b[?1006h"
+	disableSGRMouse       = "\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l"
+	enableBracketedPaste  = "\x1b[?2004h"
+	disableBracketedPaste = "\x1b[?2004l"
 
-	terminalEnterSeq = enterAltScreen + hideCursor + enableKittyKeyboard + enableSGRMouse
-	terminalExitSeq  = kittyClearAll + disableSGRMouse + disableKittyKey + showCursor + exitAltScreen
+	terminalEnterSeq = enterAltScreen + hideCursor + enableKittyKeyboard + enableSGRMouse + enableBracketedPaste
+	terminalExitSeq  = kittyClearAll + disableBracketedPaste + disableSGRMouse + disableKittyKey + showCursor + exitAltScreen
 )
 
 var ErrNotImplemented = errors.New("term: not implemented")
