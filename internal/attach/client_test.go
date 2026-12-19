@@ -22,6 +22,7 @@ import (
 	"github.com/lw396/termcast-browser/internal/media"
 	"github.com/lw396/termcast-browser/internal/protocol"
 	"github.com/lw396/termcast-browser/internal/serve"
+	"github.com/lw396/termcast-browser/internal/term"
 	"github.com/lw396/termcast-browser/internal/transport"
 )
 
@@ -418,4 +419,229 @@ exec "$@"
 		t.Fatalf("WriteFile(local-ssh.sh) error = %v", err)
 	}
 	return helperPath
+}
+
+func TestAttachInteractiveInputDynamicResizeAndCtrlBackslashExit(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real Chrome + ffmpeg interactive attach test in short mode")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	page := newAttachInteractivePage(t)
+	env := newAttachTestEnv(t, ctx)
+	startBrowserDaemonForAttach(t, ctx, env.sockPath, page.url)
+
+	inR, inW := io.Pipe()
+	t.Cleanup(func() {
+		_ = inW.Close()
+		_ = inR.Close()
+	})
+	out := &syncBuffer{}
+	winSrc := newFakeWinSizeSource(term.WinSize{Cols: 80, Rows: 24, WidthPx: 480, HeightPx: 320})
+
+	client := attach.NewClient(attach.Config{
+		Host:       "local-test-host",
+		SSHBin:     env.sshHelper,
+		RemoteBin:  env.binPath,
+		SocketPath: env.sockPath,
+		Codec:      media.CodecVP8,
+		Stdin:      inR,
+		Stdout:     out,
+		WinSize:    winSrc,
+	})
+	t.Cleanup(func() { _ = client.Close() })
+
+	runDone := make(chan error, 1)
+	go func() { runDone <- client.Run(ctx) }()
+
+	page.waitFor(t, 10*time.Second, func(s attachPageState) bool {
+		return s.width == 480 && s.height == 320
+	})
+	waitForKittyFrameSize(t, out, 480, 320)
+
+	// Click button at cell (10, 4) -> px (57, 46.7), then type "hi", Ctrl+C, and Esc.
+	if _, err := io.WriteString(inW, "\x1b[<0;10;4M\x1b[<0;10;4m\x1b[104u\x1b[105u\x1b[99;5u\x1b[27u"); err != nil {
+		t.Fatalf("write input error = %v", err)
+	}
+	page.waitFor(t, 5*time.Second, func(s attachPageState) bool {
+		return s.clicks >= 1 && s.text == "hi" && s.ctrlC && s.escaped
+	})
+
+	winSrc.push(term.WinSize{Cols: 60, Rows: 20, WidthPx: 600, HeightPx: 400})
+	page.waitFor(t, 5*time.Second, func(s attachPageState) bool {
+		return s.width == 600 && s.height == 400
+	})
+	waitForKittyFrameSize(t, out, 600, 400)
+
+	if _, err := io.WriteString(inW, "\x1b[92;5u"); err != nil {
+		t.Fatalf("write Ctrl+\\ error = %v", err)
+	}
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("client.Run() after Ctrl+\\ returned %v, want nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for client.Run() to exit after Ctrl+\\")
+	}
+
+	rendered := out.String()
+	for _, want := range []string{"\x1b[?1049h", "\x1b[>31u", "\x1b[?1006h", "\x1b[?1049l", "\x1b[<u", "\x1b[?1006l"} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("terminal output missing %q", want)
+		}
+	}
+	if page.snapshot().ctrlBackslash {
+		t.Fatal("Ctrl+\\ leaked to remote page")
+	}
+}
+
+type fakeWinSizeSource struct {
+	mu  sync.Mutex
+	cur term.WinSize
+	ch  chan term.WinSize
+}
+
+func newFakeWinSizeSource(initial term.WinSize) *fakeWinSizeSource {
+	return &fakeWinSizeSource{cur: initial, ch: make(chan term.WinSize, 4)}
+}
+
+func (f *fakeWinSizeSource) Get() (term.WinSize, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.cur, nil
+}
+
+func (f *fakeWinSizeSource) Watch(ctx context.Context) (<-chan term.WinSize, error) {
+	out := make(chan term.WinSize, 4)
+	go func() {
+		defer close(out)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case ws := <-f.ch:
+				select {
+				case out <- ws:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
+	}()
+	return out, nil
+}
+
+func (f *fakeWinSizeSource) push(ws term.WinSize) {
+	f.mu.Lock()
+	f.cur = ws
+	f.mu.Unlock()
+	f.ch <- ws
+}
+
+func waitForKittyFrameSize(t *testing.T, out *syncBuffer, wantW, wantH int) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, f := range decodeAllKittyFrames(out.String()) {
+			if f.width == wantW && f.height == wantH {
+				return
+			}
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for Kitty frame %dx%d", wantW, wantH)
+}
+
+type attachPageState struct {
+	clicks        int
+	text          string
+	ctrlC         bool
+	escaped       bool
+	ctrlBackslash bool
+	width         int
+	height        int
+}
+
+type attachInteractivePage struct {
+	url string
+	mu  sync.Mutex
+	cur attachPageState
+}
+
+func newAttachInteractivePage(t *testing.T) *attachInteractivePage {
+	t.Helper()
+	page := &attachInteractivePage{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/report" {
+			q := r.URL.Query()
+			page.mu.Lock()
+			page.cur.clicks, _ = strconv.Atoi(q.Get("clicks"))
+			page.cur.text = q.Get("text")
+			page.cur.ctrlC = q.Get("ctrlc") == "1"
+			page.cur.escaped = q.Get("esc") == "1"
+			page.cur.ctrlBackslash = q.Get("ctrlbs") == "1"
+			page.cur.width, _ = strconv.Atoi(q.Get("w"))
+			page.cur.height, _ = strconv.Atoi(q.Get("h"))
+			page.mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<!doctype html>
+<html>
+<body style="margin:0;background:#1080c0;">
+<button id="btn" style="position:fixed;left:0;top:0;width:240px;height:140px;">Click</button>
+<input id="box" style="position:fixed;left:0;top:160px;width:240px;height:40px;" />
+<script>
+let clicks = 0, ctrlc = 0, esc = 0, ctrlbs = 0;
+const box = document.getElementById('box');
+function report() {
+  const p = new URLSearchParams({
+    clicks: String(clicks),
+    text: box.value,
+    ctrlc: String(ctrlc),
+    esc: String(esc),
+    ctrlbs: String(ctrlbs),
+    w: String(window.innerWidth),
+    h: String(window.innerHeight),
+  });
+  fetch('/report?' + p.toString());
+}
+document.getElementById('btn').addEventListener('click', () => { clicks++; box.focus(); report(); });
+box.addEventListener('input', report);
+window.addEventListener('keydown', (e) => {
+  if (e.ctrlKey && e.key.toLowerCase() === 'c') { ctrlc = 1; report(); }
+  if (e.key === 'Escape') { esc = 1; report(); }
+  if (e.ctrlKey && e.key === '\\') { ctrlbs = 1; report(); }
+});
+window.addEventListener('resize', report);
+window.addEventListener('load', report);
+</script>
+</body>
+</html>`))
+	}))
+	t.Cleanup(srv.Close)
+	page.url = srv.URL
+	return page
+}
+
+func (p *attachInteractivePage) snapshot() attachPageState {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.cur
+}
+
+func (p *attachInteractivePage) waitFor(t *testing.T, timeout time.Duration, pred func(attachPageState) bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if pred(p.snapshot()) {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for attach page state, last = %+v", p.snapshot())
 }

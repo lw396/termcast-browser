@@ -1,6 +1,7 @@
 package attach
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/lw396/termcast-browser/internal/media"
 	"github.com/lw396/termcast-browser/internal/protocol"
@@ -17,7 +19,33 @@ import (
 	"github.com/lw396/termcast-browser/internal/transport"
 )
 
+const (
+	fallbackCellWidthPx  = 10
+	fallbackCellHeightPx = 20
+)
+
 var ErrNotImplemented = errors.New("attach: not implemented")
+
+type WinSizeSource interface {
+	Get() (term.WinSize, error)
+	Watch(ctx context.Context) (<-chan term.WinSize, error)
+}
+
+type fdProvider interface {
+	Fd() uintptr
+}
+
+type ttyWinSizeSource struct {
+	fd uintptr
+}
+
+func (s ttyWinSizeSource) Get() (term.WinSize, error) {
+	return term.GetWinSize(s.fd)
+}
+
+func (s ttyWinSizeSource) Watch(ctx context.Context) (<-chan term.WinSize, error) {
+	return term.WatchResize(ctx, s.fd)
+}
 
 type Config struct {
 	Host       string
@@ -29,6 +57,7 @@ type Config struct {
 	FFmpegBin  string
 	Stdin      io.Reader
 	Stdout     io.Writer
+	WinSize    WinSizeSource
 }
 
 type Client struct {
@@ -88,6 +117,7 @@ func (c *Client) Session() transport.Session {
 }
 
 func (c *Client) Run(ctx context.Context) error {
+	winSrc, initialWS := c.prepareInitialViewport()
 	if c.Session() == nil {
 		if _, err := c.Connect(ctx); err != nil {
 			if ctx.Err() != nil {
@@ -97,24 +127,37 @@ func (c *Client) Run(ctx context.Context) error {
 		}
 	}
 
-	codec := media.Codec(cmp.Or(c.negotiatedCodec(), string(c.cfg.Codec)))
-	dec, err := media.NewFFmpegDecoder(media.DecoderConfig{
-		Codec:     codec,
-		FFmpegBin: c.cfg.FFmpegBin,
-	})
+	out := c.cfg.Stdout
+	if out == nil {
+		out = os.Stdout
+	}
+	terminal, err := term.Open(c.cfg.Stdin, out)
+	if err != nil {
+		return err
+	}
+	defer terminal.Close()
+
+	dec, err := c.newDecoder()
 	if err != nil {
 		return err
 	}
 	defer dec.Close()
 
-	out := c.cfg.Stdout
-	if out == nil {
-		out = os.Stdout
-	}
-	renderer := term.NewRenderer(out)
+	renderer := initRenderer(out)
 	defer renderer.Close()
 
-	return runViewerLoop(ctx, c.Session(), dec, renderer)
+	parser := term.NewInputParser()
+	parser.SetWinSize(initialWS)
+
+	rt := &viewerRuntime{
+		sess:     c.Session(),
+		dec:      dec,
+		renderer: renderer,
+		parser:   parser,
+		in:       c.cfg.Stdin,
+		winSrc:   winSrc,
+	}
+	return rt.run(ctx)
 }
 
 func (c *Client) Close() error {
@@ -132,6 +175,66 @@ func (c *Client) Close() error {
 		return pipe.Close()
 	}
 	return nil
+}
+
+func (c *Client) newDecoder() (media.Decoder, error) {
+	codec := media.Codec(cmp.Or(c.negotiatedCodec(), string(c.cfg.Codec)))
+	return media.NewFFmpegDecoder(media.DecoderConfig{
+		Codec:     codec,
+		FFmpegBin: c.cfg.FFmpegBin,
+	})
+}
+
+func initRenderer(out io.Writer) *term.Renderer {
+	return term.NewRenderer(out)
+}
+
+func (c *Client) prepareInitialViewport() (WinSizeSource, term.WinSize) {
+	winSrc := c.resolveWinSizeSource()
+	if winSrc == nil {
+		return nil, term.WinSize{}
+	}
+	ws, err := winSrc.Get()
+	if err != nil {
+		return winSrc, term.WinSize{}
+	}
+	if c.cfg.Viewport.Width <= 0 || c.cfg.Viewport.Height <= 0 {
+		c.cfg.Viewport = viewportFromWinSize(ws)
+	}
+	return winSrc, ws
+}
+
+func (c *Client) resolveWinSizeSource() WinSizeSource {
+	if c.cfg.WinSize != nil {
+		return c.cfg.WinSize
+	}
+	fp, ok := c.cfg.Stdin.(fdProvider)
+	if !ok {
+		return nil
+	}
+	fd := fp.Fd()
+	if _, err := term.GetWinSize(fd); err != nil {
+		return nil
+	}
+	return ttyWinSizeSource{fd: fd}
+}
+
+func viewportFromWinSize(ws term.WinSize) protocol.Viewport {
+	if ws.WidthPx > 0 && ws.HeightPx > 0 {
+		return protocol.Viewport{
+			Width:             ws.WidthPx,
+			Height:            ws.HeightPx,
+			DeviceScaleFactor: 1,
+		}
+	}
+	if ws.Cols > 0 && ws.Rows > 0 {
+		return protocol.Viewport{
+			Width:             ws.Cols * fallbackCellWidthPx,
+			Height:            ws.Rows * fallbackCellHeightPx,
+			DeviceScaleFactor: 1,
+		}
+	}
+	return protocol.Viewport{}
 }
 
 func (c *Client) negotiatedCodec() string {
@@ -165,32 +268,45 @@ func (c *Client) performHandshake(ctx context.Context, pipe *ssh.Pipe) (protocol
 	return hello, nil
 }
 
-func runViewerLoop(ctx context.Context, sess transport.Session, dec media.Decoder, renderer *term.Renderer) error {
+type viewerRuntime struct {
+	sess          transport.Session
+	dec           media.Decoder
+	renderer      *term.Renderer
+	parser        *term.InputParser
+	in            io.Reader
+	winSrc        WinSizeSource
+	exitRequested atomic.Bool
+}
+
+func (v *viewerRuntime) run(ctx context.Context) error {
 	loopCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	videoErrCh := make(chan error, 1)
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		err := renderVideoStream(loopCtx, sess, dec, renderer)
+		err := renderVideoStream(loopCtx, v.sess, v.dec, v.renderer)
 		videoErrCh <- err
 		if err != nil {
 			cancel()
 		}
 	})
 
-	var ctrlErr error
-	for {
-		if _, err := sess.RecvControl(loopCtx); err != nil {
-			ctrlErr = err
-			break
-		}
+	if v.winSrc != nil {
+		wg.Go(func() { v.watchResize(loopCtx) })
+	}
+	if v.in != nil {
+		wg.Go(func() { v.pumpInput(loopCtx, cancel) })
 	}
 
+	ctrlErr := v.drainControl(loopCtx)
 	cancel()
-	_ = sess.Close()
+	_ = v.sess.Close()
 	wg.Wait()
 
+	if v.exitRequested.Load() {
+		return nil
+	}
 	if videoErr := <-videoErrCh; videoErr != nil && !isExpectedClose(ctx, videoErr) {
 		return videoErr
 	}
@@ -198,6 +314,111 @@ func runViewerLoop(ctx context.Context, sess transport.Session, dec media.Decode
 		return nil
 	}
 	return ctrlErr
+}
+
+func (v *viewerRuntime) drainControl(ctx context.Context) error {
+	for {
+		if _, err := v.sess.RecvControl(ctx); err != nil {
+			return err
+		}
+	}
+}
+
+func (v *viewerRuntime) watchResize(ctx context.Context) {
+	ch, err := v.winSrc.Watch(ctx)
+	if err != nil {
+		return
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ws, ok := <-ch:
+			if !ok {
+				return
+			}
+			v.parser.SetWinSize(ws)
+			vp := viewportFromWinSize(ws)
+			if vp.Width <= 0 || vp.Height <= 0 {
+				continue
+			}
+			_ = v.sess.SendControl(ctx, protocol.ControlMessage{
+				Type: protocol.MessageTypeResize,
+				Resize: &protocol.ResizeEvent{
+					Width:             vp.Width,
+					Height:            vp.Height,
+					DeviceScaleFactor: vp.DeviceScaleFactor,
+				},
+			})
+		}
+	}
+}
+
+func (v *viewerRuntime) pumpInput(ctx context.Context, cancel context.CancelFunc) {
+	chunks := startInputReader(ctx, v.in)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case chunk, ok := <-chunks:
+			if !ok {
+				return
+			}
+			if len(chunk.data) > 0 && v.handleInputBytes(ctx, chunk.data, cancel) {
+				return
+			}
+			if chunk.err != nil {
+				return
+			}
+		}
+	}
+}
+
+func (v *viewerRuntime) handleInputBytes(ctx context.Context, data []byte, cancel context.CancelFunc) bool {
+	msgs, err := v.parser.Feed(data)
+	for _, msg := range msgs {
+		if sendErr := v.sess.SendControl(ctx, msg); sendErr != nil {
+			return true
+		}
+	}
+	if errors.Is(err, term.ErrExitRequested) {
+		v.exitRequested.Store(true)
+		cancel()
+		_ = v.sess.Close()
+		return true
+	}
+	return false
+}
+
+type inputChunk struct {
+	data []byte
+	err  error
+}
+
+func startInputReader(ctx context.Context, r io.Reader) <-chan inputChunk {
+	ch := make(chan inputChunk, 1)
+	go func() {
+		defer close(ch)
+		buf := make([]byte, 4096)
+		for {
+			n, err := r.Read(buf)
+			if n > 0 {
+				select {
+				case ch <- inputChunk{data: bytes.Clone(buf[:n])}:
+				case <-ctx.Done():
+					return
+				}
+			}
+			if err != nil {
+				select {
+				case ch <- inputChunk{err: err}:
+				case <-ctx.Done():
+				}
+				return
+			}
+		}
+	}()
+	return ch
 }
 
 func renderVideoStream(ctx context.Context, sess transport.Session, dec media.Decoder, renderer *term.Renderer) error {
