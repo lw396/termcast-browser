@@ -13,6 +13,7 @@ For full requirements, module layout, and architecture conventions, read `docs/s
 - **Function signatures**: Keep parameters to at most 3 (excluding `context.Context`) and return values to at most 2; wrap additional inputs or outputs in a struct.
 - **Function length**: Keep each function within ~50 lines; split longer logic into cohesive helper functions.
 - **Self-documenting code**: Rely on clear variable and function names instead of comments; add a comment only when necessary to explain non-obvious intent or constraints.
+- **Test file pairing**: Pair each Go source file `foo.go` with a same-directory `foo_test.go`, and keep a matching `foo.go` for every `*_test.go` file.
 
 ## Agent skills
 
@@ -27,3 +28,7 @@ Uses the five default canonical triage labels (`needs-triage`, `needs-info`, `re
 ### Domain docs
 
 Single-context layout (`GLOSSARY.md` and `docs/adr/` at the repo root). See `docs/agents/domain.md`.
+
+### E2E testing
+
+When creating new issues that touch cross-process flows, terminal protocols, Chrome/CDP/Workspace isolation, media pipelines, or multiplexer plugins—or when implementing E2E tests—read `docs/agents/e2e-testing.md` and attach its applicable E2E acceptance criteria to the issue.

@@ -15,7 +15,7 @@ func main() {
 	defer stop()
 
 	if err := cli.Run(ctx, os.Args); err != nil {
-		fmt.Fprintf(os.Stderr, "termcast-browser: %v\n", err)
+		_, _ = fmt.Fprintf(os.Stderr, "termcast-browser: %v\n", err)
 		os.Exit(1)
 	}
 }
