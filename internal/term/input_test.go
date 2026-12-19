@@ -8,67 +8,27 @@ import (
 	"github.com/lw396/termcast-browser/internal/term"
 )
 
-func TestInputParserSGRMouseEvents(t *testing.T) {
-	tests := []struct {
-		name string
-		raw  string
-		want protocol.MouseEvent
-	}{
-		{
-			name: "left down",
-			raw:  "\x1b[<0;15;8M",
-			want: protocol.MouseEvent{Action: protocol.MouseDown, Button: protocol.MouseButtonLeft, X: 15, Y: 8},
-		},
-		{
-			name: "left up",
-			raw:  "\x1b[<0;15;8m",
-			want: protocol.MouseEvent{Action: protocol.MouseUp, Button: protocol.MouseButtonLeft, X: 15, Y: 8},
-		},
-		{
-			name: "middle down with ctrl+shift",
-			raw:  "\x1b[<21;4;9M",
-			want: protocol.MouseEvent{
-				Action:    protocol.MouseDown,
-				Button:    protocol.MouseButtonMiddle,
-				X:         4,
-				Y:         9,
-				Modifiers: protocol.ModShift | protocol.ModCtrl,
-			},
-		},
-		{
-			name: "right down with alt",
-			raw:  "\x1b[<10;20;12M",
-			want: protocol.MouseEvent{
-				Action:    protocol.MouseDown,
-				Button:    protocol.MouseButtonRight,
-				X:         20,
-				Y:         12,
-				Modifiers: protocol.ModAlt,
-			},
-		},
-		{
-			name: "hover move",
-			raw:  "\x1b[<35;11;22M",
-			want: protocol.MouseEvent{Action: protocol.MouseMove, Button: protocol.MouseButtonNone, X: 11, Y: 22},
-		},
-		{
-			name: "left drag",
-			raw:  "\x1b[<32;12;23M",
-			want: protocol.MouseEvent{Action: protocol.MouseMove, Button: protocol.MouseButtonLeft, X: 12, Y: 23},
-		},
-		{
-			name: "wheel up",
-			raw:  "\x1b[<64;30;10M",
-			want: protocol.MouseEvent{Action: protocol.MouseWheel, Button: protocol.MouseButtonNone, X: 30, Y: 10, DeltaY: -120},
-		},
-		{
-			name: "wheel down",
-			raw:  "\x1b[<65;30;10M",
-			want: protocol.MouseEvent{Action: protocol.MouseWheel, Button: protocol.MouseButtonNone, X: 30, Y: 10, DeltaY: 120},
-		},
-	}
+var sgrMouseCases = []struct {
+	name string
+	raw  string
+	want protocol.MouseEvent
+}{
+	{name: "left down", raw: "\x1b[<0;15;8M", want: protocol.MouseEvent{Action: protocol.MouseDown, Button: protocol.MouseButtonLeft, X: 15, Y: 8}},
+	{name: "left up", raw: "\x1b[<0;15;8m", want: protocol.MouseEvent{Action: protocol.MouseUp, Button: protocol.MouseButtonLeft, X: 15, Y: 8}},
+	{name: "middle down with ctrl+shift", raw: "\x1b[<21;4;9M", want: protocol.MouseEvent{
+		Action: protocol.MouseDown, Button: protocol.MouseButtonMiddle, X: 4, Y: 9, Modifiers: protocol.ModShift | protocol.ModCtrl,
+	}},
+	{name: "right down with alt", raw: "\x1b[<10;20;12M", want: protocol.MouseEvent{
+		Action: protocol.MouseDown, Button: protocol.MouseButtonRight, X: 20, Y: 12, Modifiers: protocol.ModAlt,
+	}},
+	{name: "hover move", raw: "\x1b[<35;11;22M", want: protocol.MouseEvent{Action: protocol.MouseMove, Button: protocol.MouseButtonNone, X: 11, Y: 22}},
+	{name: "left drag", raw: "\x1b[<32;12;23M", want: protocol.MouseEvent{Action: protocol.MouseMove, Button: protocol.MouseButtonLeft, X: 12, Y: 23}},
+	{name: "wheel up", raw: "\x1b[<64;30;10M", want: protocol.MouseEvent{Action: protocol.MouseWheel, Button: protocol.MouseButtonNone, X: 30, Y: 10, DeltaY: -120}},
+	{name: "wheel down", raw: "\x1b[<65;30;10M", want: protocol.MouseEvent{Action: protocol.MouseWheel, Button: protocol.MouseButtonNone, X: 30, Y: 10, DeltaY: 120}},
+}
 
-	for _, tc := range tests {
+func TestInputParserSGRMouseEvents(t *testing.T) {
+	for _, tc := range sgrMouseCases {
 		t.Run(tc.name, func(t *testing.T) {
 			p := term.NewInputParser()
 			msgs, err := p.Feed([]byte(tc.raw))
@@ -101,65 +61,42 @@ func TestInputParserSGRMouseScalesCellsToPixelsUsingWinSize(t *testing.T) {
 	}
 }
 
-func TestInputParserKittyKeyboardProtocol(t *testing.T) {
-	tests := []struct {
-		name string
-		raw  string
-		want protocol.KeyEvent
-	}{
-		{
-			name: "plain key down",
-			raw:  "\x1b[97u",
-			want: protocol.KeyEvent{Action: protocol.KeyDown, Key: "a", Code: "KeyA", Text: "a"},
-		},
-		{
-			name: "key repeat",
-			raw:  "\x1b[97;1:2u",
-			want: protocol.KeyEvent{Action: protocol.KeyRepeat, Key: "a", Code: "KeyA", Text: "a"},
-		},
-		{
-			name: "key release",
-			raw:  "\x1b[97;1:3u",
-			want: protocol.KeyEvent{Action: protocol.KeyUp, Key: "a", Code: "KeyA"},
-		},
-		{
-			name: "shifted alternate key",
-			raw:  "\x1b[97:65;2u",
-			want: protocol.KeyEvent{Action: protocol.KeyDown, Key: "A", Code: "KeyA", Text: "A", Modifiers: protocol.ModShift},
-		},
-		{
-			name: "explicit text codepoints",
-			raw:  "\x1b[97;2;65u",
-			want: protocol.KeyEvent{Action: protocol.KeyDown, Key: "A", Code: "KeyA", Text: "A", Modifiers: protocol.ModShift},
-		},
-		{
-			name: "ctrl+c forwarded to remote page",
-			raw:  "\x1b[99;5u",
-			want: protocol.KeyEvent{Action: protocol.KeyDown, Key: "c", Code: "KeyC", Modifiers: protocol.ModCtrl},
-		},
-		{
-			name: "escape forwarded to remote page",
-			raw:  "\x1b[27u",
-			want: protocol.KeyEvent{Action: protocol.KeyDown, Key: "Escape", Code: "Escape"},
-		},
-		{
-			name: "enter with carriage return text",
-			raw:  "\x1b[13u",
-			want: protocol.KeyEvent{Action: protocol.KeyDown, Key: "Enter", Code: "Enter", Text: "\r"},
-		},
-		{
-			name: "arrow left with ctrl",
-			raw:  "\x1b[1;5D",
-			want: protocol.KeyEvent{Action: protocol.KeyDown, Key: "ArrowLeft", Code: "ArrowLeft", Modifiers: protocol.ModCtrl},
-		},
-		{
-			name: "delete key release",
-			raw:  "\x1b[3;1:3~",
-			want: protocol.KeyEvent{Action: protocol.KeyUp, Key: "Delete", Code: "Delete"},
-		},
-	}
+func TestInputParserSGRMouseUsesFallbackCellSizeWhenPixelSizeOmitted(t *testing.T) {
+	p := term.NewInputParser()
+	p.SetWinSize(term.WinSize{Cols: 80, Rows: 24})
+	p.SetTopBarRows(term.TopBarRows)
 
-	for _, tc := range tests {
+	msgs, err := p.Feed([]byte("\x1b[<0;15;5M"))
+	if err != nil {
+		t.Fatalf("Feed() error = %v", err)
+	}
+	if len(msgs) != 1 || msgs[0].Mouse == nil {
+		t.Fatalf("msgs = %+v, want 1 mouse message", msgs)
+	}
+	if msgs[0].Mouse.X != 145 || msgs[0].Mouse.Y != 50 {
+		t.Fatalf("fallback pixel coords = (%v, %v), want (145, 50)", msgs[0].Mouse.X, msgs[0].Mouse.Y)
+	}
+}
+
+var kittyKeyCases = []struct {
+	name string
+	raw  string
+	want protocol.KeyEvent
+}{
+	{name: "plain key down", raw: "\x1b[97u", want: protocol.KeyEvent{Action: protocol.KeyDown, Key: "a", Code: "KeyA", Text: "a"}},
+	{name: "key repeat", raw: "\x1b[97;1:2u", want: protocol.KeyEvent{Action: protocol.KeyRepeat, Key: "a", Code: "KeyA", Text: "a"}},
+	{name: "key release", raw: "\x1b[97;1:3u", want: protocol.KeyEvent{Action: protocol.KeyUp, Key: "a", Code: "KeyA"}},
+	{name: "shifted alternate key", raw: "\x1b[97:65;2u", want: protocol.KeyEvent{Action: protocol.KeyDown, Key: "A", Code: "KeyA", Text: "A", Modifiers: protocol.ModShift}},
+	{name: "explicit text codepoints", raw: "\x1b[97;2;65u", want: protocol.KeyEvent{Action: protocol.KeyDown, Key: "A", Code: "KeyA", Text: "A", Modifiers: protocol.ModShift}},
+	{name: "ctrl+c forwarded to remote page", raw: "\x1b[99;5u", want: protocol.KeyEvent{Action: protocol.KeyDown, Key: "c", Code: "KeyC", Modifiers: protocol.ModCtrl}},
+	{name: "escape forwarded to remote page", raw: "\x1b[27u", want: protocol.KeyEvent{Action: protocol.KeyDown, Key: "Escape", Code: "Escape"}},
+	{name: "enter with carriage return text", raw: "\x1b[13u", want: protocol.KeyEvent{Action: protocol.KeyDown, Key: "Enter", Code: "Enter", Text: "\r"}},
+	{name: "arrow left with ctrl", raw: "\x1b[1;5D", want: protocol.KeyEvent{Action: protocol.KeyDown, Key: "ArrowLeft", Code: "ArrowLeft", Modifiers: protocol.ModCtrl}},
+	{name: "delete key release", raw: "\x1b[3;1:3~", want: protocol.KeyEvent{Action: protocol.KeyUp, Key: "Delete", Code: "Delete"}},
+}
+
+func TestInputParserKittyKeyboardProtocol(t *testing.T) {
+	for _, tc := range kittyKeyCases {
 		t.Run(tc.name, func(t *testing.T) {
 			p := term.NewInputParser()
 			msgs, err := p.Feed([]byte(tc.raw))

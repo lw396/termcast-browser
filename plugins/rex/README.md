@@ -67,16 +67,6 @@ You can also pass an explicit host override from `rex do`:
 rex do termcast_browser_open host=alice@devbox
 ```
 
-### Standalone CLI Helper
-
-When invoking from a shell script or outside a Lua action (inside a Rex pane where `REX_BLOCK` or `TERM_PROGRAM=rex` is set):
-
-```sh
-/path/to/termcast-browser/plugins/rex/termcast-browser-rex
-/path/to/termcast-browser/plugins/rex/termcast-browser-rex --ratio 45 -- --codec vp8
-/path/to/termcast-browser/plugins/rex/termcast-browser-rex --host alice@devbox
-```
-
 ## How SSH Host Detection Works
 
 Because `rex block call process` intentionally omits process `argv[1:]` to protect secrets, the plugin inspects the active pane's process tree (`foreground`, `ancestors`, `child`) to find the `ssh` process PID, then reads its full argument vector from `/proc/<pid>/cmdline` on Linux (falling back to `ps -o args= -p <pid>` on macOS/POSIX) and parses standard OpenSSH flags (`-p`, `-i`, `-l`, `-L`, `-R`, `-D`, `-J`, `-o`, bundled flags, and `--`).

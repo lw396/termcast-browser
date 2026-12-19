@@ -50,47 +50,43 @@ func TestTopBarHitTestingRow1AndRow2(t *testing.T) {
 		t.Fatalf("Render() error = %v", err)
 	}
 
-	var foundSelect1, foundClose1, foundSelect2, foundClose2, foundNew bool
-	for col := 1; col <= 80; col++ {
+	assertRow1HitRegions(t, bar, 80)
+	row2Checks := []struct {
+		col, row int
+		want     term.TopBarActionKind
+	}{
+		{2, 2, term.TopBarActionBack},
+		{6, 2, term.TopBarActionForward},
+		{10, 2, term.TopBarActionReload},
+		{25, 2, term.TopBarActionFocusAddress},
+		{25, 3, term.TopBarActionNone},
+	}
+	for _, tc := range row2Checks {
+		if got := bar.HitTest(tc.col, tc.row); got.Kind != tc.want {
+			t.Fatalf("HitTest(%d, %d) = %+v, want %v", tc.col, tc.row, got, tc.want)
+		}
+	}
+}
+
+func assertRow1HitRegions(t *testing.T, bar *term.TopBar, cols int) {
+	t.Helper()
+	var sel1, close1, sel2, close2, newTab bool
+	for col := 1; col <= cols; col++ {
 		act := bar.HitTest(col, 1)
 		switch act.Kind {
 		case term.TopBarActionSelectTab:
-			if act.PageID == "p1" {
-				foundSelect1 = true
-			}
-			if act.PageID == "p2" {
-				foundSelect2 = true
-			}
+			sel1 = sel1 || act.PageID == "p1"
+			sel2 = sel2 || act.PageID == "p2"
 		case term.TopBarActionCloseTab:
-			if act.PageID == "p1" {
-				foundClose1 = true
-			}
-			if act.PageID == "p2" {
-				foundClose2 = true
-			}
+			close1 = close1 || act.PageID == "p1"
+			close2 = close2 || act.PageID == "p2"
 		case term.TopBarActionNewTab:
-			foundNew = true
+			newTab = true
 		}
 	}
-	if !foundSelect1 || !foundClose1 || !foundSelect2 || !foundClose2 || !foundNew {
+	if !sel1 || !close1 || !sel2 || !close2 || !newTab {
 		t.Fatalf("row 1 hit regions incomplete: sel1=%v close1=%v sel2=%v close2=%v new=%v",
-			foundSelect1, foundClose1, foundSelect2, foundClose2, foundNew)
-	}
-
-	if got := bar.HitTest(2, 2); got.Kind != term.TopBarActionBack {
-		t.Fatalf("HitTest(2, 2) = %+v, want Back", got)
-	}
-	if got := bar.HitTest(6, 2); got.Kind != term.TopBarActionForward {
-		t.Fatalf("HitTest(6, 2) = %+v, want Forward", got)
-	}
-	if got := bar.HitTest(10, 2); got.Kind != term.TopBarActionReload {
-		t.Fatalf("HitTest(10, 2) = %+v, want Reload", got)
-	}
-	if got := bar.HitTest(25, 2); got.Kind != term.TopBarActionFocusAddress {
-		t.Fatalf("HitTest(25, 2) = %+v, want FocusAddress", got)
-	}
-	if got := bar.HitTest(25, 3); got.Kind != term.TopBarActionNone {
-		t.Fatalf("HitTest(25, 3) = %+v, want None for canvas row", got)
+			sel1, close1, sel2, close2, newTab)
 	}
 }
 
@@ -134,35 +130,8 @@ func TestTopBarAddressBarEditingCJKAndSubmitCancel(t *testing.T) {
 	if bar.Focus() != term.FocusAddressBar {
 		t.Fatalf("Focus() = %v, want FocusAddressBar", bar.Focus())
 	}
+	exerciseCJKEditing(t, bar)
 
-	// First typed character replaces selected-all initial URL.
-	res := bar.HandleAddressKey(protocol.KeyEvent{Action: protocol.KeyDown, Key: "e", Text: "e"})
-	if !res.Changed || res.Submitted || res.Canceled {
-		t.Fatalf("first char result = %+v", res)
-	}
-	// KeyUp must be ignored.
-	upRes := bar.HandleAddressKey(protocol.KeyEvent{Action: protocol.KeyUp, Key: "e"})
-	if upRes.Changed || upRes.Submitted || upRes.Canceled {
-		t.Fatalf("KeyUp result = %+v, want no-op", upRes)
-	}
-
-	bar.InsertText("xample.com/中文")
-	if got := bar.EditText(); got != "example.com/中文" {
-		t.Fatalf("EditText() = %q, want %q", got, "example.com/中文")
-	}
-
-	// Move left past "文", insert "测", then backspace "测".
-	bar.HandleAddressKey(protocol.KeyEvent{Action: protocol.KeyDown, Key: "ArrowLeft"})
-	bar.InsertText("测")
-	if got := bar.EditText(); got != "example.com/中测文" {
-		t.Fatalf("EditText() after mid-insert = %q, want %q", got, "example.com/中测文")
-	}
-	bar.HandleAddressKey(protocol.KeyEvent{Action: protocol.KeyDown, Key: "Backspace"})
-	if got := bar.EditText(); got != "example.com/中文" {
-		t.Fatalf("EditText() after Backspace = %q, want %q", got, "example.com/中文")
-	}
-
-	// Render while focused shows cursor on row 2.
 	out.Reset()
 	if err := bar.Render(80); err != nil {
 		t.Fatalf("Render(FocusAddressBar) error = %v", err)
@@ -175,16 +144,34 @@ func TestTopBarAddressBarEditingCJKAndSubmitCancel(t *testing.T) {
 	if !submit.Submitted || submit.SubmitURL != "https://example.com/中文" {
 		t.Fatalf("Enter result = %+v, want Submitted https://example.com/中文", submit)
 	}
-
-	// Re-enter focus, edit, then cancel with Escape.
 	bar.SetFocus(term.FocusAddressBar)
 	bar.InsertText("discard-me")
 	cancel := bar.HandleAddressKey(protocol.KeyEvent{Action: protocol.KeyDown, Key: "Escape"})
-	if !cancel.Canceled || cancel.Submitted {
-		t.Fatalf("Escape result = %+v, want Canceled", cancel)
+	if !cancel.Canceled || cancel.Submitted || bar.EditText() != "http://127.0.0.1:8080/start" {
+		t.Fatalf("Escape result = %+v edit=%q", cancel, bar.EditText())
 	}
-	if got := bar.EditText(); got != "http://127.0.0.1:8080/start" {
-		t.Fatalf("EditText() after Escape = %q, want restored URL", got)
+}
+
+func exerciseCJKEditing(t *testing.T, bar *term.TopBar) {
+	t.Helper()
+	if res := bar.HandleAddressKey(protocol.KeyEvent{Action: protocol.KeyDown, Key: "e", Text: "e"}); !res.Changed || res.Submitted || res.Canceled {
+		t.Fatalf("first char result = %+v", res)
+	}
+	if upRes := bar.HandleAddressKey(protocol.KeyEvent{Action: protocol.KeyUp, Key: "e"}); upRes.Changed || upRes.Submitted || upRes.Canceled {
+		t.Fatalf("KeyUp result = %+v, want no-op", upRes)
+	}
+	bar.InsertText("xample.com/中文")
+	if got := bar.EditText(); got != "example.com/中文" {
+		t.Fatalf("EditText() = %q, want %q", got, "example.com/中文")
+	}
+	bar.HandleAddressKey(protocol.KeyEvent{Action: protocol.KeyDown, Key: "ArrowLeft"})
+	bar.InsertText("测")
+	if got := bar.EditText(); got != "example.com/中测文" {
+		t.Fatalf("EditText() after mid-insert = %q, want %q", got, "example.com/中测文")
+	}
+	bar.HandleAddressKey(protocol.KeyEvent{Action: protocol.KeyDown, Key: "Backspace"})
+	if got := bar.EditText(); got != "example.com/中文" {
+		t.Fatalf("EditText() after Backspace = %q, want %q", got, "example.com/中文")
 	}
 }
 

@@ -5,6 +5,7 @@ package e2e
 import (
 	"context"
 	"fmt"
+	"image"
 	"strings"
 	"syscall"
 	"testing"
@@ -19,18 +20,7 @@ func TestE2EInteractionResizeAndSafeExitOverPTY(t *testing.T) {
 
 	page := NewInteractionPage(t)
 	h := NewHarness(t, testBinaryPath)
-
-	serveCmd, err := h.StartServe("--initial-url", page.URL, "--codec", "vp8")
-	if err != nil {
-		t.Fatalf("StartServe() error = %v", err)
-	}
-	t.Cleanup(func() {
-		h.StopDaemon()
-		_ = serveCmd.Wait()
-	})
-	if err := h.WaitForSocket(ctx, 15*time.Second); err != nil {
-		t.Fatalf("WaitForSocket() error = %v", err)
-	}
+	startHarnessServe(t, ctx, h, "--initial-url", page.URL, "--codec", "vp8")
 	daemonPID := waitForDaemonPID(t, h)
 
 	viewer, err := h.StartAttach(ctx, pty.Winsize{Cols: 80, Rows: 24, X: 800, Y: 480}, "--codec", "vp8")
@@ -40,12 +30,9 @@ func TestE2EInteractionResizeAndSafeExitOverPTY(t *testing.T) {
 	defer viewer.Close()
 
 	waitForRawMode(t, viewer)
-	page.WaitFor(t, 10*time.Second, func(s InteractionState) bool {
-		return s.InnerWidth == 800 && s.InnerHeight == 440
-	})
-	waitForKittyDimensions(t, viewer, 800, 440)
+	page.WaitFor(t, 10*time.Second, func(s InteractionState) bool { return s.InnerWidth == 800 && s.InnerHeight == 440 })
+	waitForKittyDimensions(t, viewer, image.Pt(800, 440))
 
-	// Click button via SGR Mouse, then type "hi", Ctrl+C, and Escape via Kitty Keyboard.
 	if _, err := viewer.Write([]byte("\x1b[<0;12;5M\x1b[<0;12;5m\x1b[104u\x1b[105u\x1b[99;5u\x1b[27u")); err != nil {
 		t.Fatalf("Write(input) error = %v", err)
 	}
@@ -56,46 +43,67 @@ func TestE2EInteractionResizeAndSafeExitOverPTY(t *testing.T) {
 	if err := viewer.Resize(pty.Winsize{Cols: 60, Rows: 20, X: 600, Y: 400}); err != nil {
 		t.Fatalf("Resize() error = %v", err)
 	}
-	page.WaitFor(t, 5*time.Second, func(s InteractionState) bool {
-		return s.InnerWidth == 600 && s.InnerHeight == 360
-	})
-	waitForKittyDimensions(t, viewer, 600, 360)
+	page.WaitFor(t, 5*time.Second, func(s InteractionState) bool { return s.InnerWidth == 600 && s.InnerHeight == 360 })
+	waitForKittyDimensions(t, viewer, image.Pt(600, 360))
 
-	if _, err := viewer.Write([]byte("\x1b[92;5u")); err != nil {
+	verifyCtrlBackslashExitAndDaemonSurvival(t, ctx, safeExitCheck{
+		h: h, viewer: viewer, page: page, daemonPID: daemonPID,
+	})
+}
+
+type safeExitCheck struct {
+	h         *Harness
+	viewer    *PTYProcess
+	page      *InteractionPage
+	daemonPID int
+}
+
+func startHarnessServe(t *testing.T, ctx context.Context, h *Harness, args ...string) {
+	t.Helper()
+	serveCmd, err := h.StartServe(args...)
+	if err != nil {
+		t.Fatalf("StartServe() error = %v", err)
+	}
+	t.Cleanup(func() {
+		h.StopDaemon()
+		_ = serveCmd.Wait()
+	})
+	if err := h.WaitForSocket(ctx, 15*time.Second); err != nil {
+		t.Fatalf("WaitForSocket() error = %v", err)
+	}
+}
+
+func verifyCtrlBackslashExitAndDaemonSurvival(t *testing.T, ctx context.Context, chk safeExitCheck) {
+	t.Helper()
+	if _, err := chk.viewer.Write([]byte("\x1b[92;5u")); err != nil {
 		t.Fatalf("Write(Ctrl+\\) error = %v", err)
 	}
-
 	waitCtx, waitCancel := context.WithTimeout(ctx, 5*time.Second)
 	defer waitCancel()
-	if err := viewer.Wait(waitCtx); err != nil {
-		t.Fatalf("viewer exit after Ctrl+\\ error = %v, output=%q", err, viewer.Output())
+	if err := chk.viewer.Wait(waitCtx); err != nil {
+		t.Fatalf("viewer exit after Ctrl+\\ error = %v, output=%q", err, chk.viewer.Output())
 	}
 
-	restored, err := ReadPTYTermios(viewer)
-	if err != nil {
-		t.Fatalf("ReadPTYTermios(after exit) error = %v", err)
+	restored, err := ReadPTYTermios(chk.viewer)
+	if err != nil || !restored.IsCanonicalEcho() {
+		t.Fatalf("PTY termios not restored after Ctrl+\\ exit: %+v, err=%v", restored, err)
 	}
-	if !restored.IsCanonicalEcho() {
-		t.Fatalf("PTY termios not restored after Ctrl+\\ exit: %+v", restored)
-	}
-
-	out := viewer.Output()
+	out := chk.viewer.Output()
 	for _, want := range []string{"\x1b[?1049l", "\x1b[<u", "\x1b[?1006l"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("PTY output missing restore sequence %q", want)
 		}
 	}
-	if page.Snapshot().CtrlBackslash {
+	if chk.page.Snapshot().CtrlBackslash {
 		t.Fatal("Ctrl+\\ leaked to remote web page")
 	}
-
-	if gotPID := h.DaemonPID(); gotPID != daemonPID {
-		t.Fatalf("Host Daemon PID changed/exited after Ctrl+\\: got %d, want %d", gotPID, daemonPID)
+	if gotPID := chk.h.DaemonPID(); gotPID != chk.daemonPID {
+		t.Fatalf("Host Daemon PID changed/exited after Ctrl+\\: got %d, want %d", gotPID, chk.daemonPID)
 	}
-	if !HasLiveChildProcess(daemonPID) {
-		t.Fatalf("Personal Browser child process under Host Daemon %d is no longer alive", daemonPID)
+	if !HasLiveChildProcess(chk.daemonPID) {
+		t.Fatalf("Personal Browser child process under Host Daemon %d is no longer alive", chk.daemonPID)
 	}
-	verifyDaemonAcceptsSession(t, h.SocketPath)
+	verifyDaemonAcceptsSession(t, chk.h.SocketPath)
 }
 
 func TestE2ESafeExitRestoresPTYOnSIGHUP(t *testing.T) {
@@ -148,15 +156,15 @@ func waitForRawMode(t *testing.T, viewer *PTYProcess) {
 	})
 }
 
-func waitForKittyDimensions(t *testing.T, viewer *PTYProcess, wantW, wantH int) {
+func waitForKittyDimensions(t *testing.T, viewer *PTYProcess, want image.Point) {
 	t.Helper()
 	waitForCondition(t, 10*time.Second, func() error {
 		frames := extractDecodedKittyFrames(viewer.Output())
 		for _, f := range frames {
-			if f.width == wantW && f.height == wantH {
+			if f.width == want.X && f.height == want.Y {
 				return nil
 			}
 		}
-		return fmt.Errorf("no Kitty frame matching %dx%d yet (%d frames decoded)", wantW, wantH, len(frames))
+		return fmt.Errorf("no Kitty frame matching %dx%d yet (%d frames decoded)", want.X, want.Y, len(frames))
 	})
 }

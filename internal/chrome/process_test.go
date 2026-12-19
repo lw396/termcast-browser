@@ -63,32 +63,22 @@ func TestProcessManagedStartPersistentProfileAndAutoRestart(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping real Chrome supervision test in short mode")
 	}
-
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
 	profileDir := filepath.Join(t.TempDir(), "profile")
-	proc := chrome.NewProcess(chrome.ProcessConfig{
-		UserDataDir:  profileDir,
-		RestartDelay: 50 * time.Millisecond,
-	})
+	proc := chrome.NewProcess(chrome.ProcessConfig{UserDataDir: profileDir, RestartDelay: 50 * time.Millisecond})
 	t.Cleanup(func() { _ = proc.Close() })
-
 	if err := proc.Start(ctx); err != nil {
 		t.Fatalf("Start() error = %v", err)
 	}
 
 	firstPID := proc.PID()
-	if firstPID <= 0 {
-		t.Fatalf("initial PID = %d, want > 0", firstPID)
-	}
-	if !strings.HasPrefix(proc.BrowserWSURL(), "ws://") {
-		t.Fatalf("BrowserWSURL() = %q, want ws:// URL", proc.BrowserWSURL())
+	if firstPID <= 0 || !strings.HasPrefix(proc.BrowserWSURL(), "ws://") {
+		t.Fatalf("initial pid=%d ws=%q", firstPID, proc.BrowserWSURL())
 	}
 	assertCDPVersionOK(t, ctx, proc.CDPAddr())
-
-	entries, err := os.ReadDir(profileDir)
-	if err != nil || len(entries) == 0 {
+	if entries, err := os.ReadDir(profileDir); err != nil || len(entries) == 0 {
 		t.Fatalf("expected persistent profile data in %s, entries=%d err=%v", profileDir, len(entries), err)
 	}
 
@@ -96,7 +86,6 @@ func TestProcessManagedStartPersistentProfileAndAutoRestart(t *testing.T) {
 	if err := syscall.Kill(firstPID, syscall.SIGKILL); err != nil {
 		t.Fatalf("Kill(%d) error = %v", firstPID, err)
 	}
-
 	select {
 	case <-changed:
 	case <-ctx.Done():
@@ -108,7 +97,6 @@ func TestProcessManagedStartPersistentProfileAndAutoRestart(t *testing.T) {
 		t.Fatalf("restarted PID = %d, want new PID != %d", restartedPID, firstPID)
 	}
 	assertCDPVersionOK(t, ctx, proc.CDPAddr())
-
 	if err := proc.Close(); err != nil {
 		t.Fatalf("Close() error = %v", err)
 	}

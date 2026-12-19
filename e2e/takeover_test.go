@@ -6,7 +6,6 @@ import (
 	"context"
 	"fmt"
 	"image"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -21,36 +20,9 @@ func TestE2EAgentSpaceMonitoringScalingClickAndTakeoverOverPTY(t *testing.T) {
 	site := NewTakeoverTestSite(t)
 	cdpAddr := ReserveLocalAddr(t)
 	h := NewHarness(t, testBinaryPath)
+	startHarnessServe(t, ctx, h, "--cdp-addr", cdpAddr, "--initial-url", site.BaseURL+"/user", "--codec", "vp8")
 
-	serveCmd, err := h.StartServe("--cdp-addr", cdpAddr, "--initial-url", site.BaseURL+"/user", "--codec", "vp8")
-	if err != nil {
-		t.Fatalf("StartServe() error = %v", err)
-	}
-	t.Cleanup(func() {
-		h.StopDaemon()
-		_ = serveCmd.Wait()
-	})
-	if err := h.WaitForSocket(ctx, 15*time.Second); err != nil {
-		t.Fatalf("WaitForSocket() error = %v", err)
-	}
-
-	// External CDP Agent creates a 1200x600 page in default Agent Space.
-	agentCDP := DialCDPBrowser(t, "http://"+cdpAddr+"/json/version")
-	_, agentSess := agentCDP.CreateAndAttach("about:blank")
-	if resp := agentCDP.CallSession(agentSess, "Emulation.setDeviceMetricsOverride", map[string]any{
-		"width": 1200, "height": 600, "deviceScaleFactor": 1, "mobile": false,
-	}); resp.Error != nil {
-		t.Fatalf("Agent Emulation.setDeviceMetricsOverride error = %+v", resp.Error)
-	}
-	if resp := agentCDP.CallSession(agentSess, "Page.navigate", map[string]any{
-		"url": site.BaseURL + "/agent",
-	}); resp.Error != nil {
-		t.Fatalf("Agent Page.navigate error = %+v", resp.Error)
-	}
-	site.WaitForAgent(t, 10*time.Second, func(s AgentPageState) bool {
-		return s.InnerWidth == 1200 && s.InnerHeight == 600
-	})
-
+	agentCDP, agentSess := openE2EAgentPage1200x600(t, cdpAddr, site)
 	viewer, err := h.StartAttach(ctx, pty.Winsize{Cols: 80, Rows: 24, X: 800, Y: 480}, "--codec", "vp8")
 	if err != nil {
 		t.Fatalf("StartAttach() error = %v", err)
@@ -59,43 +31,59 @@ func TestE2EAgentSpaceMonitoringScalingClickAndTakeoverOverPTY(t *testing.T) {
 
 	waitForRawMode(t, viewer)
 	waitForPTYContains(t, viewer, "User Home", "[agent]")
-
-	// Switch Focused Page to Agent Space via Ctrl+Tab.
-	if _, err := viewer.Write([]byte("\x1b[9;5u")); err != nil {
-		t.Fatalf("Write(Ctrl+Tab) error = %v", err)
-	}
+	writePTYBytes(t, viewer, "\x1b[9;5u")
 	waitForPTYContains(t, viewer, "[agent:LIVE]")
 
-	// Shrink PTY to 60x20 (600x400 px -> canvas 600x360 px -> 30px top/bottom letterbox for 1200x600).
 	if err := viewer.Resize(pty.Winsize{Cols: 60, Rows: 20, X: 600, Y: 400}); err != nil {
 		t.Fatalf("viewer.Resize() error = %v", err)
 	}
-	waitForLetterboxedKittyFrame(t, viewer, 600, 360)
-
-	// Verify Agent page viewport stayed strictly 1200x600 despite PTY shrink.
-	widthStr, ok := agentCDP.EvalString(agentSess, "window.innerWidth + 'x' + window.innerHeight")
-	if !ok || widthStr != "1200x600" {
+	waitForLetterboxedKittyFrame(t, viewer, image.Pt(600, 360))
+	if widthStr, ok := agentCDP.EvalString(agentSess, "window.innerWidth + 'x' + window.innerHeight"); !ok || widthStr != "1200x600" {
 		t.Fatalf("Agent page viewport after PTY shrink = %q (ok=%v), want 1200x600", widthStr, ok)
 	}
 
-	// Click cell (47, 6) -> canvas (465, 70) -> inverse letterbox (930, 80) -> hits #target at [900..960]x[40..100].
 	writeSGRClick(t, viewer, image.Pt(47, 6))
-	site.WaitForAgent(t, 8*time.Second, func(s AgentPageState) bool {
-		return s.TargetClicks >= 1
-	})
+	site.WaitForAgent(t, 8*time.Second, func(s AgentPageState) bool { return s.TargetClicks >= 1 })
 
-	// Press Ctrl+Shift+P -> pauses Agent Space and blocks Agent CDP writes with a clear takeover error.
-	if _, err := viewer.Write([]byte("\x1b[112;6u")); err != nil {
-		t.Fatalf("Write(Ctrl+Shift+P) error = %v", err)
-	}
+	writePTYBytes(t, viewer, "\x1b[112;6u")
 	waitForPTYContains(t, viewer, "[agent:PAUSED]")
-
 	verifyAgentWritesBlockedWhilePaused(t, agentCDP, agentSess)
+	verifyBadgeClickResumesAgent(t, viewer, agentSession{cdp: agentCDP, id: agentSess})
+}
 
-	// Click Row 2 [agent:PAUSED] badge (col 52, row 2 on 60-col PTY) -> resumes Agent Space.
+func writePTYBytes(t *testing.T, viewer *PTYProcess, seq string) {
+	t.Helper()
+	if _, err := viewer.Write([]byte(seq)); err != nil {
+		t.Fatalf("viewer.Write(%q) error = %v", seq, err)
+	}
+}
+
+func openE2EAgentPage1200x600(t *testing.T, cdpAddr string, site *TakeoverTestSite) (*CDPTestClient, string) {
+	t.Helper()
+	agentCDP := DialCDPBrowser(t, "http://"+cdpAddr+"/json/version")
+	_, agentSess := agentCDP.CreateAndAttach("about:blank")
+	if resp := agentCDP.CallSession(agentSess, "Emulation.setDeviceMetricsOverride", map[string]any{
+		"width": 1200, "height": 600, "deviceScaleFactor": 1, "mobile": false,
+	}); resp.Error != nil {
+		t.Fatalf("Agent Emulation.setDeviceMetricsOverride error = %+v", resp.Error)
+	}
+	if resp := agentCDP.CallSession(agentSess, "Page.navigate", map[string]any{"url": site.BaseURL + "/agent"}); resp.Error != nil {
+		t.Fatalf("Agent Page.navigate error = %+v", resp.Error)
+	}
+	site.WaitForAgent(t, 10*time.Second, func(s AgentPageState) bool { return s.InnerWidth == 1200 && s.InnerHeight == 600 })
+	return agentCDP, agentSess
+}
+
+type agentSession struct {
+	cdp *CDPTestClient
+	id  string
+}
+
+func verifyBadgeClickResumesAgent(t *testing.T, viewer *PTYProcess, agent agentSession) {
+	t.Helper()
 	writeSGRClick(t, viewer, image.Pt(52, 2))
 	waitForCondition(t, 8*time.Second, func() error {
-		resp := agentCDP.CallSession(agentSess, "Runtime.evaluate", map[string]any{
+		resp := agent.cdp.CallSession(agent.id, "Runtime.evaluate", map[string]any{
 			"expression":    "'resumed-ok'",
 			"returnByValue": true,
 		})
@@ -129,52 +117,17 @@ func verifyAgentWritesBlockedWhilePaused(t *testing.T, agentCDP *CDPTestClient, 
 }
 
 func TestE2EAgentSpaceTakeoverWithAgentBrowser(t *testing.T) {
-	if os.Getenv("TERMCAST_E2E_AGENT_BROWSER") != "1" {
-		t.Skip("set TERMCAST_E2E_AGENT_BROWSER=1 to run Tier 2 agent-browser takeover E2E")
-	}
-	agentBin := FindAgentBrowserBinary()
-	if agentBin == "" {
-		t.Skip("agent-browser binary not found in PATH or AGENT_BROWSER_BIN")
-	}
-
+	agentBin := requireAgentBrowser(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
 
 	site := NewTakeoverTestSite(t)
 	cdpAddr := ReserveLocalAddr(t)
-	cdpURL := "http://" + cdpAddr
 	h := NewHarness(t, testBinaryPath)
+	startHarnessServe(t, ctx, h, "--cdp-addr", cdpAddr, "--initial-url", site.BaseURL+"/user", "--codec", "vp8")
 
-	serveCmd, err := h.StartServe("--cdp-addr", cdpAddr, "--initial-url", site.BaseURL+"/user", "--codec", "vp8")
-	if err != nil {
-		t.Fatalf("StartServe() error = %v", err)
-	}
-	t.Cleanup(func() {
-		h.StopDaemon()
-		_ = serveCmd.Wait()
-	})
-	if err := h.WaitForSocket(ctx, 15*time.Second); err != nil {
-		t.Fatalf("WaitForSocket() error = %v", err)
-	}
-
-	sessionName := fmt.Sprintf("tb-takeover-%d", time.Now().UnixNano())
-	t.Cleanup(func() {
-		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cleanCancel()
-		_, _ = RunAgentBrowser(cleanCtx, AgentBrowserRun{
-			Binary: agentBin, CDPAddr: cdpURL, Session: sessionName, Args: []string{"close"},
-		})
-	})
-
-	runAB := func(args ...string) (CommandResult, error) {
-		return RunAgentBrowser(ctx, AgentBrowserRun{
-			Binary: agentBin, CDPAddr: cdpURL, Session: sessionName, Args: args,
-		})
-	}
-
-	if res, err := runAB("open", site.BaseURL+"/ab-app"); err != nil {
-		t.Fatalf("agent-browser open failed: %v\nstdout=%s\nstderr=%s", err, res.Stdout, res.Stderr)
-	}
+	runAB := newAgentBrowserRunner(t, ctx, agentBrowserTarget{binary: agentBin, cdpURL: "http://" + cdpAddr})
+	mustRunAB(t, runAB, "open", site.BaseURL+"/ab-app")
 
 	viewer, err := h.StartAttach(ctx, pty.Winsize{Cols: 80, Rows: 24, X: 800, Y: 480}, "--codec", "vp8")
 	if err != nil {
@@ -184,19 +137,16 @@ func TestE2EAgentSpaceTakeoverWithAgentBrowser(t *testing.T) {
 
 	waitForRawMode(t, viewer)
 	waitForPTYContains(t, viewer, "User Home", "[agent]")
-
-	// Switch Focused Page to Agent Space and press Ctrl+Shift+P to pause.
-	if _, err := viewer.Write([]byte("\x1b[9;5u")); err != nil {
-		t.Fatalf("Write(Ctrl+Tab) error = %v", err)
-	}
+	writePTYBytes(t, viewer, "\x1b[9;5u")
 	waitForPTYContains(t, viewer, "[agent:LIVE]")
-
-	if _, err := viewer.Write([]byte("\x1b[112;6u")); err != nil {
-		t.Fatalf("Write(Ctrl+Shift+P pause) error = %v", err)
-	}
+	writePTYBytes(t, viewer, "\x1b[112;6u")
 	waitForPTYContains(t, viewer, "[agent:PAUSED]")
 
-	// While paused, real agent-browser write command must fail with a readable human-takeover error.
+	verifyAgentBrowserPausedAndResumed(t, viewer, runAB)
+}
+
+func verifyAgentBrowserPausedAndResumed(t *testing.T, viewer *PTYProcess, runAB func(...string) (CommandResult, error)) {
+	t.Helper()
 	res, err := runAB("eval", "document.getElementById('count').textContent")
 	combined := strings.ToLower(res.Stdout + "\n" + res.Stderr)
 	if err == nil {
@@ -206,10 +156,7 @@ func TestE2EAgentSpaceTakeoverWithAgentBrowser(t *testing.T) {
 		t.Fatalf("agent-browser paused error not readable: err=%v stdout=%q stderr=%q", err, res.Stdout, res.Stderr)
 	}
 
-	// Press Ctrl+Shift+P again to resume Agent control.
-	if _, err := viewer.Write([]byte("\x1b[112;6u")); err != nil {
-		t.Fatalf("Write(Ctrl+Shift+P resume) error = %v", err)
-	}
+	writePTYBytes(t, viewer, "\x1b[112;6u")
 	waitForCondition(t, 10*time.Second, func() error {
 		clickRes, clickErr := runAB("click", "#inc")
 		if clickErr != nil {
@@ -217,14 +164,13 @@ func TestE2EAgentSpaceTakeoverWithAgentBrowser(t *testing.T) {
 		}
 		return nil
 	})
-
-	evalRes, err := runAB("eval", "document.getElementById('count').textContent")
-	if err != nil || !strings.Contains(evalRes.Stdout, "1") {
-		t.Fatalf("agent-browser eval after resume = %q (err=%v, stderr=%q), want count 1", evalRes.Stdout, err, evalRes.Stderr)
+	evalRes := mustRunAB(t, runAB, "eval", "document.getElementById('count').textContent")
+	if !strings.Contains(evalRes.Stdout, "1") {
+		t.Fatalf("agent-browser eval after resume = %q, want count 1", evalRes.Stdout)
 	}
 }
 
-func waitForLetterboxedKittyFrame(t *testing.T, viewer *PTYProcess, wantW, wantH int) {
+func waitForLetterboxedKittyFrame(t *testing.T, viewer *PTYProcess, want image.Point) {
 	t.Helper()
 	waitForCondition(t, 12*time.Second, func() error {
 		frames := extractDecodedKittyFrames(viewer.Output())
@@ -232,8 +178,8 @@ func waitForLetterboxedKittyFrame(t *testing.T, viewer *PTYProcess, wantW, wantH
 			return fmt.Errorf("no Kitty frames decoded yet")
 		}
 		last := frames[len(frames)-1]
-		if last.width != wantW || last.height != wantH {
-			return fmt.Errorf("latest frame size = %dx%d, want %dx%d", last.width, last.height, wantW, wantH)
+		if last.width != want.X || last.height != want.Y {
+			return fmt.Errorf("latest frame size = %dx%d, want %dx%d", last.width, last.height, want.X, want.Y)
 		}
 		top := samplePixel(last, image.Pt(last.width/2, 10))
 		mid := samplePixel(last, image.Pt(last.width/2, last.height/2))

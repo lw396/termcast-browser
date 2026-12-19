@@ -1,4 +1,4 @@
-//go:build unix
+//go:build linux
 
 package term_test
 
@@ -23,11 +23,8 @@ func TestSHMBufferCreateWriteReadAndUnlink(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSHMBuffer() error = %v", err)
 	}
-	if buf.Name() != name {
-		t.Fatalf("Name() = %q, want %q", buf.Name(), name)
-	}
-	if len(buf.Bytes()) != 16 {
-		t.Fatalf("len(Bytes()) = %d, want 16", len(buf.Bytes()))
+	if buf.Name() != name || len(buf.Bytes()) != 16 {
+		t.Fatalf("buf = (%q, len %d), want (%q, 16)", buf.Name(), len(buf.Bytes()), name)
 	}
 
 	payload := []byte("0123456789abcdef")
@@ -35,11 +32,8 @@ func TestSHMBufferCreateWriteReadAndUnlink(t *testing.T) {
 
 	shmPath := filepath.Join("/dev/shm", strings.TrimPrefix(buf.Name(), "/"))
 	got, err := os.ReadFile(shmPath)
-	if err != nil {
-		t.Fatalf("ReadFile(%s) error = %v", shmPath, err)
-	}
-	if !bytes.Equal(got, payload) {
-		t.Fatalf("shm bytes = %q, want %q", got, payload)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("ReadFile(%s) = (%q, %v), want %q", shmPath, got, err, payload)
 	}
 
 	if err := buf.Close(); err != nil {
@@ -92,21 +86,7 @@ func TestSHMPoolRingReuseSurvivesTerminalUnlinkAndCleansUp(t *testing.T) {
 			t.Fatalf("WriteFrame(%d) error = %v", i, err)
 		}
 		seenNames = append(seenNames, name)
-
-		shmPath := filepath.Join("/dev/shm", strings.TrimPrefix(name, "/"))
-		got, err := os.ReadFile(shmPath)
-		if err != nil {
-			t.Fatalf("ReadFile(%s) error = %v", shmPath, err)
-		}
-		if !bytes.Equal(got, frame) {
-			t.Fatalf("frame %d bytes = %q, want %q", i, got, frame)
-		}
-		// Simulate Kitty/Ghostty unlinking the SHM object right after reading.
-		if i < 5 {
-			if err := os.Remove(shmPath); err != nil {
-				t.Fatalf("simulated terminal unlink %s: %v", shmPath, err)
-			}
-		}
+		assertSHMFrame(t, shmFrameExpect{name: name, want: frame, unlink: i < 5})
 	}
 
 	if err := pool.Close(); err != nil {
@@ -142,7 +122,6 @@ func TestSHMPoolResizesAndUnlinksStaleFrames(t *testing.T) {
 	if _, err := pool.WriteFrame([]byte("abcdefgh")); err != nil {
 		t.Fatalf("WriteFrame(2) error = %v", err)
 	}
-	// Wrap around to slot 0 without terminal unlinking first -> first must be cleaned up.
 	if _, err := pool.WriteFrame([]byte("ABCDEFGH")); err != nil {
 		t.Fatalf("WriteFrame(3) error = %v", err)
 	}
@@ -151,25 +130,40 @@ func TestSHMPoolResizesAndUnlinksStaleFrames(t *testing.T) {
 		t.Fatalf("stale unconsumed frame %s still exists after ring wrap", firstPath)
 	}
 
-	// Resize to a larger frame.
 	big := bytes.Repeat([]byte{0x42}, 32)
 	bigName, err := pool.WriteFrame(big)
 	if err != nil {
 		t.Fatalf("WriteFrame(resized) error = %v", err)
 	}
-	bigPath := filepath.Join("/dev/shm", strings.TrimPrefix(bigName, "/"))
-	got, err := os.ReadFile(bigPath)
-	if err != nil {
-		t.Fatalf("ReadFile(resized) error = %v", err)
-	}
-	if !bytes.Equal(got, big) {
-		t.Fatalf("resized frame mismatch: got %d bytes, want %d", len(got), len(big))
-	}
+	assertSHMFrame(t, shmFrameExpect{name: bigName, want: big})
 
 	if err := pool.Close(); err != nil {
 		t.Fatalf("pool.Close() error = %v", err)
 	}
 	assertNoLeakedPoolFiles(t, pool.Prefix())
+}
+
+type shmFrameExpect struct {
+	name   string
+	want   []byte
+	unlink bool
+}
+
+func assertSHMFrame(t *testing.T, exp shmFrameExpect) {
+	t.Helper()
+	shmPath := filepath.Join("/dev/shm", strings.TrimPrefix(exp.name, "/"))
+	got, err := os.ReadFile(shmPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s) error = %v", shmPath, err)
+	}
+	if !bytes.Equal(got, exp.want) {
+		t.Fatalf("frame %s mismatch: got %d bytes, want %d", exp.name, len(got), len(exp.want))
+	}
+	if exp.unlink {
+		if err := os.Remove(shmPath); err != nil {
+			t.Fatalf("simulated terminal unlink %s: %v", shmPath, err)
+		}
+	}
 }
 
 func assertNoLeakedPoolFiles(t *testing.T, prefix string) {

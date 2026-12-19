@@ -19,11 +19,7 @@ import (
 	"github.com/lw396/termcast-browser/internal/transport"
 )
 
-const (
-	fallbackCellWidthPx  = 10
-	fallbackCellHeightPx = 20
-	defaultTerminalCols  = 80
-)
+const defaultTerminalCols = 80
 
 type lockedWriter struct {
 	mu sync.Mutex
@@ -130,20 +126,14 @@ func (c *Client) Session() transport.Session {
 
 func (c *Client) Run(ctx context.Context) error {
 	winSrc, initialWS := c.prepareInitialViewport()
+	if err := c.ensureConnected(ctx); err != nil {
+		return err
+	}
 	if c.Session() == nil {
-		if _, err := c.Connect(ctx); err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-			return err
-		}
+		return nil
 	}
 
-	rawOut := c.cfg.Stdout
-	if rawOut == nil {
-		rawOut = os.Stdout
-	}
-	out := &lockedWriter{w: rawOut}
+	out := &lockedWriter{w: cmp.Or[io.Writer](c.cfg.Stdout, os.Stdout)}
 	terminal, err := term.Open(c.cfg.Stdin, out)
 	if err != nil {
 		return err
@@ -160,7 +150,6 @@ func (c *Client) Run(ctx context.Context) error {
 	renderer.SetOrigin(term.TopBarRows+1, 1)
 	defer renderer.Close()
 
-	topBar := term.NewTopBar(out)
 	parser := term.NewInputParser()
 	parser.SetWinSize(initialWS)
 	parser.SetTopBarRows(term.TopBarRows)
@@ -169,7 +158,7 @@ func (c *Client) Run(ctx context.Context) error {
 		sess:       c.Session(),
 		dec:        dec,
 		renderer:   renderer,
-		topBar:     topBar,
+		topBar:     term.NewTopBar(out),
 		parser:     parser,
 		in:         probeRes.Input,
 		prefetched: probeRes.Prefetched,
@@ -179,6 +168,19 @@ func (c *Client) Run(ctx context.Context) error {
 	}
 	rt.setCols(initialWS.Cols)
 	return rt.run(ctx)
+}
+
+func (c *Client) ensureConnected(ctx context.Context) error {
+	if c.Session() != nil {
+		return nil
+	}
+	if _, err := c.Connect(ctx); err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 func (c *Client) initRenderer(ctx context.Context, out io.Writer) (*term.Renderer, term.ProbeResult) {
@@ -255,7 +257,7 @@ func viewportFromWinSize(ws term.WinSize) protocol.Viewport {
 	}
 	if ws.Cols > 0 && ws.Rows > 0 {
 		return protocol.Viewport{
-			Width:             max(2, (ws.Cols*fallbackCellWidthPx)&^1),
+			Width:             max(2, (ws.Cols*term.DefaultCellWidthPx)&^1),
 			Height:            canvasHeightPx(ws),
 			DeviceScaleFactor: 1,
 		}
@@ -264,7 +266,7 @@ func viewportFromWinSize(ws term.WinSize) protocol.Viewport {
 }
 
 func canvasHeightPx(ws term.WinSize) int {
-	if ws.HeightPx > 0 {
+	if ws.WidthPx > 0 && ws.HeightPx > 0 {
 		if ws.Rows > term.TopBarRows {
 			barPx := (ws.HeightPx * term.TopBarRows) / ws.Rows
 			return max(2, (ws.HeightPx-barPx)&^1)
@@ -272,7 +274,7 @@ func canvasHeightPx(ws term.WinSize) int {
 		return max(2, ws.HeightPx&^1)
 	}
 	if ws.Rows > 0 {
-		return max(1, ws.Rows-term.TopBarRows) * fallbackCellHeightPx
+		return max(1, ws.Rows-term.TopBarRows) * term.DefaultCellHeightPx
 	}
 	return 0
 }

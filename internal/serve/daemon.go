@@ -302,41 +302,66 @@ func (d *Daemon) serveBrowserSession(ctx context.Context, vs *ViewingSession) er
 
 func (d *Daemon) attachAndStream(ctx context.Context, vs *ViewingSession, cdpAddr string) error {
 	client := chrome.NewClient(cdpAddr)
-	if d.proxy != nil {
-		client.SetExcludeInitialTarget(d.proxy.IsAgentPage)
-	}
+	prevFocused := d.configureInitialClient(client)
 	if err := client.Connect(ctx); err != nil {
 		return fmt.Errorf("%w: %v", errBrowserDisconnected, err)
 	}
 	defer client.Close()
 
-	if d.proxy != nil {
-		d.proxy.RegisterUserPage(client.FocusedPageID())
-		d.proxy.SetFocusedPage(client.FocusedPageID())
-		client.SyncAgentPages(d.proxy.AgentPages())
-	}
-
+	d.restoreProxyAndFocus(ctx, client, prevFocused)
 	if err := applyInitialViewport(ctx, client, vs.ClientHello.Viewport); err != nil {
 		return fmt.Errorf("%w: %v", errBrowserDisconnected, err)
 	}
-
 	if err := sendWorkspaceState(ctx, vs.Session, client.WorkspaceState()); err != nil {
 		return err
 	}
 
-	codec := media.Codec(cmp.Or(vs.ServerHello.Codec, string(d.cfg.Codec)))
-	enc, err := media.NewFFmpegEncoder(media.EncoderConfig{
-		Codec:     codec,
-		Width:     vs.ClientHello.Viewport.Width,
-		Height:    vs.ClientHello.Viewport.Height,
-		FFmpegBin: d.cfg.FFmpegBin,
-	})
+	enc, err := d.newSessionEncoder(vs, client)
 	if err != nil {
 		return err
 	}
 	defer enc.Close()
 
 	return d.streamSession(ctx, vs.Session, sessionControl{client: client, enc: enc})
+}
+
+func (d *Daemon) configureInitialClient(client *chrome.Client) string {
+	if d.proxy == nil {
+		return ""
+	}
+	client.SetExcludeInitialTarget(d.proxy.IsAgentPage)
+	prevFocused := d.proxy.WorkspaceState().FocusedPageID
+	if prevFocused != "" {
+		client.SetPreferredInitialFocus(prevFocused)
+	}
+	return prevFocused
+}
+
+func (d *Daemon) restoreProxyAndFocus(ctx context.Context, client *chrome.Client, prevFocused string) {
+	if d.proxy == nil {
+		return
+	}
+	d.registerUserPages(client.WorkspaceState())
+	client.SyncAgentPages(d.proxy.AgentPages())
+	if prevFocused != "" && client.FocusedPageID() != prevFocused {
+		_ = client.SelectPage(ctx, prevFocused)
+	}
+	d.proxy.SetFocusedPage(client.FocusedPageID())
+}
+
+func (d *Daemon) newSessionEncoder(vs *ViewingSession, client *chrome.Client) (media.Encoder, error) {
+	width := vs.ClientHello.Viewport.Width
+	height := vs.ClientHello.Viewport.Height
+	if focused, ok := client.FocusedPage(); ok && focused.Kind == protocol.WorkspaceAgent && focused.Width > 0 && focused.Height > 0 {
+		width, height = focused.Width, focused.Height
+	}
+	codec := media.Codec(cmp.Or(vs.ServerHello.Codec, string(d.cfg.Codec)))
+	return media.NewFFmpegEncoder(media.EncoderConfig{
+		Codec:     codec,
+		Width:     width,
+		Height:    height,
+		FFmpegBin: d.cfg.FFmpegBin,
+	})
 }
 
 func applyInitialViewport(ctx context.Context, client *chrome.Client, vp protocol.Viewport) error {
@@ -367,38 +392,19 @@ func (d *Daemon) streamSession(ctx context.Context, sess transport.Session, ctrl
 	stateCh, unsubState := ctrl.client.WatchState()
 	defer unsubState()
 
-	var proxyStateCh <-chan protocol.WorkspaceState
-	if d.proxy != nil {
-		var unsubProxy func()
-		proxyStateCh, unsubProxy = d.proxy.WatchState()
-		defer unsubProxy()
-		ctrl.client.SyncAgentPages(d.proxy.AgentPages())
-	}
+	proxyStateCh, unsubProxy := d.watchProxyStates(ctrl.client)
+	defer unsubProxy()
 
 	var browserDropped atomic.Bool
 	var wg sync.WaitGroup
-	wg.Go(func() {
-		select {
-		case <-ctrl.client.Done():
-			browserDropped.Store(true)
-			cancel()
-		case <-streamCtx.Done():
-		}
-	})
-
-	wg.Go(func() {
-		d.pumpWorkspaceStates(streamCtx, sess, stateCh)
-	})
+	wg.Go(func() { watchBrowserDrop(streamCtx, ctrl.client.Done(), &browserDropped, cancel) })
+	wg.Go(func() { d.pumpWorkspaceStates(streamCtx, sess, stateCh) })
 	if proxyStateCh != nil {
-		wg.Go(func() {
-			d.pumpProxyStates(streamCtx, ctrl.client, proxyStateCh)
-		})
+		wg.Go(func() { d.pumpProxyStates(streamCtx, ctrl.client, proxyStateCh) })
 	}
 
 	videoErrCh := make(chan error, 1)
-	wg.Go(func() {
-		videoErrCh <- pumpCapturedFrames(streamCtx, sess, frames, ctrl.enc)
-	})
+	wg.Go(func() { videoErrCh <- pumpCapturedFrames(streamCtx, sess, frames, ctrl.enc) })
 
 	ctrlErr := d.pumpControlMessages(streamCtx, sess, ctrl)
 	cancel()
@@ -411,6 +417,24 @@ func (d *Daemon) streamSession(ctx context.Context, sess transport.Session, ctrl
 		return videoErr
 	}
 	return ctrlErr
+}
+
+func (d *Daemon) watchProxyStates(client *chrome.Client) (<-chan protocol.WorkspaceState, func()) {
+	if d.proxy == nil {
+		return nil, func() {}
+	}
+	ch, unsub := d.proxy.WatchState()
+	client.SyncAgentPages(d.proxy.AgentPages())
+	return ch, unsub
+}
+
+func watchBrowserDrop(ctx context.Context, done <-chan struct{}, dropped *atomic.Bool, cancel context.CancelFunc) {
+	select {
+	case <-done:
+		dropped.Store(true)
+		cancel()
+	case <-ctx.Done():
+	}
 }
 
 func pumpCapturedFrames(ctx context.Context, sess transport.Session, frames <-chan chrome.CapturedFrame, enc media.Encoder) error {

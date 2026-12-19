@@ -10,7 +10,6 @@ import (
 	"image/png"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -266,43 +265,14 @@ func TestClientStartCaptureRealStaticPage(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	proc := chrome.NewProcess(chrome.ProcessConfig{
-		UserDataDir:   filepath.Join(t.TempDir(), "profile"),
-		InitialURL:    srv.URL,
-		InitialWidth:  320,
-		InitialHeight: 240,
-	})
-	t.Cleanup(func() { _ = proc.Close() })
-	if err := proc.Start(ctx); err != nil {
-		t.Fatalf("proc.Start() error = %v", err)
-	}
-
-	client := chrome.NewClient(proc.CDPAddr())
-	t.Cleanup(func() { _ = client.Close() })
-	if err := client.Connect(ctx); err != nil {
-		t.Fatalf("client.Connect() error = %v", err)
-	}
-
+	client := startRealChromiumClient(t, ctx, srv.URL)
 	frames, err := client.StartCapture(ctx)
 	if err != nil {
 		t.Fatalf("StartCapture() error = %v", err)
 	}
-
-	deadline := time.After(5 * time.Second)
-	for {
-		select {
-		case frame, ok := <-frames:
-			if !ok {
-				t.Fatal("frames channel closed before matching frame")
-			}
-			got := sampleCenterColor(frame)
-			if got.R > 180 && got.G < 70 && got.B < 70 {
-				return
-			}
-		case <-deadline:
-			t.Fatal("timed out waiting for red static page frame from real Chromium")
-		}
-	}
+	waitForChannelColor(t, frames, func(c color.RGBA) bool {
+		return c.R > 180 && c.G < 70 && c.B < 70
+	})
 }
 
 func encodeSolidPNG(t *testing.T, size image.Point, c color.RGBA) []byte {
@@ -338,46 +308,22 @@ func TestCaptureRebindsScreencastOnFocusSwitchRealChromium(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	proc := chrome.NewProcess(chrome.ProcessConfig{
-		UserDataDir:   filepath.Join(t.TempDir(), "profile"),
-		InitialURL:    srv.URL + "/red",
-		InitialWidth:  320,
-		InitialHeight: 240,
-	})
-	t.Cleanup(func() { _ = proc.Close() })
-	if err := proc.Start(ctx); err != nil {
-		t.Fatalf("proc.Start() error = %v", err)
-	}
-
-	client := chrome.NewClient(proc.CDPAddr())
-	t.Cleanup(func() { _ = client.Close() })
-	if err := client.Connect(ctx); err != nil {
-		t.Fatalf("client.Connect() error = %v", err)
-	}
-
+	client := startRealChromiumClient(t, ctx, srv.URL+"/red")
 	tab1 := client.FocusedPageID()
 	frames, err := client.StartCapture(ctx)
 	if err != nil {
 		t.Fatalf("StartCapture() error = %v", err)
 	}
 
-	waitForChannelColor(t, frames, func(c color.RGBA) bool {
-		return c.R > 180 && c.G < 70 && c.B < 70
-	})
-
+	waitForChannelColor(t, frames, func(c color.RGBA) bool { return c.R > 180 && c.G < 70 && c.B < 70 })
 	if _, err := client.NewTab(ctx, srv.URL+"/blue"); err != nil {
 		t.Fatalf("NewTab(/blue) error = %v", err)
 	}
-	waitForChannelColor(t, frames, func(c color.RGBA) bool {
-		return c.R < 80 && c.G < 110 && c.B > 170
-	})
-
+	waitForChannelColor(t, frames, func(c color.RGBA) bool { return c.R < 80 && c.G < 110 && c.B > 170 })
 	if err := client.SelectPage(ctx, tab1); err != nil {
 		t.Fatalf("SelectPage(tab1) error = %v", err)
 	}
-	waitForChannelColor(t, frames, func(c color.RGBA) bool {
-		return c.R > 180 && c.G < 70 && c.B < 70
-	})
+	waitForChannelColor(t, frames, func(c color.RGBA) bool { return c.R > 180 && c.G < 70 && c.B < 70 })
 }
 
 func waitForChannelColor(t *testing.T, frames <-chan chrome.CapturedFrame, match func(color.RGBA) bool) {

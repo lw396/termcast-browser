@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -43,9 +44,14 @@ const (
 	probeQueryIDFile     = 32
 	maxProbeAPCLen       = 4096
 	defaultTempFileSlots = 4
+	defaultSHMSlots      = 4
 )
 
-var errProbeTimeout = errors.New("term: probe timed out")
+var (
+	errProbeTimeout   = errors.New("term: probe timed out")
+	ErrSHMUnsupported = errors.New("term: POSIX shared memory requires /dev/shm (Linux) when built with CGO_ENABLED=0")
+	globalSHMSeq      atomic.Uint64
+)
 
 type frameSpec struct {
 	imageID int
