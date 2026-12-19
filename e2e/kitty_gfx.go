@@ -1,0 +1,309 @@
+//go:build unix
+
+package e2e
+
+import (
+	"bytes"
+	"compress/zlib"
+	"encoding/base64"
+	"fmt"
+	"image"
+	"image/color"
+	"io"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+type VirtualKittyConfig struct {
+	SupportSHM  bool
+	SupportFile bool
+}
+
+type CapturedKittyFrame struct {
+	Medium       string
+	ImageID      string
+	Width        int
+	Height       int
+	RGBA         []byte
+	ResourcePath string
+}
+
+type VirtualKittyTerminal struct {
+	cfg           VirtualKittyConfig
+	viewer        *PTYProcess
+	cursor        int
+	repliedQuery  map[string]bool
+	inlineActive  bool
+	inlineWidth   int
+	inlineHeight  int
+	inlineImageID string
+	inlinePayload strings.Builder
+	Frames        []CapturedKittyFrame
+	QueriesSeen   []string
+	HasSyncOutput bool
+}
+
+func NewVirtualKittyTerminal(viewer *PTYProcess, cfg VirtualKittyConfig) *VirtualKittyTerminal {
+	return &VirtualKittyTerminal{
+		cfg:          cfg,
+		viewer:       viewer,
+		repliedQuery: make(map[string]bool),
+	}
+}
+
+func (v *VirtualKittyTerminal) Step() error {
+	raw := v.viewer.Output()
+	if len(raw) <= v.cursor {
+		return nil
+	}
+	if strings.Contains(raw, "\x1b[?2026h") && strings.Contains(raw, "\x1b[?2026l") {
+		v.HasSyncOutput = true
+	}
+
+	slice := raw[v.cursor:]
+	for {
+		startIdx := strings.Index(slice, "\x1b_G")
+		if startIdx < 0 {
+			keep := trailingAPCPrefixLen(slice)
+			v.cursor += len(slice) - keep
+			return nil
+		}
+		after := slice[startIdx+3:]
+		endIdx := strings.Index(after, "\x1b\\")
+		if endIdx < 0 {
+			v.cursor += startIdx
+			return nil
+		}
+
+		body := after[:endIdx]
+		consumed := startIdx + 3 + endIdx + 2
+		v.cursor += consumed
+		slice = slice[consumed:]
+
+		if err := v.handleAPC(body); err != nil {
+			return err
+		}
+	}
+}
+
+func (v *VirtualKittyTerminal) handleAPC(body string) error {
+	ctrl, payload, _ := strings.Cut(body, ";")
+	params := parseKittyParams(ctrl)
+
+	if params["a"] == "q" {
+		return v.handleQuery(params, payload)
+	}
+	if params["a"] == "T" && params["f"] == "32" {
+		v.handleTransmitStart(params, payload)
+		return nil
+	}
+	if v.inlineActive {
+		v.inlinePayload.WriteString(payload)
+		if params["m"] == "0" {
+			v.finishInlineFrame()
+		}
+	}
+	return nil
+}
+
+func (v *VirtualKittyTerminal) handleQuery(params map[string]string, payload string) error {
+	id := params["i"]
+	medium := params["t"]
+	key := id + ":" + medium
+	if v.repliedQuery[key] {
+		return nil
+	}
+	v.repliedQuery[key] = true
+	v.QueriesSeen = append(v.QueriesSeen, medium)
+
+	reply := "ENOSYS"
+	switch medium {
+	case "s":
+		if v.cfg.SupportSHM && verifyProbeSHM(payload) {
+			reply = "OK"
+		}
+	case "f":
+		if v.cfg.SupportFile && verifyProbeFile(payload) {
+			reply = "OK"
+		}
+	}
+
+	_, err := v.viewer.Write([]byte(fmt.Sprintf("\x1b_Gi=%s;%s\x1b\\", id, reply)))
+	return err
+}
+
+type kittyTransmitMeta struct {
+	imageID string
+	width   int
+	height  int
+}
+
+func (v *VirtualKittyTerminal) handleTransmitStart(params map[string]string, payload string) {
+	w, _ := strconv.Atoi(params["s"])
+	h, _ := strconv.Atoi(params["v"])
+	if w <= 0 || h <= 0 {
+		return
+	}
+	meta := kittyTransmitMeta{imageID: params["i"], width: w, height: h}
+
+	switch params["t"] {
+	case "s":
+		v.captureSHMFrame(meta, payload)
+	case "f":
+		v.captureFileFrame(meta, payload)
+	case "d":
+		if params["o"] != "z" {
+			return
+		}
+		v.inlineActive = true
+		v.inlineWidth = w
+		v.inlineHeight = h
+		v.inlineImageID = params["i"]
+		v.inlinePayload.Reset()
+		v.inlinePayload.WriteString(payload)
+		if params["m"] == "0" || params["m"] == "" {
+			v.finishInlineFrame()
+		}
+	}
+}
+
+func (v *VirtualKittyTerminal) captureSHMFrame(meta kittyTransmitMeta, payload string) {
+	nameBytes, err := base64.StdEncoding.DecodeString(payload)
+	if err != nil {
+		return
+	}
+	shmPath := filepath.Join("/dev/shm", strings.TrimPrefix(string(nameBytes), "/"))
+	rgba, err := os.ReadFile(shmPath)
+	if err != nil || len(rgba) != meta.width*meta.height*4 {
+		return
+	}
+	v.Frames = append(v.Frames, CapturedKittyFrame{
+		Medium:       "s",
+		ImageID:      meta.imageID,
+		Width:        meta.width,
+		Height:       meta.height,
+		RGBA:         rgba,
+		ResourcePath: shmPath,
+	})
+}
+
+func (v *VirtualKittyTerminal) captureFileFrame(meta kittyTransmitMeta, payload string) {
+	pathBytes, err := base64.StdEncoding.DecodeString(payload)
+	if err != nil {
+		return
+	}
+	filePath := string(pathBytes)
+	rgba, err := os.ReadFile(filePath)
+	if err != nil || len(rgba) != meta.width*meta.height*4 {
+		return
+	}
+	v.Frames = append(v.Frames, CapturedKittyFrame{
+		Medium:       "f",
+		ImageID:      meta.imageID,
+		Width:        meta.width,
+		Height:       meta.height,
+		RGBA:         rgba,
+		ResourcePath: filePath,
+	})
+}
+
+func (v *VirtualKittyTerminal) finishInlineFrame() {
+	v.inlineActive = false
+	rgba, err := inflateZlibBase64(v.inlinePayload.String())
+	if err != nil || len(rgba) != v.inlineWidth*v.inlineHeight*4 {
+		return
+	}
+	v.Frames = append(v.Frames, CapturedKittyFrame{
+		Medium:  "d",
+		ImageID: v.inlineImageID,
+		Width:   v.inlineWidth,
+		Height:  v.inlineHeight,
+		RGBA:    rgba,
+	})
+}
+
+func HasLeakedSHMForPID(pid int) ([]string, error) {
+	entries, err := os.ReadDir("/dev/shm")
+	if err != nil {
+		return nil, err
+	}
+	needle := fmt.Sprintf("tb-%d-", pid)
+	var leaked []string
+	for _, entry := range entries {
+		if strings.Contains(entry.Name(), needle) {
+			leaked = append(leaked, entry.Name())
+		}
+	}
+	return leaked, nil
+}
+
+func (f CapturedKittyFrame) MatchesSplitRedBlue() bool {
+	left := f.samplePixel(image.Pt(f.Width/4, f.Height/2))
+	right := f.samplePixel(image.Pt((f.Width*3)/4, f.Height/2))
+	leftRed := left.R > 170 && left.G < 80 && left.B < 80
+	rightBlue := right.R < 80 && right.G < 110 && right.B > 170
+	return leftRed && rightBlue
+}
+
+func (f CapturedKittyFrame) samplePixel(pt image.Point) color.RGBA {
+	idx := (pt.Y*f.Width + pt.X) * 4
+	if pt.X < 0 || pt.Y < 0 || pt.X >= f.Width || pt.Y >= f.Height || idx+3 >= len(f.RGBA) {
+		return color.RGBA{}
+	}
+	return color.RGBA{R: f.RGBA[idx], G: f.RGBA[idx+1], B: f.RGBA[idx+2], A: f.RGBA[idx+3]}
+}
+
+func verifyProbeSHM(payload string) bool {
+	nameBytes, err := base64.StdEncoding.DecodeString(payload)
+	if err != nil {
+		return false
+	}
+	shmPath := filepath.Join("/dev/shm", strings.TrimPrefix(string(nameBytes), "/"))
+	data, err := os.ReadFile(shmPath)
+	return err == nil && len(data) == 4
+}
+
+func verifyProbeFile(payload string) bool {
+	pathBytes, err := base64.StdEncoding.DecodeString(payload)
+	if err != nil {
+		return false
+	}
+	data, err := os.ReadFile(string(pathBytes))
+	return err == nil && len(data) == 4
+}
+
+func parseKittyParams(ctrl string) map[string]string {
+	params := make(map[string]string)
+	for kv := range strings.SplitSeq(ctrl, ",") {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			params[k] = v
+		}
+	}
+	return params
+}
+
+func trailingAPCPrefixLen(s string) int {
+	n := len(s)
+	if n >= 2 && s[n-2] == 0x1b && s[n-1] == '_' {
+		return 2
+	}
+	if n >= 1 && s[n-1] == 0x1b {
+		return 1
+	}
+	return 0
+}
+
+func inflateZlibBase64(encoded string) ([]byte, error) {
+	compressed, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return nil, err
+	}
+	zr, err := zlib.NewReader(bytes.NewReader(compressed))
+	if err != nil {
+		return nil, err
+	}
+	defer zr.Close()
+	return io.ReadAll(zr)
+}

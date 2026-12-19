@@ -80,7 +80,10 @@ func NewHarness(t *testing.T, binaryPath string) *Harness {
 }
 
 func (h *Harness) Env() []string {
-	return append(os.Environ(), "XDG_DATA_HOME="+h.DataHome)
+	return append(os.Environ(),
+		"XDG_DATA_HOME="+h.DataHome,
+		"TERMCAST_CDP_ADDR=127.0.0.1:0",
+	)
 }
 
 func (h *Harness) StartServe(extraArgs ...string) (*exec.Cmd, error) {
