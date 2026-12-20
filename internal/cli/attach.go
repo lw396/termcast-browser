@@ -13,6 +13,7 @@ import (
 	"github.com/lw396/termcast-browser/internal/setup"
 	"github.com/lw396/termcast-browser/internal/ssh"
 	"github.com/lw396/termcast-browser/internal/term"
+	"github.com/lw396/termcast-browser/internal/version"
 	"github.com/urfave/cli/v2"
 )
 
@@ -43,7 +44,7 @@ func localAttachFlags() []cli.Flag {
 		},
 		&cli.BoolFlag{
 			Name:  "no-auto-install",
-			Usage: "Do not automatically download missing browser or ffmpeg dependencies",
+			Usage: "Do not automatically download missing remote binary, browser, or ffmpeg dependencies",
 		},
 	}
 }
@@ -59,6 +60,14 @@ func attachFlags() []cli.Flag {
 			Name:  "remote-bin",
 			Usage: "Path to termcast-browser binary on the remote host",
 			Value: ssh.DefaultRemoteBin,
+		},
+		&cli.BoolFlag{
+			Name:  "auto-upgrade",
+			Usage: "Automatically replace a mismatched on-disk remote binary without prompting (never restarts a running Host Daemon)",
+		},
+		&cli.StringFlag{
+			Name:  "remote-version",
+			Usage: "Explicit release tag to install or sync on the remote host (required for dev builds when remote binary is missing)",
 		},
 	}
 	return append(flags, localAttachFlags()...)
@@ -86,25 +95,34 @@ func runAttach(c *cli.Context) error {
 	}
 
 	codec := media.Codec(c.String("codec"))
+	if codec != "" && !media.IsSupportedCodec(codec) {
+		return fmt.Errorf("attach: unsupported codec %q", codec)
+	}
+
 	noAutoInstall := c.Bool("no-auto-install")
 	progressOut := c.App.ErrWriter
-
-	var beforeConnect func(context.Context) error
-	if codec != media.CodecRaw {
-		beforeConnect = func(ctx context.Context) error {
-			_, err := setup.EnsureDependencies(ctx, setup.EnsureOptions{
-				NeedFFmpeg:    true,
-				NoAutoInstall: noAutoInstall,
-				Progress:      progressOut,
-			})
-			return err
+	syncRes, err := ssh.SyncRemoteBinary(c.Context, ssh.SyncConfig{
+		Host:          host,
+		SSHBin:        c.String("ssh-bin"),
+		RemoteBin:     c.String("remote-bin"),
+		LocalVersion:  version.Current().Version,
+		RemoteVersion: c.String("remote-version"),
+		AutoUpgrade:   c.Bool("auto-upgrade"),
+		NoAutoInstall: noAutoInstall,
+		PromptIn:      os.Stdin,
+		Progress:      progressOut,
+	})
+	if err != nil {
+		if c.Context.Err() != nil {
+			return nil
 		}
+		return err
 	}
 
 	return attach.Run(c.Context, attach.Config{
 		Host:          host,
 		SSHBin:        c.String("ssh-bin"),
-		RemoteBin:     c.String("remote-bin"),
+		RemoteBin:     cmp.Or(syncRes.RemoteBin, c.String("remote-bin")),
 		SocketPath:    c.String("socket"),
 		Codec:         codec,
 		DPR:           dpr,
@@ -112,8 +130,22 @@ func runAttach(c *cli.Context) error {
 		Stdin:         os.Stdin,
 		Stdout:        os.Stdout,
 		LiveStderr:    progressOut,
-		BeforeConnect: beforeConnect,
+		BeforeConnect: remoteBeforeConnect(codec, noAutoInstall, progressOut),
 	})
+}
+
+func remoteBeforeConnect(codec media.Codec, noAutoInstall bool, progressOut io.Writer) func(context.Context) error {
+	if codec == media.CodecRaw {
+		return nil
+	}
+	return func(ctx context.Context) error {
+		_, err := setup.EnsureDependencies(ctx, setup.EnsureOptions{
+			NeedFFmpeg:    true,
+			NoAutoInstall: noAutoInstall,
+			Progress:      progressOut,
+		})
+		return err
+	}
 }
 
 func runLocalAttach(c *cli.Context) error {
