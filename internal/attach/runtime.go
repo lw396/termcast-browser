@@ -17,7 +17,9 @@ import (
 
 const (
 	defaultToastDuration = 2500 * time.Millisecond
+	ctrlCQuitHintDelay   = 150 * time.Millisecond
 	quitHintToastText    = "Ctrl+Q to quit"
+	copiedToastText      = "Copied"
 )
 
 type viewerRuntime struct {
@@ -27,6 +29,7 @@ type viewerRuntime struct {
 	topBar        *term.TopBar
 	parser        *term.InputParser
 	in            io.Reader
+	out           io.Writer
 	winSrc        WinSizeSource
 	exitRequested atomic.Bool
 
@@ -38,10 +41,12 @@ type viewerRuntime struct {
 	lastFrame   *media.Frame
 	renderMu    sync.Mutex
 
-	toastMu      sync.Mutex
-	toastTimer   *time.Timer
-	toastSeq     uint64
-	toastStopped bool
+	toastMu        sync.Mutex
+	toastTimer     *time.Timer
+	toastSeq       uint64
+	ctrlCHintTimer *time.Timer
+	ctrlCHintSeq   uint64
+	toastStopped   bool
 }
 
 func (v *viewerRuntime) workspaceSnapshot() protocol.WorkspaceState {
@@ -97,10 +102,22 @@ func (v *viewerRuntime) pumpControlFromServer(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if msg.Type == protocol.MessageTypeWorkspaceState && msg.WorkspaceState != nil {
-			v.applyWorkspaceState(*msg.WorkspaceState)
+		switch msg.Type {
+		case protocol.MessageTypeWorkspaceState:
+			if msg.WorkspaceState != nil {
+				v.applyWorkspaceState(*msg.WorkspaceState)
+			}
+		case protocol.MessageTypeClipboard:
+			if msg.Clipboard != nil && msg.Clipboard.Text != "" {
+				v.handleClipboard(msg.Clipboard.Text)
+			}
 		}
 	}
+}
+
+func (v *viewerRuntime) handleClipboard(text string) {
+	_ = term.WriteClipboardOSC52(v.out, text)
+	v.showToast(copiedToastText, false)
 }
 
 func (v *viewerRuntime) applyWorkspaceState(state protocol.WorkspaceState) {
@@ -197,10 +214,15 @@ func (v *viewerRuntime) handleCanvasResize(vp protocol.Viewport) {
 
 func (v *viewerRuntime) showToast(text string, alert bool) {
 	v.toastMu.Lock()
+	defer v.toastMu.Unlock()
+	v.showToastLocked(text, alert)
+}
+
+func (v *viewerRuntime) showToastLocked(text string, alert bool) {
 	if v.toastStopped {
-		v.toastMu.Unlock()
 		return
 	}
+	v.cancelCtrlCQuitHintLocked()
 	v.toastSeq++
 	seq := v.toastSeq
 	if v.toastTimer != nil {
@@ -211,7 +233,36 @@ func (v *viewerRuntime) showToast(text string, alert bool) {
 	v.toastTimer = time.AfterFunc(defaultToastDuration, func() {
 		v.clearToastIfCurrent(seq)
 	})
-	v.toastMu.Unlock()
+}
+
+func (v *viewerRuntime) scheduleCtrlCQuitHint() {
+	v.toastMu.Lock()
+	defer v.toastMu.Unlock()
+	if v.toastStopped {
+		return
+	}
+	v.cancelCtrlCQuitHintLocked()
+	seq := v.ctrlCHintSeq
+	v.ctrlCHintTimer = time.AfterFunc(ctrlCQuitHintDelay, func() {
+		v.showQuitHintIfCurrent(seq)
+	})
+}
+
+func (v *viewerRuntime) showQuitHintIfCurrent(seq uint64) {
+	v.toastMu.Lock()
+	defer v.toastMu.Unlock()
+	if v.toastStopped || v.ctrlCHintSeq != seq {
+		return
+	}
+	v.showToastLocked(quitHintToastText, true)
+}
+
+func (v *viewerRuntime) cancelCtrlCQuitHintLocked() {
+	v.ctrlCHintSeq++
+	if v.ctrlCHintTimer != nil {
+		v.ctrlCHintTimer.Stop()
+		v.ctrlCHintTimer = nil
+	}
 }
 
 func (v *viewerRuntime) clearToastIfCurrent(seq uint64) {
@@ -227,6 +278,7 @@ func (v *viewerRuntime) clearToastIfCurrent(seq uint64) {
 func (v *viewerRuntime) stopToast() {
 	v.toastMu.Lock()
 	v.toastStopped = true
+	v.cancelCtrlCQuitHintLocked()
 	if v.toastTimer != nil {
 		v.toastTimer.Stop()
 		v.toastTimer = nil

@@ -16,6 +16,8 @@ const (
 	MessageTypeTab            MessageType = "tab"
 	MessageTypeTakeover       MessageType = "takeover"
 	MessageTypeWorkspaceState MessageType = "workspace_state"
+	MessageTypePaste          MessageType = "paste"
+	MessageTypeClipboard      MessageType = "clipboard"
 )
 
 type Modifiers uint8
@@ -104,6 +106,14 @@ type TabEvent struct {
 type TakeoverEvent struct {
 	Space  string `json:"space"`
 	Paused bool   `json:"paused"`
+}
+
+type PasteEvent struct {
+	Text string `json:"text"`
+}
+
+type ClipboardEvent struct {
+	Text string `json:"text"`
 }
 
 type WorkspaceKind string
@@ -199,6 +209,8 @@ type ControlMessage struct {
 	Tab            *TabEvent       `json:"tab,omitzero"`
 	Takeover       *TakeoverEvent  `json:"takeover,omitzero"`
 	WorkspaceState *WorkspaceState `json:"workspace_state,omitzero"`
+	Paste          *PasteEvent     `json:"paste,omitzero"`
+	Clipboard      *ClipboardEvent `json:"clipboard,omitzero"`
 }
 
 func (m ControlMessage) Marshal() ([]byte, error) {

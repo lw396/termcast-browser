@@ -89,3 +89,28 @@ func TestTerminalOpenEntersRawModeAndCloseRestoresPTYTermios(t *testing.T) {
 			before.Iflag, before.Oflag, before.Lflag, after.Iflag, after.Oflag, after.Lflag)
 	}
 }
+
+func TestWriteClipboardOSC52EmitsValidSequence(t *testing.T) {
+	var out bytes.Buffer
+	if err := term.WriteClipboardOSC52(&out, ""); err != nil {
+		t.Fatalf("WriteClipboardOSC52(empty) error = %v", err)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("empty clipboard unexpectedly wrote %q", out.String())
+	}
+
+	if err := term.WriteClipboardOSC52(&out, "hello"); err != nil {
+		t.Fatalf("WriteClipboardOSC52(hello) error = %v", err)
+	}
+	if got, want := out.String(), "\x1b]52;c;aGVsbG8=\x07"; got != want {
+		t.Fatalf("OSC 52(hello) = %q, want %q", got, want)
+	}
+
+	out.Reset()
+	if err := term.WriteClipboardOSC52(&out, "你好\nworld!"); err != nil {
+		t.Fatalf("WriteClipboardOSC52(utf8) error = %v", err)
+	}
+	if got, want := out.String(), "\x1b]52;c;5L2g5aW9CndvcmxkIQ==\x07"; got != want {
+		t.Fatalf("OSC 52(utf8) = %q, want %q", got, want)
+	}
+}

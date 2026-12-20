@@ -114,6 +114,11 @@ func (d *Daemon) streamSession(ctx context.Context, stream sessionStream) error 
 		return fmt.Errorf("%w: %v", errBrowserDisconnected, err)
 	}
 
+	clipboardCh, err := stream.client.StartClipboard(streamCtx)
+	if err != nil {
+		return fmt.Errorf("%w: %v", errBrowserDisconnected, err)
+	}
+
 	stateCh, unsubState := stream.client.WatchState()
 	defer unsubState()
 
@@ -121,6 +126,7 @@ func (d *Daemon) streamSession(ctx context.Context, stream sessionStream) error 
 	var wg sync.WaitGroup
 	wg.Go(func() { watchBrowserDrop(streamCtx, stream.client.Done(), &browserDropped, cancel) })
 	wg.Go(func() { d.pumpWorkspaceStates(streamCtx, stream.sess, stateCh) })
+	wg.Go(func() { pumpClipboardEvents(streamCtx, stream.sess, clipboardCh) })
 
 	videoErrCh := make(chan error, 1)
 	wg.Go(func() {
@@ -234,6 +240,11 @@ func (d *Daemon) handleControlMessage(ctx context.Context, msg protocol.ControlM
 			return nil
 		}
 		return d.proxy.SetAgentPaused(msg.Takeover.Space, msg.Takeover.Paused)
+	case protocol.MessageTypePaste:
+		if msg.Paste == nil || msg.Paste.Text == "" {
+			return nil
+		}
+		return client.InsertText(ctx, msg.Paste.Text)
 	default:
 		return nil
 	}
@@ -290,6 +301,28 @@ func sendWorkspaceState(ctx context.Context, sess transport.Session, state proto
 		Type:           protocol.MessageTypeWorkspaceState,
 		WorkspaceState: &state,
 	})
+}
+
+func pumpClipboardEvents(ctx context.Context, sess transport.Session, texts <-chan string) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case text, ok := <-texts:
+			if !ok {
+				return
+			}
+			if text == "" {
+				continue
+			}
+			if err := sess.SendControl(ctx, protocol.ControlMessage{
+				Type:      protocol.MessageTypeClipboard,
+				Clipboard: &protocol.ClipboardEvent{Text: text},
+			}); err != nil {
+				return
+			}
+		}
+	}
 }
 
 func waitForBrowserRecovery(ctx context.Context, restarted <-chan struct{}) bool {
