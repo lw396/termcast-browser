@@ -16,6 +16,8 @@ const (
 	MessageTypeTab            MessageType = "tab"
 	MessageTypeTakeover        MessageType = "takeover"
 	MessageTypeWorkspaceState  MessageType = "workspace_state"
+	MessageTypePaste           MessageType = "paste"
+	MessageTypeClipboard       MessageType = "clipboard"
 	MessageTypeRequestKeyFrame MessageType = "request_keyframe"
 )
 
@@ -105,6 +107,14 @@ type TabEvent struct {
 type TakeoverEvent struct {
 	Space  string `json:"space"`
 	Paused bool   `json:"paused"`
+}
+
+type PasteEvent struct {
+	Text string `json:"text"`
+}
+
+type ClipboardEvent struct {
+	Text string `json:"text"`
 }
 
 type KeyFrameRequest struct {
@@ -204,6 +214,8 @@ type ControlMessage struct {
 	Tab            *TabEvent       `json:"tab,omitzero"`
 	Takeover        *TakeoverEvent   `json:"takeover,omitzero"`
 	WorkspaceState  *WorkspaceState  `json:"workspace_state,omitzero"`
+	Paste           *PasteEvent      `json:"paste,omitzero"`
+	Clipboard       *ClipboardEvent  `json:"clipboard,omitzero"`
 	RequestKeyFrame *KeyFrameRequest `json:"request_keyframe,omitzero"`
 }
 

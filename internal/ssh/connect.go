@@ -21,10 +21,12 @@ const (
 )
 
 type ConnectConfig struct {
-	Host       string
-	SSHBin     string
-	RemoteBin  string
-	SocketPath string
+	Host          string
+	SSHBin        string
+	RemoteBin     string
+	SocketPath    string
+	NoAutoInstall bool
+	LiveStderr    io.Writer
 }
 
 type Pipe struct {
@@ -57,16 +59,26 @@ func (p *Pipe) Stderr() string {
 	return p.stderr.String()
 }
 
+func (p *Pipe) StopLiveStderr() {
+	if p == nil || p.stderr == nil {
+		return
+	}
+	p.stderr.stopLive()
+}
+
 func BuildArgs(cfg ConnectConfig) ([]string, error) {
 	if strings.TrimSpace(cfg.Host) == "" {
 		return nil, errors.New("ssh: host is required")
 	}
 
 	remoteBin := cmp.Or(cfg.RemoteBin, DefaultRemoteBin)
-	args := make([]string, 0, 8)
+	args := make([]string, 0, 9)
 	args = append(args, "-T", "-e", "none", "--", cfg.Host, quoteRemoteArg(remoteBin), "connect")
 	if cfg.SocketPath != "" {
 		args = append(args, "--socket", quoteRemoteArg(cfg.SocketPath))
+	}
+	if cfg.NoAutoInstall {
+		args = append(args, "--no-auto-install")
 	}
 	return args, nil
 }
@@ -89,7 +101,7 @@ func Connect(ctx context.Context, cfg ConnectConfig) (*Pipe, error) {
 		return nil, fmt.Errorf("create ssh stdout pipe: %w", err)
 	}
 
-	stderr := &lockedBuffer{limit: maxStderrCapture}
+	stderr := &lockedBuffer{limit: maxStderrCapture, live: cfg.LiveStderr}
 	cmd.Stderr = stderr
 
 	if err := cmd.Start(); err != nil {
@@ -178,17 +190,27 @@ type lockedBuffer struct {
 	mu    sync.Mutex
 	buf   bytes.Buffer
 	limit int
+	live  io.Writer
 }
 
 func (b *lockedBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
+	if b.live != nil {
+		_, _ = b.live.Write(p)
+	}
 	remaining := b.limit - b.buf.Len()
 	if remaining > 0 {
 		_, _ = b.buf.Write(p[:min(len(p), remaining)])
 	}
 	return len(p), nil
+}
+
+func (b *lockedBuffer) stopLive() {
+	b.mu.Lock()
+	b.live = nil
+	b.mu.Unlock()
 }
 
 func (b *lockedBuffer) String() string {

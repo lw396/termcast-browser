@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -76,6 +79,58 @@ func TestRunConnectCanceledContextDoesNotAutostart(t *testing.T) {
 	}
 }
 
+func TestDialOrStartDaemonRunsBeforeAutostartOutsideStartTimeout(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	sockPath := filepath.Join(t.TempDir(), "bootstrap.sock")
+	ran := false
+	sentinelErr := errors.New("bootstrap failed cleanly")
+
+	_, err := DialOrStartDaemon(ctx, ConnectConfig{
+		SocketPath:   sockPath,
+		AutoStart:    true,
+		StartTimeout: 50 * time.Millisecond,
+		DaemonBin:    "/nonexistent-binary-must-not-run",
+		BeforeAutostart: func(ctx context.Context) error {
+			ran = true
+			time.Sleep(120 * time.Millisecond)
+			return sentinelErr
+		},
+	})
+	if !ran {
+		t.Fatal("BeforeAutostart was not called")
+	}
+	if !errors.Is(err, sentinelErr) {
+		t.Fatalf("DialOrStartDaemon() error = %v, want %v", err, sentinelErr)
+	}
+}
+
+func TestDialOrStartDaemonSkipsBeforeAutostartWhenDaemonRunning(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	sockPath := filepath.Join(t.TempDir(), "already-running.sock")
+	startEchoDaemon(t, ctx, sockPath)
+
+	called := false
+	conn, err := DialOrStartDaemon(ctx, ConnectConfig{
+		SocketPath: sockPath,
+		AutoStart:  true,
+		BeforeAutostart: func(ctx context.Context) error {
+			called = true
+			return errors.New("must not run when daemon is already alive")
+		},
+	})
+	if err != nil {
+		t.Fatalf("DialOrStartDaemon() error = %v", err)
+	}
+	_ = conn.Close()
+	if called {
+		t.Fatal("BeforeAutostart should not run when daemon is already listening")
+	}
+}
+
 func TestRunConnectAutostartDetachedAndDoesNotHoldStdio(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping subprocess build test in short mode")
@@ -95,6 +150,49 @@ func TestRunConnectAutostartDetachedAndDoesNotHoldStdio(t *testing.T) {
 	verifyHandshakeAndWorkspaceState(t, ctx, proc)
 	verifyCleanDisconnectWithoutFDLeak(t, proc)
 	verifyDaemonSurvivedDisconnect(t, ctx, sockPath)
+}
+
+func TestRunConnectAutostartIsolatedWhenDefaultCDPPortOccupied(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping subprocess build test in short mode")
+	}
+
+	occupyDefaultCDPPort(t)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	tmpDir := t.TempDir()
+	xdgData := filepath.Join(tmpDir, "xdg-data")
+	t.Setenv("XDG_DATA_HOME", xdgData)
+	t.Setenv("TERMCAST_CDP_ADDR", "127.0.0.1:0")
+
+	binPath := buildServeBinary(t, ctx, tmpDir)
+	sockPath := filepath.Join(tmpDir, "isolated.sock")
+	t.Cleanup(func() { killDaemonAtSocket(sockPath) })
+
+	proc := startConnectSubprocess(t, ctx, binPath, sockPath)
+	verifyHandshakeAndWorkspaceState(t, ctx, proc)
+	verifyCleanDisconnectWithoutFDLeak(t, proc)
+	verifyDaemonSurvivedDisconnect(t, ctx, sockPath)
+
+	profileDir := filepath.Join(xdgData, "termcast-browser", "profile")
+	if info, err := os.Stat(profileDir); err != nil || !info.IsDir() {
+		t.Fatalf("expected isolated profile dir %s to exist, err=%v", profileDir, err)
+	}
+}
+
+func occupyDefaultCDPPort(t *testing.T) {
+	t.Helper()
+	ln, err := net.Listen("tcp", DefaultCDPProxyAddr)
+	if err != nil {
+		if errors.Is(err, syscall.EADDRINUSE) {
+			t.Logf("%s already occupied externally", DefaultCDPProxyAddr)
+			return
+		}
+		t.Fatalf("net.Listen(%s) unexpected error = %v", DefaultCDPProxyAddr, err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
 }
 
 type connectSubprocess struct {

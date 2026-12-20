@@ -5,6 +5,7 @@ import (
 	"compress/zlib"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -1115,6 +1116,32 @@ func waitForOutputAfter(t *testing.T, exp outputExpect) {
 		time.Sleep(30 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for output after offset %d to contain %v", exp.offset, exp.wants)
+}
+
+func TestAttachBeforeConnectRunsBeforeDialAndTerminalOpen(t *testing.T) {
+	out := &syncBuffer{}
+	dialed := false
+	wantErr := errors.New("bootstrap failed")
+
+	err := attach.Run(t.Context(), attach.Config{
+		Stdout: out,
+		BeforeConnect: func(ctx context.Context) error {
+			return wantErr
+		},
+		DialLocal: func(ctx context.Context) (io.ReadWriteCloser, error) {
+			dialed = true
+			return nil, errors.New("should not dial")
+		},
+	})
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("attach.Run() error = %v, want %v", err, wantErr)
+	}
+	if dialed {
+		t.Fatal("DialLocal should not be called when BeforeConnect fails")
+	}
+	if strings.Contains(out.String(), "\x1b[?1049h") {
+		t.Fatalf("Alt Screen should not open when BeforeConnect fails, out=%q", out.String())
+	}
 }
 
 func waitForProbeOutput(t *testing.T, out *syncBuffer) {

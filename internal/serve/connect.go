@@ -17,13 +17,14 @@ const (
 )
 
 type ConnectConfig struct {
-	SocketPath   string
-	AutoStart    bool
-	DaemonBin    string
-	DaemonArgs   []string
-	StartTimeout time.Duration
-	Stdin        io.Reader
-	Stdout       io.Writer
+	SocketPath      string
+	AutoStart       bool
+	DaemonBin       string
+	DaemonArgs      []string
+	StartTimeout    time.Duration
+	Stdin           io.Reader
+	Stdout          io.Writer
+	BeforeAutostart func(ctx context.Context) error
 }
 
 func RunConnect(ctx context.Context, cfg ConnectConfig) error {
@@ -49,6 +50,11 @@ func DialOrStartDaemon(ctx context.Context, cfg ConnectConfig) (net.Conn, error)
 	}
 	if !cfg.AutoStart {
 		return nil, fmt.Errorf("host daemon is not running at %s (autostart disabled): %w", cfg.SocketPath, err)
+	}
+	if cfg.BeforeAutostart != nil {
+		if err := cfg.BeforeAutostart(ctx); err != nil {
+			return nil, err
+		}
 	}
 
 	proc, err := startDaemonDetached(cfg)

@@ -10,6 +10,7 @@ import (
 	"github.com/lw396/termcast-browser/internal/attach"
 	"github.com/lw396/termcast-browser/internal/media"
 	"github.com/lw396/termcast-browser/internal/serve"
+	"github.com/lw396/termcast-browser/internal/setup"
 	"github.com/lw396/termcast-browser/internal/ssh"
 	"github.com/urfave/cli/v2"
 )
@@ -33,6 +34,10 @@ func localAttachFlags() []cli.Flag {
 		&cli.StringFlag{
 			Name:  "codec",
 			Usage: "Preferred video codec (default: raw locally, h264 over SSH; options: raw, h264, vp8)",
+		},
+		&cli.BoolFlag{
+			Name:  "no-auto-install",
+			Usage: "Do not automatically download missing browser or ffmpeg dependencies",
 		},
 	}
 }
@@ -70,28 +75,63 @@ func runAttach(c *cli.Context) error {
 		return runLocalAttach(c)
 	}
 
+	codec := media.Codec(c.String("codec"))
+	noAutoInstall := c.Bool("no-auto-install")
+	progressOut := c.App.ErrWriter
+
+	var beforeConnect func(context.Context) error
+	if codec != media.CodecRaw {
+		beforeConnect = func(ctx context.Context) error {
+			_, err := setup.EnsureDependencies(ctx, setup.EnsureOptions{
+				NeedFFmpeg:    true,
+				NoAutoInstall: noAutoInstall,
+				Progress:      progressOut,
+			})
+			return err
+		}
+	}
+
 	return attach.Run(c.Context, attach.Config{
-		Host:       host,
-		SSHBin:     c.String("ssh-bin"),
-		RemoteBin:  c.String("remote-bin"),
-		SocketPath: c.String("socket"),
-		Codec:      media.Codec(c.String("codec")),
-		Stdin:      os.Stdin,
-		Stdout:     os.Stdout,
+		Host:          host,
+		SSHBin:        c.String("ssh-bin"),
+		RemoteBin:     c.String("remote-bin"),
+		SocketPath:    c.String("socket"),
+		Codec:         codec,
+		NoAutoInstall: noAutoInstall,
+		Stdin:         os.Stdin,
+		Stdout:        os.Stdout,
+		LiveStderr:    progressOut,
+		BeforeConnect: beforeConnect,
 	})
 }
 
 func runLocalAttach(c *cli.Context) error {
 	socketPath := cmp.Or(c.String("socket"), serve.DefaultSocketPath())
+	codec := media.Codec(c.String("codec"))
+	noAutoInstall := c.Bool("no-auto-install")
+	progressOut := c.App.ErrWriter
+	needFFmpeg := codec != "" && codec != media.CodecRaw
+
 	return attach.Run(c.Context, attach.Config{
-		SocketPath: socketPath,
-		Codec:      media.Codec(c.String("codec")),
-		Stdin:      os.Stdin,
-		Stdout:     os.Stdout,
+		SocketPath:    socketPath,
+		Codec:         codec,
+		NoAutoInstall: noAutoInstall,
+		Stdin:         os.Stdin,
+		Stdout:        os.Stdout,
+		LiveStderr:    progressOut,
 		DialLocal: func(ctx context.Context) (io.ReadWriteCloser, error) {
 			return serve.DialOrStartDaemon(ctx, serve.ConnectConfig{
 				SocketPath: socketPath,
 				AutoStart:  true,
+				BeforeAutostart: func(ctx context.Context) error {
+					_, err := setup.EnsureDependencies(ctx, setup.EnsureOptions{
+						NeedBrowser:   true,
+						NeedFFmpeg:    needFFmpeg,
+						NoAutoInstall: noAutoInstall,
+						Progress:      progressOut,
+					})
+					return err
+				},
 			})
 		},
 	})

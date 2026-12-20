@@ -108,23 +108,50 @@ type EncodedPacket struct {
 	KeyFrame  bool
 }
 
+type FFmpegSource string
+
+const (
+	FFmpegSourcePath       FFmpegSource = "path"
+	FFmpegSourcePlaywright FFmpegSource = "playwright"
+	FFmpegSourceManaged    FFmpegSource = "managed"
+)
+
+type FFmpegMatch struct {
+	Path   string
+	Source FFmpegSource
+}
+
 type FFmpegDiscoveryOptions struct {
 	PathEnv        string
 	PlaywrightDirs []string
+	ManagedDirs    []string
 }
 
 func DiscoverFFmpeg() (string, error) {
-	return DiscoverFFmpegIn(defaultFFmpegDiscoveryOptions())
+	match, err := DiscoverFFmpegDetailed()
+	return match.Path, err
+}
+
+func DiscoverFFmpegDetailed() (FFmpegMatch, error) {
+	return DiscoverFFmpegDetailedIn(defaultFFmpegDiscoveryOptions())
 }
 
 func DiscoverFFmpegIn(opts FFmpegDiscoveryOptions) (string, error) {
+	match, err := DiscoverFFmpegDetailedIn(opts)
+	return match.Path, err
+}
+
+func DiscoverFFmpegDetailedIn(opts FFmpegDiscoveryOptions) (FFmpegMatch, error) {
 	if pathBin := findFFmpegInPath(opts.PathEnv); pathBin != "" {
-		return pathBin, nil
+		return FFmpegMatch{Path: pathBin, Source: FFmpegSourcePath}, nil
 	}
 	if pwBin := findFFmpegInPlaywright(opts.PlaywrightDirs); pwBin != "" {
-		return pwBin, nil
+		return FFmpegMatch{Path: pwBin, Source: FFmpegSourcePlaywright}, nil
 	}
-	return "", errors.New("media: no ffmpeg binary found on PATH or in Playwright cache")
+	if managedBin := findFFmpegInManaged(opts.ManagedDirs); managedBin != "" {
+		return FFmpegMatch{Path: managedBin, Source: FFmpegSourceManaged}, nil
+	}
+	return FFmpegMatch{}, errors.New("media: no ffmpeg binary found on PATH, in Playwright cache, or in user-space ffmpeg directory")
 }
 
 func resolveFFmpegBinary(override string) (string, error) {
@@ -185,7 +212,31 @@ func defaultFFmpegDiscoveryOptions() FFmpegDiscoveryOptions {
 	return FFmpegDiscoveryOptions{
 		PathEnv:        os.Getenv("PATH"),
 		PlaywrightDirs: pwDirs,
+		ManagedDirs:    defaultManagedFFmpegDirs(),
 	}
+}
+
+func defaultManagedFFmpegDirs() []string {
+	if dataHome := os.Getenv("XDG_DATA_HOME"); dataHome != "" {
+		return []string{filepath.Join(dataHome, "termcast-browser", "ffmpeg")}
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		return []string{filepath.Join(home, ".local", "share", "termcast-browser", "ffmpeg")}
+	}
+	return nil
+}
+
+func findFFmpegInManaged(dirs []string) string {
+	for _, dir := range dirs {
+		if dir == "" {
+			continue
+		}
+		candidate := filepath.Join(dir, "ffmpeg")
+		if isExecutable(candidate) {
+			return candidate
+		}
+	}
+	return ""
 }
 
 func findFFmpegInPath(pathEnv string) string {

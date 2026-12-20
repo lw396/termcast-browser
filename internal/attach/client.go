@@ -44,6 +44,10 @@ type stderrProvider interface {
 	Stderr() string
 }
 
+type liveStderrStopper interface {
+	StopLiveStderr()
+}
+
 type Config struct {
 	Host            string
 	SSHBin          string
@@ -52,11 +56,14 @@ type Config struct {
 	Codec           media.Codec
 	Viewport        protocol.Viewport
 	FFmpegBin       string
+	NoAutoInstall   bool
 	QUICDialTimeout time.Duration
 	DisableQUIC     bool
 	Stdin           io.Reader
 	Stdout          io.Writer
+	LiveStderr      io.Writer
 	WinSize         WinSizeSource
+	BeforeConnect   func(ctx context.Context) error
 	DialLocal       func(ctx context.Context) (io.ReadWriteCloser, error)
 }
 
@@ -75,10 +82,12 @@ func NewClient(cfg Config) *Client {
 	return &Client{
 		cfg: cfg,
 		sshCfg: ssh.ConnectConfig{
-			Host:       cfg.Host,
-			SSHBin:     cfg.SSHBin,
-			RemoteBin:  cfg.RemoteBin,
-			SocketPath: cfg.SocketPath,
+			Host:          cfg.Host,
+			SSHBin:        cfg.SSHBin,
+			RemoteBin:     cfg.RemoteBin,
+			SocketPath:    cfg.SocketPath,
+			NoAutoInstall: cfg.NoAutoInstall,
+			LiveStderr:    cfg.LiveStderr,
 		},
 	}
 }
@@ -99,6 +108,9 @@ func (c *Client) Connect(ctx context.Context) (protocol.ServerHello, error) {
 	hello, err := c.performHandshake(ctx, conn)
 	if err != nil {
 		return protocol.ServerHello{}, err
+	}
+	if stopper, ok := conn.(liveStderrStopper); ok {
+		stopper.StopLiveStderr()
 	}
 
 	sw := transport.NewSwitchableSession(transport.NewStreamSession(conn))
@@ -134,6 +146,14 @@ func (c *Client) Session() transport.Session {
 
 func (c *Client) Run(ctx context.Context) error {
 	winSrc, initialWS := c.prepareInitialViewport()
+	if c.cfg.BeforeConnect != nil {
+		if err := c.cfg.BeforeConnect(ctx); err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+	}
 	if err := c.ensureConnected(ctx); err != nil {
 		return err
 	}
@@ -174,6 +194,7 @@ func (c *Client) Run(ctx context.Context) error {
 		topBar:      topBar,
 		parser:      parser,
 		in:          probeRes.Input,
+		out:         out,
 		winSrc:      winSrc,
 		canvasW:     c.cfg.Viewport.Width,
 		canvasH:     c.cfg.Viewport.Height,

@@ -102,6 +102,46 @@ func TestWorkspaceStateQueries(t *testing.T) {
 	}
 }
 
+func TestControlMessagePasteAndClipboardRoundTrip(t *testing.T) {
+	pasteMsg := ControlMessage{
+		Type:  MessageTypePaste,
+		Paste: &PasteEvent{Text: "hello\n世界! <>&\"'"},
+	}
+	rawPaste, err := pasteMsg.Marshal()
+	if err != nil {
+		t.Fatalf("Marshal(paste) error = %v", err)
+	}
+	if !strings.Contains(string(rawPaste), `"type":"paste"`) || strings.Contains(string(rawPaste), `"clipboard"`) {
+		t.Fatalf("unexpected paste wire JSON: %s", rawPaste)
+	}
+	gotPaste, err := UnmarshalControlMessage(rawPaste)
+	if err != nil {
+		t.Fatalf("UnmarshalControlMessage(paste) error = %v", err)
+	}
+	if gotPaste.Type != MessageTypePaste || gotPaste.Paste == nil || gotPaste.Paste.Text != pasteMsg.Paste.Text {
+		t.Fatalf("paste round-trip = %+v, want %+v", gotPaste, pasteMsg)
+	}
+
+	clipMsg := ControlMessage{
+		Type:      MessageTypeClipboard,
+		Clipboard: &ClipboardEvent{Text: "copied\n中文"},
+	}
+	rawClip, err := clipMsg.Marshal()
+	if err != nil {
+		t.Fatalf("Marshal(clipboard) error = %v", err)
+	}
+	if !strings.Contains(string(rawClip), `"type":"clipboard"`) || strings.Contains(string(rawClip), `"paste"`) {
+		t.Fatalf("unexpected clipboard wire JSON: %s", rawClip)
+	}
+	gotClip, err := UnmarshalControlMessage(rawClip)
+	if err != nil {
+		t.Fatalf("UnmarshalControlMessage(clipboard) error = %v", err)
+	}
+	if gotClip.Type != MessageTypeClipboard || gotClip.Clipboard == nil || gotClip.Clipboard.Text != clipMsg.Clipboard.Text {
+		t.Fatalf("clipboard round-trip = %+v, want %+v", gotClip, clipMsg)
+	}
+}
+
 func TestRequestKeyFrameControlMessageRoundTrip(t *testing.T) {
 	orig := ControlMessage{
 		Type:            MessageTypeRequestKeyFrame,

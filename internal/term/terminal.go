@@ -1,6 +1,7 @@
 package term
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -10,12 +11,12 @@ import (
 )
 
 const (
-	enterAltScreen      = "\x1b[?1049h"
-	exitAltScreen       = "\x1b[?1049l"
-	hideCursor          = "\x1b[?25l"
-	showCursor          = "\x1b[?25h"
-	enableKittyKeyboard = "\x1b[>31u"
-	disableKittyKey     = "\x1b[<u"
+	enterAltScreen        = "\x1b[?1049h"
+	exitAltScreen         = "\x1b[?1049l"
+	hideCursor            = "\x1b[?25l"
+	showCursor            = "\x1b[?25h"
+	enableKittyKeyboard   = "\x1b[>31u"
+	disableKittyKey       = "\x1b[<u"
 	enableSGRMouse        = "\x1b[?1002h\x1b[?1006h"
 	disableSGRMouse       = "\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l"
 	enableBracketedPaste  = "\x1b[?2004h"
@@ -73,6 +74,18 @@ func Open(in io.Reader, out io.Writer) (*Terminal, error) {
 
 func (t *Terminal) Out() io.Writer {
 	return t.out
+}
+
+func FormatOSC52(text string) string {
+	return "\x1b]52;c;" + base64.StdEncoding.EncodeToString([]byte(text)) + "\x07"
+}
+
+func WriteClipboardOSC52(out io.Writer, text string) error {
+	if out == nil || text == "" {
+		return nil
+	}
+	_, err := io.WriteString(out, FormatOSC52(text))
+	return err
 }
 
 func (t *Terminal) Close() error {

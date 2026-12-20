@@ -1,8 +1,15 @@
 package cli
 
 import (
+	"context"
+	"fmt"
+	"runtime"
+	"strings"
+	"time"
+
 	"github.com/lw396/termcast-browser/internal/media"
 	"github.com/lw396/termcast-browser/internal/serve"
+	"github.com/lw396/termcast-browser/internal/setup"
 	"github.com/urfave/cli/v2"
 )
 
@@ -55,18 +62,43 @@ func serveFlags() []cli.Flag {
 			Usage: "Default video codec (h264, vp8, or raw)",
 			Value: string(media.DefaultCodec),
 		},
+		&cli.BoolFlag{
+			Name:  "no-auto-install",
+			Usage: "Do not automatically download missing browser dependency",
+		},
 	}
 }
 
 func runServe(c *cli.Context) error {
-	return serve.RunDaemon(c.Context, serve.DaemonConfig{
+	chromeBin := c.String("chrome-bin")
+	if c.String("cdp-url") == "" && chromeBin == "" {
+		resolved, err := setup.EnsureBrowser(c.Context, setup.ChromeOptions{
+			NoAutoInstall: c.Bool("no-auto-install"),
+			Progress:      c.App.ErrWriter,
+		})
+		if err != nil {
+			return err
+		}
+		chromeBin = resolved
+	}
+
+	err := serve.RunDaemon(c.Context, serve.DaemonConfig{
 		SocketPath:     c.String("socket"),
 		CDPProxyAddr:   c.String("cdp-addr"),
 		QUICAddr:       c.String("quic-addr"),
 		ExternalCDPURL: c.String("cdp-url"),
 		UserDataDir:    c.String("user-data-dir"),
-		ChromeBin:      c.String("chrome-bin"),
+		ChromeBin:      chromeBin,
 		InitialURL:     c.String("initial-url"),
 		Codec:          media.Codec(c.String("codec")),
 	})
+	if err != nil && runtime.GOOS == "linux" && chromeBin != "" {
+		diagCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if diag, diagErr := setup.DiagnoseBrowserLibs(diagCtx, chromeBin); diagErr == nil && len(diag.Missing) > 0 {
+			return fmt.Errorf("%w (missing shared libraries: %s; install with: %s)",
+				err, strings.Join(diag.Missing, ", "), diag.InstallHint)
+		}
+	}
+	return err
 }
