@@ -2,10 +2,11 @@
 
 A single-binary (`CGO_ENABLED=0`) **Personal Browser** shared by a human user and AI coding agents, rendered and controlled directly inside a local terminal.
 
-- **Local & Remote Modes**: Run `termcast-browser` locally with lossless `raw` frame passthrough (no SSH, no `ffmpeg`), or `termcast-browser attach <ssh-host>` to stream a remote browser over SSH `stdin`/`stdout` (H.264 / VP8) with zero manual port forwarding.
+- **Local & Remote Modes**: Run `termcast-browser` locally with lossless `raw` frame passthrough (no SSH, no `ffmpeg`), or `termcast-browser attach <ssh-host>` to stream a remote browser over SSH `stdin`/`stdout` (H.264 / VP8) with automatic `quic-go` UDP fast-path upgrade and silent SSH fallback.
 - **Human + AI Agent Isolation**: The **Personal Browser** supervised by the **Host Daemon** holds persistent logins and cookies and exposes a thin CDP proxy on `127.0.0.1:9222`. **User Space** and **Agent Space** tabs share logins while preventing agents from stealing your focus or closing your personal tabs.
-- **Zero-`sudo` User-Space Onboarding**: Automatically reuses existing Chrome/Chromium/Playwright installations or downloads official Chrome for Testing and verified static `ffmpeg` into `$XDG_DATA_HOME/termcast-browser` with live pre-canvas progress.
-- **Native Terminal Rendering**: 2-row native TUI top bar (tabs, address bar, CJK IME support, OSC 10/11 adaptive theme) + zero-copy Kitty Graphics Protocol (`t=s` POSIX shared memory → `t=f` → `t=d,o=z`) webpage canvas + bidirectional clipboard sync (`Input.insertText` paste + OSC 52 copy).
+- **Zero-`sudo` User-Space Onboarding**: Automatically reuses existing Chrome/Chromium/Playwright installations or downloads official Chrome for Testing, verified static `ffmpeg`, and matching remote GitHub Release binaries into user space with live pre-canvas progress.
+- **Low-Latency Streaming & Hardware Acceleration**: Probes platform hardware encoders (`h264_videotoolbox`, `h264_nvenc`, `h264_vaapi` with automatic software fallback), adapts bitrate dynamically, and recovers rapidly from packet loss via `request_keyframe` (PLI).
+- **Native Terminal Rendering & Daily-Driver UX**: 2-row native TUI top bar (tabs, address bar, CJK IME support, OSC 10/11 adaptive theme) + zero-copy Kitty Graphics Protocol (`t=s` POSIX shared memory → `t=f` → `t=d,o=z`) + HiDPI (`--dpr`) & zoom (`Ctrl+=`/`Ctrl+-`/`Ctrl+0`) + bidirectional clipboard sync (`Input.insertText` paste + OSC 52 copy) + automatic reconnect with preemption guard.
 - **Self-Contained Multiplexer Plugins**: Built-in `rex` and `herdr` adapters embedded directly in the binary via `//go:embed` with automatic config backups, idempotent marker blocks, `--dry-run`, and `--uninstall`.
 
 ---
@@ -37,7 +38,7 @@ termcast-browser --version
 
 ### Build from Source
 
-Requires Go 1.24+ (built with `CGO_ENABLED=0`, zero C dependencies):
+Requires Go 1.27+ (matching `go.mod`; built with `CGO_ENABLED=0`, zero C dependencies):
 
 ```sh
 CGO_ENABLED=0 go build -o ~/.local/bin/termcast-browser .
@@ -73,7 +74,7 @@ termcast-browser
 termcast-browser attach
 ```
 
-### 3. Remote Mode (Over SSH)
+### 3. Remote Mode (SSH + Automatic QUIC UDP Fast-Path)
 
 Connect to any remote Linux/macOS host using your existing `~/.ssh/config`, `ProxyJump`, and `ssh-agent`:
 
@@ -82,11 +83,12 @@ termcast-browser attach devbox
 termcast-browser attach alice@gpu-01
 ```
 
-On the remote host, `attach` automatically invokes `termcast-browser connect`, which:
+On the remote host, `attach` automatically ensures the remote binary is present (syncing the matching GitHub Release into `~/.local/bin/termcast-browser` with SHA256 verification when missing, and never silently killing a running **Host Daemon** on version mismatch) and invokes `termcast-browser connect`, which:
 
 1. Downloads any missing remote user-space dependencies (Chrome / `ffmpeg`) in the foreground while streaming progress to your local terminal (unless `--no-auto-install` is set).
 2. Lazily starts the persistent **Host Daemon** (`termcast-browser serve`) detached in the background so your **Personal Browser** and AI agents keep running after you disconnect.
-3. Bridges the **Viewing Session** over SSH `stdin`/`stdout`.
+3. Renders the first frame immediately over SSH `stdin`/`stdout`, while racing a 300ms `quic-go` UDP probe using the SPKI fingerprint and one-time token from the encrypted SSH handshake. When UDP is reachable (Tailscale, LAN, or a VPS with UDP port `9223` open), the **Viewing Session** atomically hot-upgrades to QUIC and closes SSH; when UDP is blocked, it silently stays on SSH.
+4. Automatically reconnects with exponential backoff on transient network drops or laptop sleep/wake (while exiting cleanly without reconnecting if preempted by a newer **Viewer**).
 
 ---
 
@@ -181,6 +183,8 @@ In canvas focus mode, almost all keys (including `Ctrl+C` and `Esc`) are forward
 | `Ctrl+Shift+W` or click `×` | Close the current **Focused Page** |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Switch to next / previous tab across **User Space** and **Agent Space** |
 | `Ctrl+Shift+P` | Pause / resume AI agent writes for the focused **Agent Space** (human takeover) |
+| `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom in / zoom out / reset page zoom (reflows **User Space** without disturbing **Agent Space** layout) |
+| `r` (while reconnecting) | Retry reconnection immediately (or press `Ctrl+Q` to cancel and exit) |
 | Top bar `◀` / `▶` / `↻` | Back / Forward / Reload |
 | Terminal paste (Bracketed Paste) | Sent as a single `paste` message via CDP `Input.insertText` (or inserts into address bar when focused) |
 | Webpage copy (`Ctrl+C` / Copy button) | Synced back to local clipboard via OSC 52 with a `Copied` toast |
@@ -199,14 +203,16 @@ termcast-browser doctor
 
 1. **Browser**: Detects system Chrome/Chromium, Playwright Chromium, or user-space Chrome for Testing (`$XDG_DATA_HOME/termcast-browser/browsers/`).
 2. **Linux Shared Libraries**: Runs `ldd` against the detected Chrome binary and prints a copyable `apt-get` / `dnf` / `pacman` command if headless Linux libraries (such as `libnss3`, `libgbm1`, `libasound2`) are missing—`termcast-browser` never runs `sudo`.
-3. **FFmpeg**: Checks system or managed static `ffmpeg` (optional for local `raw` mode, required for remote H.264/VP8 streaming).
+3. **FFmpeg & Hardware Encoder**: Checks system or managed static `ffmpeg` (optional for local `raw` mode, required for remote H.264/VP8 streaming) and probes available hardware encoders (`h264_videotoolbox`, `h264_nvenc`, `h264_vaapi`).
 4. **Terminal**: Probes Kitty Graphics Protocol capability (`t=s` shared memory, `t=f` temp file, or `t=d,o=z` inline zlib). Use a Kitty-Graphics-capable terminal (Ghostty, Kitty, WezTerm, Rex, Herdr with `kitty_graphics = true`).
 5. **Plugins**: Reports detected terminal multiplexers (`rex`, `herdr`) and whether each plugin is installed.
 
 ### Common Tips
 
 - **Disable automatic downloads**: Pass `--no-auto-install` to `attach`, `connect`, `serve`, or `setup` to forbid network downloads.
-- **Custom codec**: Pass `--codec raw|h264|vp8` to `attach` or `serve` (defaults to `raw` locally and `h264` over SSH).
+- **Custom codec & hardware acceleration**: Pass `--codec raw|h264|vp8` to `attach` or `serve` (defaults to `raw` locally and `h264` over SSH), and `--hwaccel auto|off` (or `TERMCAST_HWACCEL`) to `serve`.
+- **Configure QUIC UDP port**: **Host Daemon** listens on UDP `:9223` by default (falling back to an ephemeral port if busy); pass `serve --quic-addr :9223` (or `TERMCAST_QUIC_ADDR`) to pin a firewall port, or `--quic-addr=off` to disable UDP.
+- **HiDPI scaling**: Pass `--dpr auto|<float>` (e.g., `--dpr 2`) to `termcast-browser` or `attach` to control Retina/HiDPI rendering.
 - **Attach to an existing Chrome**: Run `termcast-browser serve --cdp-url http://127.0.0.1:9229` to attach the **Host Daemon** to an external browser without managing its lifecycle.
 - **Inspect Host Daemon flags**: Run `termcast-browser serve --help` or `termcast-browser attach --help`.
 

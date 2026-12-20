@@ -16,7 +16,7 @@ import (
 func serveCommand() *cli.Command {
 	return &cli.Command{
 		Name:   "serve",
-		Usage:  "Run the remote Host Daemon managing the Personal Browser and CDP proxy",
+		Usage:  "Run the Host Daemon managing the Personal Browser and CDP proxy",
 		Flags:  serveFlags(),
 		Action: runServe,
 	}
