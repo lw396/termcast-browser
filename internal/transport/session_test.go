@@ -97,3 +97,52 @@ func TestSessionErrStateAndVideoSendStats(t *testing.T) {
 		t.Fatalf("unexpected VideoSendStats = %+v", stats)
 	}
 }
+
+func TestGOPVideoGateProtectsInterFrameAndAllowsRawOverwrite(t *testing.T) {
+	ch := make(chan VideoPacket, 2)
+	done := make(chan struct{})
+	var drops atomic.Uint64
+	var dropCallbacks int
+	target := videoEnqueueTarget{
+		ch:          ch,
+		done:        done,
+		dropCounter: &drops,
+		onDrop:      func() { dropCallbacks++ },
+	}
+
+	var gate gopVideoGate
+	// Fill queue with KeyFrame #0 + P-frame #1.
+	_ = gate.enqueue(t.Context(), target, VideoPacket{Codec: "h264", Data: []byte("k0"), KeyFrame: true})
+	_ = gate.enqueue(t.Context(), target, VideoPacket{Codec: "h264", Data: []byte("p1")})
+	// Overflow with P-frame #2 -> must drop #2 (preserving k0, p1) and mark GOP broken.
+	_ = gate.enqueue(t.Context(), target, VideoPacket{Codec: "h264", Data: []byte("p2")})
+	if got := string((<-ch).Data); got != "k0" {
+		t.Fatalf("first pkt = %q, want k0", got)
+	}
+	if got := string((<-ch).Data); got != "p1" {
+		t.Fatalf("second pkt = %q, want p1", got)
+	}
+	// Even with empty queue, subsequent P-frame #3 must be dropped until a KeyFrame arrives.
+	_ = gate.enqueue(t.Context(), target, VideoPacket{Codec: "h264", Data: []byte("p3")})
+	if len(ch) != 0 {
+		t.Fatalf("orphaned P-frame p3 was enqueued while awaiting keyframe")
+	}
+	if dropCallbacks < 2 || drops.Load() < 2 {
+		t.Fatalf("drops=%d callbacks=%d, want >=2", drops.Load(), dropCallbacks)
+	}
+	// Next KeyFrame resets the gate cleanly.
+	_ = gate.enqueue(t.Context(), target, VideoPacket{Codec: "h264", Data: []byte("k4"), KeyFrame: true})
+	if got := string((<-ch).Data); got != "k4" {
+		t.Fatalf("recovery keyframe = %q, want k4", got)
+	}
+	// Raw frames still overwrite oldest freely without gating.
+	for _, id := range []string{"r1", "r2", "r3"} {
+		_ = gate.enqueue(t.Context(), target, VideoPacket{Codec: "raw", Data: []byte(id)})
+	}
+	if got := string((<-ch).Data); got != "r2" {
+		t.Fatalf("raw pkt 1 = %q, want r2", got)
+	}
+	if got := string((<-ch).Data); got != "r3" {
+		t.Fatalf("raw pkt 2 = %q, want r3", got)
+	}
+}

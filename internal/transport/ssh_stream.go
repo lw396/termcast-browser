@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	defaultVideoQueueSize   = 4
+	defaultVideoQueueSize   = 16
 	defaultControlQueueSize = 64
 	videoHeaderMinSize      = 10
 	videoFlagKeyFrame       = 1 << 0
@@ -32,10 +32,13 @@ type controlWriteReq struct {
 type StreamSession struct {
 	conn io.ReadWriteCloser
 
-	ctrlIn   chan protocol.ControlMessage
-	videoIn  chan VideoPacket
-	ctrlOut  chan controlWriteReq
-	videoOut chan VideoPacket
+	ctrlIn     chan protocol.ControlMessage
+	videoIn    chan VideoPacket
+	ctrlOut    chan controlWriteReq
+	videoOut   chan VideoPacket
+	videoDrops chan struct{}
+	sendGate   gopVideoGate
+	recvGate   gopVideoGate
 
 	done            chan struct{}
 	closeOnce       sync.Once
@@ -56,6 +59,7 @@ func NewStreamSession(conn io.ReadWriteCloser) *StreamSession {
 		videoIn:    make(chan VideoPacket, defaultVideoQueueSize),
 		ctrlOut:    make(chan controlWriteReq, defaultControlQueueSize),
 		videoOut:   make(chan VideoPacket, defaultVideoQueueSize),
+		videoDrops: make(chan struct{}, 1),
 		done:       make(chan struct{}),
 		writeStop:  make(chan struct{}),
 		writerDone: make(chan struct{}),
@@ -63,6 +67,22 @@ func NewStreamSession(conn io.ReadWriteCloser) *StreamSession {
 	go s.readerLoop()
 	go s.writerLoop()
 	return s
+}
+
+func (s *StreamSession) VideoDrops() <-chan struct{} {
+	return s.videoDrops
+}
+
+func (s *StreamSession) notifyVideoDrop() {
+	select {
+	case <-s.done:
+		return
+	default:
+	}
+	select {
+	case s.videoDrops <- struct{}{}:
+	default:
+	}
 }
 
 func (s *StreamSession) SendVideo(ctx context.Context, pkt VideoPacket) error {
@@ -79,7 +99,7 @@ func (s *StreamSession) SendVideo(ctx context.Context, pkt VideoPacket) error {
 		Timestamp: pkt.Timestamp,
 		KeyFrame:  pkt.KeyFrame,
 	}
-	return enqueueLatestVideo(ctx, videoEnqueueTarget{
+	return s.sendGate.enqueue(ctx, videoEnqueueTarget{
 		ch:          s.videoOut,
 		done:        s.done,
 		errFn:       s.errState.get,
@@ -208,10 +228,11 @@ func (s *StreamSession) dispatchInbound(frame rawFrame) error {
 		if err != nil {
 			return err
 		}
-		_ = enqueueLatestVideo(context.Background(), videoEnqueueTarget{
-			ch:    s.videoIn,
-			done:  s.done,
-			errFn: s.errState.get,
+		_ = s.recvGate.enqueue(context.Background(), videoEnqueueTarget{
+			ch:     s.videoIn,
+			done:   s.done,
+			errFn:  s.errState.get,
+			onDrop: s.notifyVideoDrop,
 		}, pkt)
 		return nil
 	default:

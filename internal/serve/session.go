@@ -15,7 +15,12 @@ import (
 	"github.com/lw396/termcast-browser/internal/transport"
 )
 
-const minPLIInterval = 150 * time.Millisecond
+const (
+	minPLIInterval      = 150 * time.Millisecond
+	dropRecoverDelay    = 120 * time.Millisecond
+	cdpInputTimeout     = 500 * time.Millisecond
+	cdpControlTimeout   = 2 * time.Second
+)
 
 type sessionStream struct {
 	sess             transport.Session
@@ -248,23 +253,43 @@ func pumpCapturedFrames(ctx context.Context, p framePump) error {
 	var lastFrame *chrome.CapturedFrame
 	var lastPLI time.Time
 	feedback := newBitrateFeedback(p)
+	prevDropped := currentDroppedVideoFrames(p.sess)
+	recoverTimer := time.NewTimer(time.Hour)
+	recoverTimer.Stop()
+	defer recoverTimer.Stop()
+	recoverPending := false
 
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-p.keyFrameRequests:
+			recoverPending = false
+			recoverTimer.Stop()
 			if err := forceAndReencodeKeyFrame(ctx, p.sess, p.enc, lastFrame); err != nil {
 				return err
 			}
+			prevDropped = currentDroppedVideoFrames(p.sess)
 		case <-p.pliRequests:
 			if time.Since(lastPLI) < minPLIInterval {
 				continue
 			}
 			lastPLI = time.Now()
+			recoverPending = false
+			recoverTimer.Stop()
 			if err := forceAndReencodeKeyFrame(ctx, p.sess, p.enc, lastFrame); err != nil {
 				return err
 			}
+			prevDropped = currentDroppedVideoFrames(p.sess)
+		case <-recoverTimer.C:
+			if !recoverPending {
+				continue
+			}
+			recoverPending = false
+			if err := forceAndReencodeKeyFrame(ctx, p.sess, p.enc, lastFrame); err != nil {
+				return err
+			}
+			prevDropped = currentDroppedVideoFrames(p.sess)
 		case captured, ok := <-p.frames:
 			if !ok {
 				return nil
@@ -276,8 +301,23 @@ func pumpCapturedFrames(ctx context.Context, p framePump) error {
 				return err
 			}
 			feedback.observe(captured, sendDur)
+			if cur := currentDroppedVideoFrames(p.sess); cur > prevDropped {
+				prevDropped = cur
+				if !recoverPending {
+					recoverPending = true
+					recoverTimer.Reset(dropRecoverDelay)
+				}
+			}
 		}
 	}
+}
+
+func currentDroppedVideoFrames(sess transport.Session) uint64 {
+	provider, ok := sess.(transport.VideoSendStatsProvider)
+	if !ok {
+		return 0
+	}
+	return provider.VideoSendStats().DroppedFrames
 }
 
 func forceAndReencodeKeyFrame(ctx context.Context, sess transport.Session, enc media.Encoder, lastFrame *chrome.CapturedFrame) error {
@@ -330,33 +370,39 @@ func (d *Daemon) pumpControlMessages(ctx context.Context, sess transport.Session
 	}
 }
 
+func callWithTimeout(ctx context.Context, timeout time.Duration, fn func(context.Context) error) error {
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return fn(callCtx)
+}
+
 func (d *Daemon) handleControlMessage(ctx context.Context, msg protocol.ControlMessage, client *chrome.Client, pliCh chan<- struct{}) error {
 	switch msg.Type {
 	case protocol.MessageTypeMouse:
 		if msg.Mouse == nil {
 			return nil
 		}
-		return client.DispatchMouse(ctx, *msg.Mouse)
+		return callWithTimeout(ctx, cdpInputTimeout, func(c context.Context) error { return client.DispatchMouse(c, *msg.Mouse) })
 	case protocol.MessageTypeKey:
 		if msg.Key == nil {
 			return nil
 		}
-		return client.DispatchKey(ctx, *msg.Key)
+		return callWithTimeout(ctx, cdpInputTimeout, func(c context.Context) error { return client.DispatchKey(c, *msg.Key) })
 	case protocol.MessageTypeResize:
 		if msg.Resize == nil || msg.Resize.Width <= 0 || msg.Resize.Height <= 0 {
 			return nil
 		}
-		return client.SetViewport(ctx, *msg.Resize)
+		return callWithTimeout(ctx, cdpControlTimeout, func(c context.Context) error { return client.SetViewport(c, *msg.Resize) })
 	case protocol.MessageTypeNavigate:
 		if msg.Navigate == nil {
 			return nil
 		}
-		return handleNavigateControl(ctx, client, *msg.Navigate)
+		return callWithTimeout(ctx, cdpControlTimeout, func(c context.Context) error { return handleNavigateControl(c, client, *msg.Navigate) })
 	case protocol.MessageTypeTab:
 		if msg.Tab == nil {
 			return nil
 		}
-		return handleTabControl(ctx, client, *msg.Tab)
+		return callWithTimeout(ctx, cdpControlTimeout, func(c context.Context) error { return handleTabControl(c, client, *msg.Tab) })
 	case protocol.MessageTypeTakeover:
 		if msg.Takeover == nil || d.proxy == nil {
 			return nil
@@ -366,12 +412,12 @@ func (d *Daemon) handleControlMessage(ctx context.Context, msg protocol.ControlM
 		if msg.Paste == nil || msg.Paste.Text == "" {
 			return nil
 		}
-		return client.InsertText(ctx, msg.Paste.Text)
+		return callWithTimeout(ctx, cdpInputTimeout, func(c context.Context) error { return client.InsertText(c, msg.Paste.Text) })
 	case protocol.MessageTypeZoom:
 		if msg.Zoom == nil {
 			return nil
 		}
-		return client.Zoom(ctx, msg.Zoom.Action)
+		return callWithTimeout(ctx, cdpControlTimeout, func(c context.Context) error { return client.Zoom(c, msg.Zoom.Action) })
 	case protocol.MessageTypeRequestKeyFrame:
 		select {
 		case pliCh <- struct{}{}:

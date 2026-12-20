@@ -47,11 +47,19 @@ func (c *Client) handleTargetCreated(evt cdpEvent) {
 		return
 	}
 	c.upsertPageLocked(info, "")
+	shouldFocus := c.focusedPageID == info.OpenerID
 	c.mu.Unlock()
 	if c.proxy != nil {
 		c.proxy.RegisterUserPage(info.TargetID)
 	}
 	c.notifyState()
+	if shouldFocus {
+		go func(targetID string) {
+			ctx, cancel := context.WithTimeout(context.Background(), cdpAckTimeout)
+			defer cancel()
+			_ = c.SelectPage(ctx, targetID)
+		}(info.TargetID)
+	}
 }
 
 func (c *Client) handleTargetInfoChanged(evt cdpEvent) {

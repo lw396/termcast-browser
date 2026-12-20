@@ -6,9 +6,12 @@ import (
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/lw396/termcast-browser/internal/protocol"
 )
+
+const cdpMetricsTimeout = 750 * time.Millisecond
 
 func (c *Client) FocusedPageID() string {
 	c.mu.Lock()
@@ -180,6 +183,9 @@ func (c *Client) snapshotForSelect(pageID string) (selectPageSnapshot, error) {
 }
 
 func (c *Client) resolveSelectedMetrics(ctx context.Context, sessionID string, snap selectPageSnapshot) pageMetrics {
+	metricsCtx, cancel := context.WithTimeout(ctx, cdpMetricsTimeout)
+	defer cancel()
+
 	next := pageMetrics{width: snap.curW, height: snap.curH}
 	if snap.kind == protocol.WorkspaceUser {
 		if snap.vp.Width > 0 && snap.vp.Height > 0 {
@@ -187,19 +193,19 @@ func (c *Client) resolveSelectedMetrics(ctx context.Context, sessionID string, s
 			// browser window size; clearing first prevents EmulationHandler from
 			// short-circuiting an identical override.
 			if snap.sessionID != "" {
-				_, _ = c.call(ctx, cdpRequest{
+				_, _ = c.call(metricsCtx, cdpRequest{
 					Method:    "Emulation.clearDeviceMetricsOverride",
 					SessionID: sessionID,
 				})
 			}
 			eff := effectiveViewport(snap.vp, snap.zoom)
-			if err := c.applyViewportToSession(ctx, sessionID, eff); err == nil {
+			if err := c.applyViewportToSession(metricsCtx, sessionID, eff); err == nil {
 				return pageMetrics{width: eff.Width, height: eff.Height}
 			}
 		}
 		return next
 	}
-	if m, err := c.queryLayoutMetrics(ctx, sessionID); err == nil && m.width > 0 && m.height > 0 {
+	if m, err := c.queryLayoutMetrics(metricsCtx, sessionID); err == nil && m.width > 0 && m.height > 0 {
 		return m
 	}
 	return next

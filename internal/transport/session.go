@@ -77,6 +77,73 @@ type videoEnqueueTarget struct {
 	onDrop      func()
 }
 
+func isInterFrameCodec(codec string) bool {
+	return codec != "" && codec != "raw"
+}
+
+type gopVideoGate struct {
+	mu               sync.Mutex
+	awaitingKeyFrame bool
+}
+
+func (g *gopVideoGate) markBroken() {
+	g.mu.Lock()
+	g.awaitingKeyFrame = true
+	g.mu.Unlock()
+}
+
+func (g *gopVideoGate) enqueue(ctx context.Context, target videoEnqueueTarget, pkt VideoPacket) error {
+	if !isInterFrameCodec(pkt.Codec) {
+		return enqueueLatestVideo(ctx, target, pkt)
+	}
+	if err := checkSessionSendable(ctx, target.done, target.errFn); err != nil {
+		return err
+	}
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	if pkt.KeyFrame {
+		g.awaitingKeyFrame = false
+		drainVideoQueue(target)
+		return enqueueLatestVideo(ctx, target, pkt)
+	}
+	if g.awaitingKeyFrame {
+		recordVideoDrop(target)
+		return nil
+	}
+	select {
+	case target.ch <- pkt:
+		return nil
+	default:
+		g.awaitingKeyFrame = true
+		recordVideoDrop(target)
+		return nil
+	}
+}
+
+func drainVideoQueue(target videoEnqueueTarget) {
+	for {
+		select {
+		case <-target.ch:
+			if target.dropCounter != nil {
+				target.dropCounter.Add(1)
+			}
+		default:
+			return
+		}
+	}
+}
+
+func recordVideoDrop(target videoEnqueueTarget) {
+	if target.dropCounter != nil {
+		target.dropCounter.Add(1)
+	}
+	if target.onDrop != nil {
+		target.onDrop()
+	}
+}
+
 func enqueueLatestVideo(ctx context.Context, target videoEnqueueTarget, pkt VideoPacket) error {
 	for {
 		select {

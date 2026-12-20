@@ -22,12 +22,13 @@ const (
 	ScreencastFormatJPEG ScreencastFormat = "jpeg"
 	ScreencastFormatPNG  ScreencastFormat = "png"
 
-	defaultScreencastFormat  = ScreencastFormatJPEG
-	defaultScreencastQuality = 85
-	defaultEveryNthFrame     = 1
-	defaultFallbackDelay     = 150 * time.Millisecond
-	cdpShutdownGrace         = 1 * time.Second
-	viewportMatchTolerancePx = 2
+	defaultScreencastFormat   = ScreencastFormatJPEG
+	defaultScreencastQuality  = 85
+	defaultEveryNthFrame      = 1
+	defaultFallbackDelay      = 150 * time.Millisecond
+	fallbackScreenshotTimeout = 2 * time.Second
+	cdpShutdownGrace          = 1 * time.Second
+	viewportMatchTolerancePx  = 2
 )
 
 type CapturedFrame struct {
@@ -355,6 +356,15 @@ func (r *captureRunner) focusAndFallbackLoop(ctx context.Context, sig captureSig
 	timer := time.NewTimer(r.opts.FirstFrameFallback)
 	defer timer.Stop()
 
+	var fallbackCancel context.CancelFunc
+	cancelFallback := func() {
+		if fallbackCancel != nil {
+			fallbackCancel()
+			fallbackCancel = nil
+		}
+	}
+	defer cancelFallback()
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -366,25 +376,37 @@ func (r *captureRunner) focusAndFallbackLoop(ctx context.Context, sig captureSig
 			if nextSession == "" || nextSession == curSession {
 				continue
 			}
+			cancelFallback()
 			prevSession, _ := r.swapSession(nextSession)
 			r.client.stopScreencastBestEffort(prevSession)
-			_ = r.client.startScreencastCommand(ctx, nextSession, r.opts.Format)
+			startCtx, startCancel := context.WithTimeout(ctx, cdpAckTimeout)
+			_ = r.client.startScreencastCommand(startCtx, nextSession, r.opts.Format)
+			startCancel()
 			timer.Reset(r.opts.FirstFrameFallback)
 		case <-sig.viewport:
+			cancelFallback()
 			r.bumpGeneration()
 			timer.Reset(r.opts.FirstFrameFallback)
 		case <-timer.C:
 			if r.isCurrentReceived() {
 				continue
 			}
+			cancelFallback()
 			sessionID, gen := r.currentSession()
-			frame, err := r.client.captureScreenshotForSession(ctx, sessionID)
-			if err != nil || !r.markFallbackReceived(sessionID, gen) {
-				continue
-			}
-			publishLatest(r.out, frame)
+			shotCtx, cancel := context.WithTimeout(ctx, fallbackScreenshotTimeout)
+			fallbackCancel = cancel
+			go r.runFallbackScreenshot(shotCtx, cancel, sessionID, gen)
 		}
 	}
+}
+
+func (r *captureRunner) runFallbackScreenshot(ctx context.Context, cancel context.CancelFunc, sessionID string, gen uint64) {
+	defer cancel()
+	frame, err := r.client.captureScreenshotForSession(ctx, sessionID)
+	if err != nil || !r.markFallbackReceived(sessionID, gen) {
+		return
+	}
+	publishLatest(r.out, frame)
 }
 
 func (c *Client) startScreencastCommand(ctx context.Context, sessionID string, format ScreencastFormat) error {

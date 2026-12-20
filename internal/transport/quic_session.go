@@ -29,6 +29,8 @@ type QUICSession struct {
 	ctrlOut    chan controlWriteReq
 	videoOut   chan VideoPacket
 	videoDrops chan struct{}
+	sendGate   gopVideoGate
+	recvGate   gopVideoGate
 
 	loopCtx    context.Context
 	loopCancel context.CancelFunc
@@ -97,7 +99,7 @@ func (s *QUICSession) SendVideo(ctx context.Context, pkt VideoPacket) error {
 		s.cancelActiveVideo(false)
 	}
 
-	return enqueueLatestVideo(ctx, videoEnqueueTarget{
+	return s.sendGate.enqueue(ctx, videoEnqueueTarget{
 		ch:          s.videoOut,
 		done:        s.done,
 		errFn:       s.errState.get,
@@ -321,13 +323,16 @@ func (s *QUICSession) readVideoUniStream(stream *quic.ReceiveStream) {
 	if !accepted {
 		return
 	}
-	if prevSeq > 0 && seq > prevSeq+1 && !pkt.KeyFrame {
+	if prevSeq > 0 && seq > prevSeq+1 && !pkt.KeyFrame && isInterFrameCodec(pkt.Codec) {
+		s.recvGate.markBroken()
 		s.notifyVideoDrop()
+		return
 	}
-	_ = enqueueLatestVideo(context.Background(), videoEnqueueTarget{
-		ch:    s.videoIn,
-		done:  s.done,
-		errFn: s.errState.get,
+	_ = s.recvGate.enqueue(context.Background(), videoEnqueueTarget{
+		ch:     s.videoIn,
+		done:   s.done,
+		errFn:  s.errState.get,
+		onDrop: s.notifyVideoDrop,
 	}, pkt)
 }
 

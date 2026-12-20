@@ -434,3 +434,58 @@ func TestStreamSessionVideoSendStatsTracksBacklogAndDrops(t *testing.T) {
 
 	gate.Release()
 }
+
+func TestStreamSessionInterFrameOverflowDropsOrphanedPFramesAndSignalsPLI(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	clientConn, serverConn := newPipePair(t)
+	clientSess := NewStreamSession(clientConn)
+	serverSess := NewStreamSession(serverConn)
+	t.Cleanup(func() {
+		_ = clientSess.Close()
+		_ = serverSess.Close()
+	})
+
+	// Send initial keyframe + enough paced P-frames so server writer flushes them into client's videoIn queue until it overflows.
+	if err := serverSess.SendVideo(ctx, VideoPacket{Codec: "h264", Data: []byte("k0"), KeyFrame: true}); err != nil {
+		t.Fatalf("SendVideo(k0) error = %v", err)
+	}
+	for i := range defaultVideoQueueSize + 6 {
+		if err := serverSess.SendVideo(ctx, VideoPacket{
+			Codec:     "h264",
+			Data:      []byte{byte(i + 1)},
+			Timestamp: time.Duration(i+1) * time.Millisecond,
+		}); err != nil {
+			t.Fatalf("SendVideo(p%d) error = %v", i+1, err)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	select {
+	case <-clientSess.VideoDrops():
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected StreamSession.VideoDrops() PLI signal on H.264 overflow")
+	}
+
+	// Drain all pre-drop packets; no orphaned P-frame sent after overflow may arrive before next KeyFrame.
+	if err := serverSess.SendVideo(ctx, VideoPacket{Codec: "h264", Data: []byte("orphan")}); err != nil {
+		t.Fatalf("SendVideo(orphan) error = %v", err)
+	}
+	if err := serverSess.SendVideo(ctx, VideoPacket{Codec: "h264", Data: []byte("k-recover"), KeyFrame: true}); err != nil {
+		t.Fatalf("SendVideo(k-recover) error = %v", err)
+	}
+
+	for {
+		pkt, err := clientSess.RecvVideo(ctx)
+		if err != nil {
+			t.Fatalf("RecvVideo() error = %v", err)
+		}
+		if string(pkt.Data) == "orphan" {
+			t.Fatal("received orphaned H.264 P-frame after overflow before recovery KeyFrame")
+		}
+		if string(pkt.Data) == "k-recover" {
+			return
+		}
+	}
+}
