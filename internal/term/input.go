@@ -184,7 +184,7 @@ func (p *InputParser) parseNext(buf []byte) parseResult {
 	if b == 0x1b {
 		return p.parseEscape(buf)
 	}
-	if b == 0x1c {
+	if b == 0x1c || b == 0x11 {
 		return parseResult{consumed: 1, exit: true}
 	}
 	if b < 0x20 || b == 0x7f {
@@ -544,7 +544,13 @@ func isExitChord(cps kittyCodepoints, mods protocol.Modifiers) bool {
 	if mods&protocol.ModCtrl == 0 || mods&(protocol.ModAlt|protocol.ModMeta) != 0 {
 		return false
 	}
-	return cps.key == '\\' || cps.base == '\\'
+	if cps.key == '\\' || cps.base == '\\' {
+		return true
+	}
+	if mods&protocol.ModShift != 0 {
+		return false
+	}
+	return lowerASCIICodepoint(cps.key) == 'q' || lowerASCIICodepoint(cps.base) == 'q'
 }
 
 func matchLocalShortcut(cps kittyCodepoints, mods protocol.Modifiers) ShortcutKind {
@@ -601,6 +607,9 @@ func decodeCodepointText(section string) string {
 }
 
 func parseFunctionalCSI(consumed int, body string, final byte) parseResult {
+	if isFunctionalExit(body, final) {
+		return parseResult{consumed: consumed, exit: true}
+	}
 	if sc, ok := matchFunctionalShortcut(body, final); ok {
 		return shortcutResult(consumed, sc)
 	}
@@ -622,6 +631,24 @@ func parseFunctionalCSI(consumed int, body string, final byte) parseResult {
 		Code:      keyName,
 		Modifiers: mods,
 	})
+}
+
+func isFunctionalExit(body string, final byte) bool {
+	if final != '~' {
+		return false
+	}
+	parts := strings.Split(body, ";")
+	if len(parts) != 3 || parts[0] != "27" {
+		return false
+	}
+	mods, _ := parseKittyModifiersAndEvent(parts[1])
+	if mods&protocol.ModCtrl == 0 || mods&(protocol.ModAlt|protocol.ModMeta) != 0 {
+		return false
+	}
+	if parts[2] == "92" {
+		return true
+	}
+	return mods&protocol.ModShift == 0 && (parts[2] == "113" || parts[2] == "81")
 }
 
 func matchFunctionalShortcut(body string, final byte) (ShortcutKind, bool) {

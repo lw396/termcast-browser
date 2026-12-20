@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/lw396/termcast-browser/internal/media"
 	"github.com/lw396/termcast-browser/internal/protocol"
@@ -19,7 +20,11 @@ import (
 	"github.com/lw396/termcast-browser/internal/transport"
 )
 
-const defaultTerminalCols = 80
+const (
+	defaultTerminalCols  = 80
+	defaultToastDuration = 2500 * time.Millisecond
+	quitHintToastText    = "Ctrl+Q to quit"
+)
 
 type lockedWriter struct {
 	mu sync.Mutex
@@ -331,6 +336,11 @@ type viewerRuntime struct {
 	focusedPage protocol.PageSummary
 	lastFrame   *media.Frame
 	renderMu    sync.Mutex
+
+	toastMu      sync.Mutex
+	toastTimer   *time.Timer
+	toastSeq     uint64
+	toastStopped bool
 }
 
 func (v *viewerRuntime) setCols(cols int) {
@@ -351,6 +361,7 @@ func (v *viewerRuntime) cols() int {
 func (v *viewerRuntime) run(ctx context.Context) error {
 	loopCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	defer v.stopToast()
 
 	_ = v.topBar.Render(v.cols())
 
@@ -705,6 +716,9 @@ func (v *viewerRuntime) handlePaste(ctx context.Context, text string) error {
 }
 
 func (v *viewerRuntime) handleControlInput(ctx context.Context, msg protocol.ControlMessage) error {
+	if isPlainCtrlC(msg) {
+		v.showToast(quitHintToastText, true)
+	}
 	if v.topBar.Focus() != term.FocusAddressBar {
 		return v.sess.SendControl(ctx, msg)
 	}
@@ -730,6 +744,56 @@ func (v *viewerRuntime) handleControlInput(ctx context.Context, msg protocol.Con
 		v.exitAddressFocusIfNeeded()
 	}
 	return v.sess.SendControl(ctx, msg)
+}
+
+func isPlainCtrlC(msg protocol.ControlMessage) bool {
+	if msg.Type != protocol.MessageTypeKey || msg.Key == nil {
+		return false
+	}
+	k := msg.Key
+	if k.Action != protocol.KeyDown || k.Modifiers != protocol.ModCtrl {
+		return false
+	}
+	return k.Key == "c" || k.Key == "C"
+}
+
+func (v *viewerRuntime) showToast(text string, alert bool) {
+	v.toastMu.Lock()
+	if v.toastStopped {
+		v.toastMu.Unlock()
+		return
+	}
+	v.toastSeq++
+	seq := v.toastSeq
+	if v.toastTimer != nil {
+		v.toastTimer.Stop()
+	}
+	v.topBar.SetToast(text, alert)
+	_ = v.topBar.Render(v.cols())
+	v.toastTimer = time.AfterFunc(defaultToastDuration, func() {
+		v.clearToastIfCurrent(seq)
+	})
+	v.toastMu.Unlock()
+}
+
+func (v *viewerRuntime) clearToastIfCurrent(seq uint64) {
+	v.toastMu.Lock()
+	defer v.toastMu.Unlock()
+	if v.toastStopped || v.toastSeq != seq {
+		return
+	}
+	v.topBar.ClearToast()
+	_ = v.topBar.Render(v.cols())
+}
+
+func (v *viewerRuntime) stopToast() {
+	v.toastMu.Lock()
+	v.toastStopped = true
+	if v.toastTimer != nil {
+		v.toastTimer.Stop()
+		v.toastTimer = nil
+	}
+	v.toastMu.Unlock()
 }
 
 func (v *viewerRuntime) exitAddressFocusIfNeeded() {

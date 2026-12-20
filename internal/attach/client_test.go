@@ -678,8 +678,8 @@ func TestAttachInteractiveInputDynamicResizeAndCtrlBackslashExit(t *testing.T) {
 	startBrowserDaemonForAttach(t, ctx, env.sockPath, page.url)
 
 	rc := startRunningAttachClient(t, ctx, env, term.WinSize{Cols: 80, Rows: 24, WidthPx: 480, HeightPx: 320})
-	page.waitFor(t, 10*time.Second, func(s attachPageState) bool { return s.width == 480 && s.height == 306 })
-	waitForKittyFrameSize(t, rc.out, image.Pt(480, 306))
+	page.waitFor(t, 10*time.Second, func(s attachPageState) bool { return s.width == 480 && s.height == 294 })
+	waitForKittyFrameSize(t, rc.out, image.Pt(480, 294))
 
 	if _, err := io.WriteString(rc.inW, "\x1b[<0;10;4M\x1b[<0;10;4m\x1b[104u\x1b[105u\x1b[99;5u\x1b[27u"); err != nil {
 		t.Fatalf("write input error = %v", err)
@@ -689,8 +689,8 @@ func TestAttachInteractiveInputDynamicResizeAndCtrlBackslashExit(t *testing.T) {
 	})
 
 	rc.winSrc.push(term.WinSize{Cols: 60, Rows: 20, WidthPx: 600, HeightPx: 400})
-	page.waitFor(t, 5*time.Second, func(s attachPageState) bool { return s.width == 600 && s.height == 380 })
-	waitForKittyFrameSize(t, rc.out, image.Pt(600, 380))
+	page.waitFor(t, 5*time.Second, func(s attachPageState) bool { return s.width == 600 && s.height == 360 })
+	waitForKittyFrameSize(t, rc.out, image.Pt(600, 360))
 
 	if _, err := io.WriteString(rc.inW, "\x1b[92;5u"); err != nil {
 		t.Fatalf("write Ctrl+\\ error = %v", err)
@@ -986,10 +986,10 @@ func TestAttachTopBarAddressNavigationMultiTabAndHistory(t *testing.T) {
 	startBrowserDaemonForAttach(t, ctx, env.sockPath, srv.URL+"/red")
 	rc := startRunningAttachClient(t, ctx, env, term.WinSize{Cols: 80, Rows: 24, WidthPx: 480, HeightPx: 320})
 
-	waitForOutputContains(t, rc.out, "\x1b[1;1H", "\x1b[2;1H", "Red Page")
+	waitForOutputContains(t, rc.out, "\x1b[1;1H", "\x1b[2;1H", "\x1b[3;1H", "Red Page")
 	waitForKittyCenterColor(t, rc.out, isRedRGB)
 
-	_, _ = io.WriteString(rc.inW, "\x1b[<0;2;1M\x1b[<0;2;1m\x1b[<0;40;1M\x1b[<0;40;1m\x1b[27u")
+	_, _ = io.WriteString(rc.inW, "\x1b[<0;2;2M\x1b[<0;2;2m\x1b[<0;40;2M\x1b[<0;40;2m\x1b[27u")
 	time.Sleep(150 * time.Millisecond)
 	if leaked := getRedClicks(); leaked != 0 {
 		t.Fatalf("top bar clicks leaked to underlying webpage: clicks = %d", leaked)
@@ -1040,10 +1040,10 @@ func exerciseTopBarNavAndTabs(t *testing.T, rc runningAttachClient, baseURL stri
 	waitForOutputContains(t, rc.out, "Green Page")
 	waitForKittyCenterColor(t, rc.out, isGreenRGB)
 
-	_, _ = io.WriteString(rc.inW, "\x1b[<0;2;1M\x1b[<0;2;1m")
+	_, _ = io.WriteString(rc.inW, "\x1b[<0;2;2M\x1b[<0;2;2m")
 	waitForKittyCenterColor(t, rc.out, isRedRGB)
 
-	_, _ = io.WriteString(rc.inW, "\x1b[<0;5;1M\x1b[<0;5;1m")
+	_, _ = io.WriteString(rc.inW, "\x1b[<0;5;2M\x1b[<0;5;2m")
 	waitForKittyCenterColor(t, rc.out, isGreenRGB)
 
 	_, _ = io.WriteString(rc.inW, "\x1b[116;6u")
@@ -1116,7 +1116,7 @@ func TestAttachAgentSpaceAspectFitLetterboxClickAndTakeoverPause(t *testing.T) {
 	startFakeAgentSpaceDaemon(t, ctx, env.sockPath, chans)
 
 	runCtx, runCancel := context.WithCancel(ctx)
-	rc := startRunningAttachClient(t, runCtx, env, term.WinSize{Cols: 60, Rows: 19, WidthPx: 600, HeightPx: 380})
+	rc := startRunningAttachClient(t, runCtx, env, term.WinSize{Cols: 60, Rows: 20, WidthPx: 600, HeightPx: 400})
 
 	waitForOutputContains(t, rc.out, "agent ·", "● LIVE")
 	waitForLetterboxedBlueFrame(t, rc.out, image.Pt(600, 360))
@@ -1149,17 +1149,17 @@ func startFakeAgentSpaceDaemon(t *testing.T, ctx context.Context, sockPath strin
 
 func assertAgentLetterboxAndPillarboxClicks(t *testing.T, rc runningAttachClient, gotMouse <-chan protocol.MouseEvent) {
 	t.Helper()
-	_, _ = io.WriteString(rc.inW, "\x1b[<0;30;2M\x1b[<0;47;5M\x1b[<0;47;5m")
+	_, _ = io.WriteString(rc.inW, "\x1b[<0;30;3M\x1b[<0;47;6M\x1b[<0;47;6m")
 	assertNextMouseDownNear(t, gotMouse, image.Pt(930, 80))
 	select {
 	case <-gotMouse:
 	case <-time.After(2 * time.Second):
 	}
 
-	rc.winSrc.push(term.WinSize{Cols: 100, Rows: 16, WidthPx: 1000, HeightPx: 320})
+	rc.winSrc.push(term.WinSize{Cols: 100, Rows: 17, WidthPx: 1000, HeightPx: 340})
 	waitForPillarboxedBlueFrame(t, rc.out, image.Pt(1000, 300))
 
-	_, _ = io.WriteString(rc.inW, "\x1b[<0;5;9M\x1b[<0;51;9M\x1b[<0;51;9m")
+	_, _ = io.WriteString(rc.inW, "\x1b[<0;5;10M\x1b[<0;51;10M\x1b[<0;51;10m")
 	assertNextMouseDownNear(t, gotMouse, image.Pt(610, 300))
 }
 
@@ -1179,14 +1179,14 @@ func assertNextMouseDownNear(t *testing.T, gotMouse <-chan protocol.MouseEvent, 
 
 func assertAgentTakeoverToggleAndResume(t *testing.T, rc runningAttachClient, gotTakeover <-chan protocol.TakeoverEvent) {
 	t.Helper()
-	rc.winSrc.push(term.WinSize{Cols: 60, Rows: 19, WidthPx: 600, HeightPx: 380})
+	rc.winSrc.push(term.WinSize{Cols: 60, Rows: 20, WidthPx: 600, HeightPx: 400})
 	waitForOutputContains(t, rc.out, "● LIVE")
 
 	_, _ = io.WriteString(rc.inW, "\x1b[112;6u")
 	assertNextTakeover(t, gotTakeover, true)
 	waitForOutputContains(t, rc.out, "‖ PAUSED")
 
-	_, _ = io.WriteString(rc.inW, "\x1b[<0;53;1M\x1b[<0;53;1m")
+	_, _ = io.WriteString(rc.inW, "\x1b[<0;55;2M\x1b[<0;55;2m")
 	assertNextTakeover(t, gotTakeover, false)
 	waitForOutputContains(t, rc.out, "● LIVE")
 }
@@ -1396,4 +1396,92 @@ func waitForProbeOutput(t *testing.T, out *syncBuffer) {
 		time.Sleep(15 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for initial topbar render, output=%q", out.String())
+}
+
+func TestClientCtrlCShowsQuitToastAndCtrlQExitsCleanly(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping subprocess build test in short mode")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	keyCh := make(chan protocol.KeyEvent, 8)
+	env := newAttachTestEnv(t, ctx)
+	daemon, err := serve.NewDaemon(serve.DaemonConfig{
+		SocketPath: env.sockPath,
+		OnSession: func(sessCtx context.Context, vs *serve.ViewingSession) error {
+			for {
+				msg, err := vs.Session.RecvControl(sessCtx)
+				if err != nil {
+					return err
+				}
+				if msg.Type == protocol.MessageTypeKey && msg.Key != nil {
+					keyCh <- *msg.Key
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewDaemon() error = %v", err)
+	}
+	dCtx, dCancel := context.WithCancel(ctx)
+	dDone := make(chan error, 1)
+	go func() { dDone <- daemon.Run(dCtx) }()
+	t.Cleanup(func() { dCancel(); <-dDone })
+	<-daemon.Ready()
+
+	inR, inW := io.Pipe()
+	t.Cleanup(func() { _ = inW.Close(); _ = inR.Close() })
+	var out syncBuffer
+
+	client := attach.NewClient(attach.Config{
+		Host:       "toast-host",
+		SSHBin:     env.sshHelper,
+		RemoteBin:  env.binPath,
+		SocketPath: env.sockPath,
+		Stdin:      inR,
+		Stdout:     &out,
+		WinSize:    newFakeWinSizeSource(term.WinSize{Cols: 90, Rows: 24, WidthPx: 900, HeightPx: 480}),
+	})
+	t.Cleanup(func() { _ = client.Close() })
+
+	runDone := make(chan error, 1)
+	go func() { runDone <- client.Run(ctx) }()
+
+	waitForProbeOutput(t, &out)
+	_, _ = inW.Write([]byte{0x03})
+
+	select {
+	case got := <-keyCh:
+		if got.Key != "c" || got.Modifiers != protocol.ModCtrl {
+			t.Fatalf("forwarded key = %+v, want Ctrl+c", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for forwarded Ctrl+C")
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && !strings.Contains(out.String(), "Ctrl+Q to quit") {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !strings.Contains(out.String(), "Ctrl+Q to quit") {
+		t.Fatalf("expected Ctrl+Q quit toast in top bar output, got %q", out.String())
+	}
+
+	_, _ = inW.Write([]byte("\x1b[113;5u"))
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("client.Run() after Ctrl+Q error = %v, want nil", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for client.Run() to exit on Ctrl+Q")
+	}
+
+	select {
+	case leaked := <-keyCh:
+		t.Fatalf("Ctrl+Q leaked to remote server: %+v", leaked)
+	default:
+	}
 }

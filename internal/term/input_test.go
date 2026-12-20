@@ -73,8 +73,8 @@ func TestInputParserSGRMouseUsesFallbackCellSizeWhenPixelSizeOmitted(t *testing.
 	if len(msgs) != 1 || msgs[0].Mouse == nil {
 		t.Fatalf("msgs = %+v, want 1 mouse message", msgs)
 	}
-	if msgs[0].Mouse.X != 145 || msgs[0].Mouse.Y != 70 {
-		t.Fatalf("fallback pixel coords = (%v, %v), want (145, 70)", msgs[0].Mouse.X, msgs[0].Mouse.Y)
+	if msgs[0].Mouse.X != 145 || msgs[0].Mouse.Y != 50 {
+		t.Fatalf("fallback pixel coords = (%v, %v), want (145, 50)", msgs[0].Mouse.X, msgs[0].Mouse.Y)
 	}
 }
 
@@ -154,6 +154,10 @@ func TestInputParserInterceptsCtrlBackslashWithoutLeaking(t *testing.T) {
 		{name: "legacy FS byte", raw: []byte{0x1c}},
 		{name: "kitty ctrl+backslash press", raw: []byte("\x1b[92;5u")},
 		{name: "kitty ctrl+backslash with event type 1", raw: []byte("\x1b[92;5:1u")},
+		{name: "legacy ctrl+q byte", raw: []byte{0x11}},
+		{name: "kitty ctrl+q press", raw: []byte("\x1b[113;5u")},
+		{name: "kitty ctrl+q with event type 1", raw: []byte("\x1b[113;5:1u")},
+		{name: "modifyOtherKeys ctrl+q", raw: []byte("\x1b[27;5;113~")},
 	}
 
 	for _, tc := range cases {
@@ -164,18 +168,29 @@ func TestInputParserInterceptsCtrlBackslashWithoutLeaking(t *testing.T) {
 				t.Fatalf("Feed() err = %v, want ErrExitRequested", err)
 			}
 			if len(msgs) != 1 || msgs[0].Key == nil || msgs[0].Key.Key != "a" {
-				t.Fatalf("msgs = %+v, want only preceding 'a' without Ctrl+\\", msgs)
+				t.Fatalf("msgs = %+v, want only preceding 'a' without exit chord", msgs)
 			}
 		})
 	}
 
-	p := term.NewInputParser()
-	msgs, err := p.Feed([]byte("\x1b[92;5:3u"))
-	if err != nil {
-		t.Fatalf("Ctrl+\\ key release err = %v, want nil", err)
+	for _, raw := range []string{"\x1b[92;5:3u", "\x1b[113;5:3u"} {
+		p := term.NewInputParser()
+		msgs, err := p.Feed([]byte(raw))
+		if err != nil {
+			t.Fatalf("exit chord key release %q err = %v, want nil", raw, err)
+		}
+		if len(msgs) != 0 {
+			t.Fatalf("exit chord key release %q leaked %+v", raw, msgs)
+		}
 	}
-	if len(msgs) != 0 {
-		t.Fatalf("Ctrl+\\ key release leaked %+v", msgs)
+
+	p := term.NewInputParser()
+	msgs, err := p.Feed([]byte("\x1b[113;6u"))
+	if err != nil {
+		t.Fatalf("Ctrl+Shift+Q err = %v, want nil", err)
+	}
+	if len(msgs) != 1 || msgs[0].Key == nil || msgs[0].Key.Key != "Q" {
+		t.Fatalf("Ctrl+Shift+Q msgs = %+v, want forwarded Shift+Ctrl+Q", msgs)
 	}
 }
 
@@ -227,18 +242,18 @@ func TestInputParserTopBarMouseIsolationAndCanvasOffset(t *testing.T) {
 		t.Fatalf("row 1 mouse = %+v, want col=6 row=1 down", events[0].Mouse)
 	}
 
-	if events[1].Kind != term.InputEventControl || events[1].Control == nil || events[1].Control.Mouse == nil {
-		t.Fatalf("row 2 event = %+v, want canvas InputEventControl", events[1])
+	if events[1].Kind != term.InputEventTopBarMouse || events[1].Control != nil || events[1].Mouse == nil {
+		t.Fatalf("row 2 event = %+v, want InputEventTopBarMouse without Control", events[1])
 	}
-	if got := *events[1].Control.Mouse; got.X != 145 || got.Y != 10 {
-		t.Fatalf("row 2 canvas coords = (%v, %v), want (145, 10)", got.X, got.Y)
+	if events[1].Mouse.Col != 15 || events[1].Mouse.Row != 2 || events[1].Mouse.Action != protocol.MouseDown {
+		t.Fatalf("row 2 mouse = %+v, want col=15 row=2 down", events[1].Mouse)
 	}
 
 	if events[2].Kind != term.InputEventControl || events[2].Control == nil || events[2].Control.Mouse == nil {
 		t.Fatalf("row 4 event = %+v, want canvas InputEventControl", events[2])
 	}
-	if got := *events[2].Control.Mouse; got.X != 145 || got.Y != 50 {
-		t.Fatalf("row 4 canvas coords = (%v, %v), want (145, 50)", got.X, got.Y)
+	if got := *events[2].Control.Mouse; got.X != 145 || got.Y != 30 {
+		t.Fatalf("row 4 canvas coords = (%v, %v), want (145, 30)", got.X, got.Y)
 	}
 }
 

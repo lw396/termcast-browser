@@ -9,7 +9,7 @@ import (
 	"github.com/lw396/termcast-browser/internal/term"
 )
 
-func TestTopBarSingleRowMultiTabAndWindowTitleSync(t *testing.T) {
+func TestTopBarTwoRowMultiTabAndWindowTitleSync(t *testing.T) {
 	var out bytes.Buffer
 	bar := term.NewTopBar(&out)
 	bar.SetState(protocol.WorkspaceState{
@@ -29,10 +29,10 @@ func TestTopBarSingleRowMultiTabAndWindowTitleSync(t *testing.T) {
 	if !strings.HasPrefix(raw, "\x1b[?2026h") || !strings.HasSuffix(raw, "\x1b[?2026l") {
 		t.Fatalf("Render() output missing synchronized output wrapper: %q", raw)
 	}
-	if strings.Contains(raw, "\x1b[2;1H") {
-		t.Fatalf("single-row top bar should not write row 2: %q", raw)
-	}
-	for _, want := range []string{"\x1b[1;1H", "\x1b]2;Beta 页\x1b\\", "‹", "›", "↻", "Alpha", "Beta 页", "coder ·", "\x1b[?25l"} {
+	for _, want := range []string{
+		"\x1b[1;1H", "\x1b[2;1H", "\x1b]2;Beta 页\x1b\\",
+		"‹", "›", "↻", "Alpha", "Beta 页", "coder ·", "https://beta.test/path", "\x1b[?25l",
+	} {
 		if !strings.Contains(raw, want) {
 			t.Fatalf("Render() output missing %q in %q", want, raw)
 		}
@@ -47,7 +47,7 @@ func TestTopBarSingleRowMultiTabAndWindowTitleSync(t *testing.T) {
 	}
 }
 
-func TestTopBarSingleTabCentersTitleAndOpensAddressOnClick(t *testing.T) {
+func TestTopBarRow1KeepsRightSafeZoneClearForOverlayControls(t *testing.T) {
 	var out bytes.Buffer
 	bar := term.NewTopBar(&out)
 	bar.SetTheme(term.NewTheme(term.TerminalColors{
@@ -60,25 +60,39 @@ func TestTopBarSingleTabCentersTitleAndOpensAddressOnClick(t *testing.T) {
 		FocusedPageID: "p1",
 		Pages: []protocol.PageSummary{
 			{PageID: "p1", Space: "user", Kind: protocol.WorkspaceUser, Title: "Google", URL: "https://www.google.com"},
+			{PageID: "p2", Space: "user", Kind: protocol.WorkspaceUser, Title: "Docs", URL: "https://docs.test"},
+			{PageID: "p3", Space: "user", Kind: protocol.WorkspaceUser, Title: "GitHub", URL: "https://github.com"},
+			{PageID: "p4", Space: "user", Kind: protocol.WorkspaceUser, Title: "News", URL: "https://news.test"},
 		},
 	})
 
-	if err := bar.Render(80); err != nil {
+	if err := bar.Render(100); err != nil {
 		t.Fatalf("Render() error = %v", err)
 	}
 	raw := out.String()
 	if !strings.Contains(raw, "Google") || !strings.Contains(raw, ";49;") {
-		t.Fatalf("expected adaptive light theme bar with centered title Google, got %q", raw)
+		t.Fatalf("expected adaptive light theme bar with Google, got %q", raw)
 	}
-	if got := bar.HitTest(40, 1); got.Kind != term.TopBarActionFocusAddress {
-		t.Fatalf("HitTest(40, 1) = %+v, want TopBarActionFocusAddress", got)
+	// Rightmost 16 columns on row 1 must have no clickable controls so host overlays (e.g. Rex) never block them.
+	for col := 85; col <= 100; col++ {
+		if got := bar.HitTest(col, 1); got.Kind != term.TopBarActionNone {
+			t.Fatalf("HitTest(%d, 1) = %+v, want TopBarActionNone in row-1 right safe zone", col, got)
+		}
 	}
-	if got := bar.HitTest(40, 2); got.Kind != term.TopBarActionNone {
-		t.Fatalf("HitTest(40, 2) = %+v, want TopBarActionNone", got)
+	// Inline + button must exist on row 1 to the left of the safe zone.
+	var foundNew bool
+	for col := 1; col <= 84; col++ {
+		if bar.HitTest(col, 1).Kind == term.TopBarActionNewTab {
+			foundNew = true
+			break
+		}
+	}
+	if !foundNew {
+		t.Fatal("expected clickable inline + button on row 1 outside right safe zone")
 	}
 }
 
-func TestTopBarHitTestingRow1ControlsAndTabs(t *testing.T) {
+func TestTopBarHitTestingTabsOnRow1AndNavAddressOnRow2(t *testing.T) {
 	var out bytes.Buffer
 	bar := term.NewTopBar(&out)
 	bar.SetState(protocol.WorkspaceState{
@@ -96,10 +110,11 @@ func TestTopBarHitTestingRow1ControlsAndTabs(t *testing.T) {
 		col, row int
 		want     term.TopBarActionKind
 	}{
-		{2, 1, term.TopBarActionBack},
-		{5, 1, term.TopBarActionForward},
-		{8, 1, term.TopBarActionReload},
-		{25, 2, term.TopBarActionNone},
+		{2, 2, term.TopBarActionBack},
+		{5, 2, term.TopBarActionForward},
+		{8, 2, term.TopBarActionReload},
+		{40, 2, term.TopBarActionFocusAddress},
+		{40, 3, term.TopBarActionNone},
 	}
 	for _, tc := range navChecks {
 		if got := bar.HitTest(tc.col, tc.row); got.Kind != tc.want {
@@ -112,13 +127,12 @@ func TestTopBarHitTestingRow1ControlsAndTabs(t *testing.T) {
 
 func assertRow1MultiTabHitRegions(t *testing.T, bar *term.TopBar, cols int) {
 	t.Helper()
-	var focusAddr, close1, sel2, close2, newTab bool
+	var sel1, close1, sel2, close2, newTab bool
 	for col := 1; col <= cols; col++ {
 		act := bar.HitTest(col, 1)
 		switch act.Kind {
-		case term.TopBarActionFocusAddress:
-			focusAddr = true
 		case term.TopBarActionSelectTab:
+			sel1 = sel1 || act.PageID == "p1"
 			sel2 = sel2 || act.PageID == "p2"
 		case term.TopBarActionCloseTab:
 			close1 = close1 || act.PageID == "p1"
@@ -127,9 +141,9 @@ func assertRow1MultiTabHitRegions(t *testing.T, bar *term.TopBar, cols int) {
 			newTab = true
 		}
 	}
-	if !focusAddr || !close1 || !sel2 || !close2 || !newTab {
-		t.Fatalf("row 1 hit regions incomplete: focusAddr=%v close1=%v sel2=%v close2=%v new=%v",
-			focusAddr, close1, sel2, close2, newTab)
+	if !sel1 || !close1 || !sel2 || !close2 || !newTab {
+		t.Fatalf("row 1 hit regions incomplete: sel1=%v close1=%v sel2=%v close2=%v new=%v",
+			sel1, close1, sel2, close2, newTab)
 	}
 }
 
@@ -148,14 +162,14 @@ func TestTopBarAgentSpacePauseBadgeHitTest(t *testing.T) {
 
 	var foundPause bool
 	for col := 1; col <= 80; col++ {
-		act := bar.HitTest(col, 1)
+		act := bar.HitTest(col, 2)
 		if act.Kind == term.TopBarActionTogglePause && act.Space == "research" {
 			foundPause = true
 			break
 		}
 	}
 	if !foundPause {
-		t.Fatalf("expected row 1 TogglePause hit region for agent space, rendered=%q", out.String())
+		t.Fatalf("expected row 2 TogglePause hit region for agent space, rendered=%q", out.String())
 	}
 }
 
@@ -180,11 +194,11 @@ func TestTopBarAddressBarEditingCJKAndSubmitCancel(t *testing.T) {
 		t.Fatalf("Render(FocusAddressBar) error = %v", err)
 	}
 	rendered := out.String()
-	if !strings.Contains(rendered, "\x1b[?25h") || !strings.Contains(rendered, "\x1b[1;") {
-		t.Fatalf("expected visible row-1 cursor in FocusAddressBar, got %q", rendered)
+	if !strings.Contains(rendered, "\x1b[?25h") || !strings.Contains(rendered, "\x1b[2;") {
+		t.Fatalf("expected visible row-2 cursor in FocusAddressBar, got %q", rendered)
 	}
-	if got := bar.HitTest(78, 1); got.Kind != term.TopBarActionCancelAddress {
-		t.Fatalf("HitTest(78, 1) = %+v, want TopBarActionCancelAddress", got)
+	if got := bar.HitTest(78, 2); got.Kind != term.TopBarActionCancelAddress {
+		t.Fatalf("HitTest(78, 2) = %+v, want TopBarActionCancelAddress", got)
 	}
 
 	submit := bar.HandleAddressKey(protocol.KeyEvent{Action: protocol.KeyDown, Key: "Enter", Text: "\r"})
@@ -306,14 +320,14 @@ func TestTopBarMultiAgentSpaceFocusedAndPauseState(t *testing.T) {
 
 	var foundLiveToggle bool
 	for col := 1; col <= 100; col++ {
-		act := bar.HitTest(col, 1)
+		act := bar.HitTest(col, 2)
 		if act.Kind == term.TopBarActionTogglePause && act.Space == "agent" {
 			foundLiveToggle = true
 			break
 		}
 	}
 	if !foundLiveToggle {
-		t.Fatal("expected clickable TogglePause badge for live Agent Space on row 1")
+		t.Fatal("expected clickable TogglePause badge for live Agent Space on row 2")
 	}
 }
 
@@ -349,5 +363,46 @@ func TestTopBarPendingURLPersistsUntilNavigationConfirms(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "Google") {
 		t.Fatalf("expected confirmed server title in top bar, got %q", out.String())
+	}
+}
+
+func TestTopBarRendersAndClearsToastOnRow2(t *testing.T) {
+	var out bytes.Buffer
+	bar := term.NewTopBar(&out)
+	bar.SetState(protocol.WorkspaceState{
+		FocusedPageID: "a1",
+		Pages: []protocol.PageSummary{
+			{PageID: "a1", Space: "agent", Kind: protocol.WorkspaceAgent, Title: "Agent", URL: "https://example.com/work"},
+		},
+	})
+
+	bar.SetToast("Ctrl+Q to quit", true)
+	if bar.Toast() != "Ctrl+Q to quit" {
+		t.Fatalf("Toast() = %q, want %q", bar.Toast(), "Ctrl+Q to quit")
+	}
+	if err := bar.Render(90); err != nil {
+		t.Fatalf("Render() error = %v", err)
+	}
+	rendered := out.String()
+	if !strings.Contains(rendered, "Ctrl+Q to quit") {
+		t.Fatalf("expected toast text in render, got %q", rendered)
+	}
+	if !strings.Contains(rendered, "LIVE") {
+		t.Fatalf("expected agent badge alongside toast at width 90, got %q", rendered)
+	}
+	if act := bar.HitTest(20, 2); act.Kind != term.TopBarActionFocusAddress {
+		t.Fatalf("HitTest(address) = %+v, want FocusAddress", act)
+	}
+	if act := bar.HitTest(86, 2); act.Kind != term.TopBarActionTogglePause {
+		t.Fatalf("HitTest(badge) = %+v, want TogglePause", act)
+	}
+
+	bar.ClearToast()
+	out.Reset()
+	if err := bar.Render(90); err != nil {
+		t.Fatalf("Render() after ClearToast error = %v", err)
+	}
+	if strings.Contains(out.String(), "Ctrl+Q to quit") {
+		t.Fatalf("toast persisted after ClearToast: %q", out.String())
 	}
 }

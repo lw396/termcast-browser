@@ -16,16 +16,18 @@ import (
 )
 
 const (
-	TopBarRows         = 1
-	defaultTopBarWidth = 80
-	minTabDisplayWidth = 10
-	maxTabDisplayWidth = 26
-	backBtnLabel       = " ‹ "
-	forwardBtnLabel    = " › "
-	reloadBtnLabel     = " ↻ "
-	newTabBtnLabel     = " + "
-	cancelAddrLabel    = " Esc "
-	ansiReset          = "\x1b[0m"
+	TopBarRows          = 2
+	defaultTopBarWidth  = 80
+	minTabDisplayWidth  = 10
+	maxTabDisplayWidth  = 26
+	row1SafeRightMargin = 16
+	minWidthForSafeZone = 56
+	backBtnLabel        = " ‹ "
+	forwardBtnLabel     = " › "
+	reloadBtnLabel      = " ↻ "
+	newTabBtnLabel      = " + "
+	cancelAddrLabel     = " Esc "
+	ansiReset           = "\x1b[0m"
 )
 
 type FocusMode uint8
@@ -85,6 +87,8 @@ type TopBar struct {
 	selectedAll     bool
 	width           int
 	cursorCol       int
+	toastText       string
+	toastAlert      bool
 	hits            []hitRegion
 }
 
@@ -100,6 +104,26 @@ func (b *TopBar) SetTheme(theme Theme) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.theme = theme
+}
+
+func (b *TopBar) SetToast(text string, alert bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.toastText = strings.TrimSpace(text)
+	b.toastAlert = alert
+}
+
+func (b *TopBar) ClearToast() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.toastText = ""
+	b.toastAlert = false
+}
+
+func (b *TopBar) Toast() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.toastText
 }
 
 func (b *TopBar) SetState(state protocol.WorkspaceState) {
@@ -281,7 +305,7 @@ func (b *TopBar) PlaceCursor() error {
 	if focus != FocusAddressBar || out == nil || col <= 0 {
 		return nil
 	}
-	_, err := fmt.Fprintf(out, "\x1b[1;%dH%s", col, showCursor)
+	_, err := fmt.Fprintf(out, "\x1b[2;%dH%s", col, showCursor)
 	return err
 }
 
@@ -291,9 +315,10 @@ func (b *TopBar) renderIntoLocked(buf *bytes.Buffer, width int) {
 
 	buf.WriteString(syncOutputBegin)
 	b.writeWindowTitleLocked(buf)
-	b.renderRow1Locked(buf, width)
+	b.renderTabRowLocked(buf, width)
+	b.renderNavAddressRowLocked(buf, width)
 	if b.focus == FocusAddressBar && b.cursorCol > 0 {
-		fmt.Fprintf(buf, "\x1b[1;%dH%s", b.cursorCol, showCursor)
+		fmt.Fprintf(buf, "\x1b[2;%dH%s", b.cursorCol, showCursor)
 	} else {
 		buf.WriteString(hideCursor)
 	}
@@ -319,6 +344,7 @@ func (b *TopBar) windowTitleLocked() string {
 
 type navRowWriter struct {
 	buf   *bytes.Buffer
+	row   int
 	col   int
 	width int
 }
@@ -339,30 +365,96 @@ type pauseBadge struct {
 	space string
 }
 
-type rowBounds struct {
-	startCol int
-	endCol   int
-	barWidth int
-}
-
-type rightClusterSpec struct {
-	startCol  int
-	badge     pauseBadge
-	showBadge bool
-	showNew   bool
-}
-
-func (b *TopBar) renderRow1Locked(buf *bytes.Buffer, width int) {
+func (b *TopBar) renderTabRowLocked(buf *bytes.Buffer, width int) {
 	buf.WriteString("\x1b[1;1H")
 	buf.WriteString(b.theme.BarStyle(b.theme.Muted, false))
 
-	row := &navRowWriter{buf: buf, col: 1, width: width}
+	newBtnW := displayWidth(newTabBtnLabel)
+	safeEnd := row1ContentLimit(width)
+	col := 1
+
+	pages := b.state.Pages
+	if len(pages) == 0 {
+		col = b.renderPlaceholderTabLocked(buf, safeEnd-newBtnW)
+	} else {
+		col = b.renderTabsLocked(buf, pages, safeEnd-newBtnW)
+	}
+
+	if col-1+newBtnW <= width {
+		buf.WriteString(b.theme.BarStyle(b.theme.Muted, false))
+		buf.WriteString(newTabBtnLabel)
+		b.addHitLocked(hitRegion{
+			row:      1,
+			startCol: col,
+			endCol:   col + newBtnW - 1,
+			action:   TopBarAction{Kind: TopBarActionNewTab},
+		})
+		col += newBtnW
+	}
+
+	if col <= width {
+		buf.WriteString(b.theme.BarStyle(b.theme.Muted, false))
+		writeSpaces(buf, width-col+1)
+	}
+	buf.WriteString(ansiReset)
+}
+
+func row1ContentLimit(width int) int {
+	if width >= minWidthForSafeZone {
+		return width - row1SafeRightMargin
+	}
+	return width
+}
+
+func (b *TopBar) renderPlaceholderTabLocked(buf *bytes.Buffer, maxEnd int) int {
+	if maxEnd < minTabDisplayWidth {
+		return 1
+	}
+	tabW := min(maxTabDisplayWidth, maxEnd)
+	text := truncateDisplay("New Tab", max(1, tabW-2))
+	buf.WriteString(b.theme.BarStyle(b.theme.Muted, false))
+	buf.WriteByte(' ')
+	buf.WriteString(text)
+	if pad := tabW - 1 - displayWidth(text); pad > 0 {
+		writeSpaces(buf, pad)
+	}
+	return 1 + tabW
+}
+
+func (b *TopBar) renderTabsLocked(buf *bytes.Buffer, pages []protocol.PageSummary, maxEnd int) int {
+	if maxEnd < minTabDisplayWidth {
+		return 1
+	}
+	col := 1
+	perTabW := computePerTabWidth(len(pages), maxEnd)
+	for i, page := range pages {
+		remaining := maxEnd - col + 1
+		if remaining < minTabDisplayWidth {
+			break
+		}
+		tabW := min(perTabW, remaining)
+		active := page.PageID == b.state.FocusedPageID
+		col = b.renderTabLocked(buf, page, tabRenderSpan{startCol: col, width: tabW})
+		if i < len(pages)-1 && col <= maxEnd {
+			nextActive := pages[i+1].PageID == b.state.FocusedPageID
+			b.writeTabDividerLocked(buf, active || nextActive)
+			col++
+		}
+	}
+	return col
+}
+
+func (b *TopBar) renderNavAddressRowLocked(buf *bytes.Buffer, width int) {
+	buf.WriteString("\x1b[2;1H")
+	buf.WriteString(b.theme.BarStyle(b.theme.Muted, false))
+
+	row := &navRowWriter{buf: buf, row: 2, col: 1, width: width}
 	b.renderNavClusterLocked(row)
 
 	if b.focus == FocusAddressBar {
-		b.renderAddressModeLocked(buf, row.col, width)
+		b.renderAddressEditModeLocked(buf, row.col, width)
 	} else {
-		b.renderBrowseModeLocked(buf, row.col, width)
+		b.renderAddressBrowseModeLocked(buf, row.col, width)
 	}
 	buf.WriteString(ansiReset)
 }
@@ -386,7 +478,7 @@ func (b *TopBar) renderNavButtonLocked(row *navRowWriter, spec navButtonSpec) {
 	row.buf.WriteString(b.theme.BarStyle(b.theme.Muted, false))
 	row.buf.WriteString(spec.label)
 	b.addHitLocked(hitRegion{
-		row:      1,
+		row:      row.row,
 		startCol: row.col,
 		endCol:   row.col + w - 1,
 		action:   TopBarAction{Kind: spec.kind},
@@ -394,39 +486,51 @@ func (b *TopBar) renderNavButtonLocked(row *navRowWriter, spec navButtonSpec) {
 	row.col += w
 }
 
-func (b *TopBar) renderAddressModeLocked(buf *bytes.Buffer, startCol, width int) {
+func (b *TopBar) renderAddressEditModeLocked(buf *bytes.Buffer, startCol, width int) {
+	avail := width - startCol
+	toast := b.toastPillLocked()
+	toastW := displayWidth(toast.label)
 	cancelW := displayWidth(cancelAddrLabel)
-	showCancel := width-startCol >= cancelW+8
-	addrEnd := width
+
+	showCancel := avail >= cancelW+8
+	showToast := toast.label != "" && avail >= toastW+cancelW+10
+	rightW := 0
+	if showToast {
+		rightW += toastW + 1
+	}
 	if showCancel {
-		addrEnd = width - cancelW - 1
+		rightW += cancelW + 1
 	}
 
-	b.renderAddressFieldLocked(buf, startCol, addrEnd)
+	addrEnd := width - rightW
+	b.renderAddressEditFieldLocked(buf, startCol, addrEnd)
+	if showToast {
+		b.writeToastPillLocked(buf, toast)
+	}
 	if !showCancel {
 		return
 	}
 
 	buf.WriteString(b.theme.BarStyle(b.theme.Muted, false))
 	buf.WriteByte(' ')
-	cancelStart := addrEnd + 2
+	cancelStart := width - cancelW + 1
 	buf.WriteString(cancelAddrLabel)
 	b.addHitLocked(hitRegion{
-		row:      1,
+		row:      2,
 		startCol: cancelStart,
 		endCol:   width,
 		action:   TopBarAction{Kind: TopBarActionCancelAddress},
 	})
 }
 
-func (b *TopBar) renderAddressFieldLocked(buf *bytes.Buffer, startCol, endCol int) {
+func (b *TopBar) renderAddressEditFieldLocked(buf *bytes.Buffer, startCol, endCol int) {
 	fieldW := endCol - startCol + 1
 	if fieldW <= 0 {
 		return
 	}
 
 	b.addHitLocked(hitRegion{
-		row:      1,
+		row:      2,
 		startCol: startCol,
 		endCol:   endCol,
 		action:   TopBarAction{Kind: TopBarActionFocusAddress},
@@ -442,135 +546,117 @@ func (b *TopBar) renderAddressFieldLocked(buf *bytes.Buffer, startCol, endCol in
 	visible, cursorOffset := sliceAddressWindow(b.editBuf, b.cursor, innerW)
 	buf.WriteByte(' ')
 	buf.WriteString(visible)
-	pad := fieldW - 1 - displayWidth(visible)
-	if pad > 0 {
+	if pad := fieldW - 1 - displayWidth(visible); pad > 0 {
 		writeSpaces(buf, pad)
 	}
 	b.cursorCol = min(endCol, startCol+1+cursorOffset)
 }
 
-func (b *TopBar) renderBrowseModeLocked(buf *bytes.Buffer, startCol, width int) {
-	newBtnW := displayWidth(newTabBtnLabel)
-	showNew := width-startCol+1 >= newBtnW+6
-	rightW := 0
-	if showNew {
-		rightW += newBtnW
-	}
-
-	badge := b.agentPauseBadgeLocked()
-	showBadge := false
-	if badge.label != "" {
-		badgeW := displayWidth(badge.label)
-		gap := 1
-		if width-startCol+1-rightW >= badgeW+gap+6 {
-			showBadge = true
-			rightW += badgeW + gap
-		}
-	}
-
-	midEnd := width - rightW
-	bounds := rowBounds{startCol: startCol, endCol: midEnd, barWidth: width}
-	if len(b.state.Pages) <= 1 {
-		b.renderCenteredSingleTitleLocked(buf, bounds)
-	} else {
-		b.renderTabStripLocked(buf, bounds)
-	}
-	b.renderRightClusterLocked(buf, rightClusterSpec{
-		startCol:  midEnd + 1,
-		badge:     badge,
-		showBadge: showBadge,
-		showNew:   showNew,
-	})
+type toastPill struct {
+	label string
+	style string
 }
 
-func (b *TopBar) renderCenteredSingleTitleLocked(buf *bytes.Buffer, bounds rowBounds) {
-	avail := bounds.endCol - bounds.startCol + 1
-	if avail <= 0 {
+func (b *TopBar) toastPillLocked() toastPill {
+	if b.toastText == "" {
+		return toastPill{}
+	}
+	style := b.theme.FillStyle(b.theme.FG, b.theme.FieldBG, false)
+	if b.toastAlert {
+		style = b.theme.FillStyle(b.theme.Red, b.theme.RedBG, true)
+	}
+	return toastPill{
+		label: " " + b.toastText + " ",
+		style: style,
+	}
+}
+
+func (b *TopBar) writeToastPillLocked(buf *bytes.Buffer, toast toastPill) {
+	buf.WriteString(b.theme.BarStyle(b.theme.Muted, false))
+	buf.WriteByte(' ')
+	buf.WriteString(toast.style)
+	buf.WriteString(toast.label)
+}
+
+func (b *TopBar) renderAddressBrowseModeLocked(buf *bytes.Buffer, startCol, width int) {
+	avail := width - startCol
+	toast := b.toastPillLocked()
+	badge := b.agentPauseBadgeLocked()
+
+	toastW := displayWidth(toast.label)
+	badgeW := displayWidth(badge.label)
+	showToast := toast.label != "" && avail >= toastW+8
+	showBadge := badge.label != "" && avail >= badgeW+8
+	if showToast && showBadge && avail < toastW+badgeW+10 {
+		showBadge = false
+	}
+
+	rightW := 0
+	if showToast {
+		rightW += toastW + 1
+	}
+	if showBadge {
+		rightW += badgeW + 1
+	}
+
+	addrEnd := width - rightW
+	b.renderAddressBrowseFieldLocked(buf, startCol, addrEnd)
+	if showToast {
+		b.writeToastPillLocked(buf, toast)
+	}
+	if !showBadge {
 		return
 	}
 
-	page, hasPage := b.focusedPageLocked()
-	label := b.singleTitleTextLocked(page, hasPage)
-	dot, dotColor := b.agentDotLocked(page)
+	buf.WriteString(b.theme.BarStyle(b.theme.Muted, false))
+	buf.WriteByte(' ')
+	badgeStart := width - badgeW + 1
+	buf.WriteString(badge.style)
+	buf.WriteString(badge.label)
+	b.addHitLocked(hitRegion{
+		row:      2,
+		startCol: badgeStart,
+		endCol:   width,
+		action:   TopBarAction{Kind: TopBarActionTogglePause, Space: badge.space},
+	})
+}
 
-	dotW := displayWidth(dot)
-	maxLabelW := max(1, avail-dotW-2)
-	truncated := truncateDisplay(label, maxLabelW)
-	contentW := dotW + displayWidth(truncated)
-
-	idealStart := max(bounds.startCol, (bounds.barWidth-contentW)/2+1)
-	if idealStart+contentW-1 > bounds.endCol {
-		idealStart = max(bounds.startCol, bounds.endCol-contentW+1)
-	}
-
-	buf.WriteString(b.theme.BarStyle(b.theme.FG, false))
-	writeSpaces(buf, idealStart-bounds.startCol)
-	if dot != "" {
-		buf.WriteString(b.theme.BarStyle(dotColor, false))
-		buf.WriteString(dot)
-	}
-	buf.WriteString(b.theme.BarStyle(b.theme.FG, false))
-	buf.WriteString(truncated)
-
-	written := (idealStart - bounds.startCol) + contentW
-	if written < avail {
-		writeSpaces(buf, avail-written)
+func (b *TopBar) renderAddressBrowseFieldLocked(buf *bytes.Buffer, startCol, endCol int) {
+	fieldW := endCol - startCol + 1
+	if fieldW <= 0 {
+		return
 	}
 
 	b.addHitLocked(hitRegion{
-		row:      1,
-		startCol: bounds.startCol,
-		endCol:   bounds.endCol,
+		row:      2,
+		startCol: startCol,
+		endCol:   endCol,
 		action:   TopBarAction{Kind: TopBarActionFocusAddress},
 	})
-}
 
-func (b *TopBar) singleTitleTextLocked(page protocol.PageSummary, hasPage bool) string {
-	if !hasPage {
-		return "New Tab"
-	}
-	if b.pendingURL != "" && page.PageID == b.pendingPageID {
-		return cmp.Or(shortURLTitle(b.pendingURL), b.pendingURL)
-	}
-	return b.pageLabelLocked(page)
-}
-
-func (b *TopBar) renderTabStripLocked(buf *bytes.Buffer, bounds rowBounds) {
-	avail := bounds.endCol - bounds.startCol + 1
-	if avail <= 0 {
-		return
+	rawURL := b.focusedPageURLLocked()
+	fg := b.theme.FG
+	displayText := rawURL
+	if displayText == "" || displayText == "about:blank" {
+		displayText = "about:blank"
+		fg = b.theme.Muted
 	}
 
-	col := bounds.startCol
-	perTabW := computePerTabWidth(len(b.state.Pages), avail)
-	for i, page := range b.state.Pages {
-		remaining := bounds.endCol - col + 1
-		if remaining < minTabDisplayWidth {
-			break
-		}
-		tabW := min(perTabW, remaining)
-		active := page.PageID == b.state.FocusedPageID
-		col = b.renderTabLocked(buf, page, tabRenderSpan{startCol: col, width: tabW})
-		if i < len(b.state.Pages)-1 && col <= bounds.endCol {
-			nextActive := b.state.Pages[i+1].PageID == b.state.FocusedPageID
-			b.writeTabDividerLocked(buf, active || nextActive)
-			col++
-		}
-	}
-
-	if col <= bounds.endCol {
-		buf.WriteString(b.theme.BarStyle(b.theme.Muted, false))
-		writeSpaces(buf, bounds.endCol-col+1)
+	buf.WriteString(b.theme.FillStyle(fg, b.theme.FieldBG, false))
+	visible := truncateDisplay(displayText, max(1, fieldW-2))
+	buf.WriteByte(' ')
+	buf.WriteString(visible)
+	if pad := fieldW - 1 - displayWidth(visible); pad > 0 {
+		writeSpaces(buf, pad)
 	}
 }
 
 func (b *TopBar) writeTabDividerLocked(buf *bytes.Buffer, adjacentActive bool) {
+	buf.WriteString(b.theme.BarStyle(b.theme.Subtle, false))
 	if adjacentActive {
-		buf.WriteString(b.theme.BarStyle(b.theme.Subtle, false))
 		buf.WriteByte(' ')
 		return
 	}
-	buf.WriteString(b.theme.BarStyle(b.theme.Subtle, false))
 	buf.WriteString("│")
 }
 
@@ -600,15 +686,11 @@ func (b *TopBar) renderTabLocked(buf *bytes.Buffer, page protocol.PageSummary, s
 	selectEnd := b.finishTabTailLocked(buf, tabTailSpec{
 		page: page, span: span, used: used, active: active, hasClose: hasClose,
 	})
-	action := TopBarAction{Kind: TopBarActionSelectTab, PageID: page.PageID}
-	if active {
-		action = TopBarAction{Kind: TopBarActionFocusAddress}
-	}
 	b.addHitLocked(hitRegion{
 		row:      1,
 		startCol: span.startCol,
 		endCol:   max(span.startCol, selectEnd),
-		action:   action,
+		action:   TopBarAction{Kind: TopBarActionSelectTab, PageID: page.PageID},
 	})
 	return span.startCol + span.width
 }
@@ -640,36 +722,6 @@ func (b *TopBar) finishTabTailLocked(buf *bytes.Buffer, spec tabTailSpec) int {
 		action:   TopBarAction{Kind: TopBarActionCloseTab, PageID: spec.page.PageID},
 	})
 	return closeStart - 1
-}
-
-func (b *TopBar) renderRightClusterLocked(buf *bytes.Buffer, spec rightClusterSpec) {
-	col := spec.startCol
-	if spec.showBadge {
-		buf.WriteString(b.theme.BarStyle(b.theme.Muted, false))
-		buf.WriteByte(' ')
-		col++
-		w := displayWidth(spec.badge.label)
-		buf.WriteString(spec.badge.style)
-		buf.WriteString(spec.badge.label)
-		b.addHitLocked(hitRegion{
-			row:      1,
-			startCol: col,
-			endCol:   col + w - 1,
-			action:   TopBarAction{Kind: TopBarActionTogglePause, Space: spec.badge.space},
-		})
-		col += w
-	}
-	if spec.showNew {
-		w := displayWidth(newTabBtnLabel)
-		buf.WriteString(b.theme.BarStyle(b.theme.Muted, false))
-		buf.WriteString(newTabBtnLabel)
-		b.addHitLocked(hitRegion{
-			row:      1,
-			startCol: col,
-			endCol:   col + w - 1,
-			action:   TopBarAction{Kind: TopBarActionNewTab},
-		})
-	}
 }
 
 func (b *TopBar) tabTextStyle(active bool) string {

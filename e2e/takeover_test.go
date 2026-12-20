@@ -34,7 +34,7 @@ func TestE2EAgentSpaceMonitoringScalingClickAndTakeoverOverPTY(t *testing.T) {
 	writePTYBytes(t, viewer, "\x1b[9;5u")
 	waitForPTYContains(t, viewer, "● LIVE")
 
-	if err := viewer.Resize(pty.Winsize{Cols: 60, Rows: 19, X: 600, Y: 380}); err != nil {
+	if err := viewer.Resize(pty.Winsize{Cols: 60, Rows: 20, X: 600, Y: 400}); err != nil {
 		t.Fatalf("viewer.Resize() error = %v", err)
 	}
 	waitForLetterboxedKittyFrame(t, viewer, image.Pt(600, 360))
@@ -42,7 +42,7 @@ func TestE2EAgentSpaceMonitoringScalingClickAndTakeoverOverPTY(t *testing.T) {
 		t.Fatalf("Agent page viewport after PTY shrink = %q (ok=%v), want 1200x600", widthStr, ok)
 	}
 
-	writeSGRClick(t, viewer, image.Pt(47, 5))
+	writeSGRClick(t, viewer, image.Pt(47, 6))
 	site.WaitForAgent(t, 8*time.Second, func(s AgentPageState) bool { return s.TargetClicks >= 1 })
 
 	writePTYBytes(t, viewer, "\x1b[112;6u")
@@ -81,7 +81,7 @@ type agentSession struct {
 
 func verifyBadgeClickResumesAgent(t *testing.T, viewer *PTYProcess, agent agentSession) {
 	t.Helper()
-	writeSGRClick(t, viewer, image.Pt(53, 1))
+	writeSGRClick(t, viewer, image.Pt(55, 2))
 	waitForCondition(t, 8*time.Second, func() error {
 		resp := agent.cdp.CallSession(agent.id, "Runtime.evaluate", map[string]any{
 			"expression":    "'resumed-ok'",
