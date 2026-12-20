@@ -12,6 +12,7 @@ For full requirements, module layout, and architecture conventions, read `docs/s
 - **Early returns**: Return early in `if` branches to keep nesting flat, and omit `else` whenever the preceding branch exits.
 - **Function signatures**: Keep parameters to at most 3 (excluding `context.Context`) and return values to at most 2; wrap additional inputs or outputs in a struct.
 - **Function length**: Keep each function within ~50 lines; split longer logic into cohesive helper functions.
+- **File length**: Keep each non-test Go source file within ~500 lines; split larger files along cohesive responsibilities (pairing each new file with its `*_test.go`), and avoid forcing artificial splits just to stay under the limit.
 - **Self-documenting code**: Rely on clear variable and function names instead of comments; add a comment only when necessary to explain non-obvious intent or constraints.
 - **Test file pairing**: Pair each Go source file `foo.go` with a same-directory `foo_test.go`, and keep a matching `foo.go` for every `*_test.go` file.
 
