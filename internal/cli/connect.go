@@ -1,9 +1,11 @@
 package cli
 
 import (
+	"context"
 	"os"
 
 	"github.com/lw396/termcast-browser/internal/serve"
+	"github.com/lw396/termcast-browser/internal/setup"
 	"github.com/urfave/cli/v2"
 )
 
@@ -21,14 +23,48 @@ func connectCommand() *cli.Command {
 				Name:  "no-autostart",
 				Usage: "Do not automatically start `termcast-browser serve` if it is not running",
 			},
+			&cli.BoolFlag{
+				Name:  "no-auto-install",
+				Usage: "Do not automatically download missing browser or ffmpeg dependencies",
+			},
 		},
-		Action: func(c *cli.Context) error {
-			return serve.RunConnect(c.Context, serve.ConnectConfig{
-				SocketPath: c.String("socket"),
-				AutoStart:  !c.Bool("no-autostart"),
-				Stdin:      os.Stdin,
-				Stdout:     os.Stdout,
-			})
-		},
+		Action: runConnect,
 	}
+}
+
+func runConnect(c *cli.Context) error {
+	sockPath := c.String("socket")
+	autoStart := !c.Bool("no-autostart")
+	noAutoInstall := c.Bool("no-auto-install")
+	progressOut := c.App.ErrWriter
+
+	// If a Host Daemon socket already exists (e.g. started in local raw mode),
+	// ensure remote ffmpeg is ready before dialing so downloads do not consume handshake timeout.
+	if autoStart {
+		if _, statErr := os.Stat(sockPath); statErr == nil {
+			if _, err := setup.EnsureDependencies(c.Context, setup.EnsureOptions{
+				NeedFFmpeg:    true,
+				NoAutoInstall: noAutoInstall,
+				Progress:      progressOut,
+			}); err != nil {
+				return err
+			}
+		}
+	}
+
+	return serve.RunConnect(c.Context, serve.ConnectConfig{
+		SocketPath: sockPath,
+		AutoStart:  autoStart,
+		Stdin:      os.Stdin,
+		Stdout:     os.Stdout,
+		BeforeAutostart: func(ctx context.Context) error {
+			_, err := setup.EnsureDependencies(ctx, setup.EnsureOptions{
+				NeedBrowser:   true,
+				NeedFFmpeg:    true,
+				NoAutoInstall: noAutoInstall,
+				Progress:      progressOut,
+			})
+			return err
+		},
+	})
 }

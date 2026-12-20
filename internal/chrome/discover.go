@@ -23,9 +23,25 @@ const cdpHTTPTimeout = 10 * time.Second
 
 var defaultCDPHTTPClient = &http.Client{Timeout: cdpHTTPTimeout}
 
+type BinarySource string
+
+const (
+	BinarySourcePath       BinarySource = "path"
+	BinarySourceSystem     BinarySource = "system"
+	BinarySourcePlaywright BinarySource = "playwright"
+	BinarySourceManaged    BinarySource = "managed"
+	BinarySourceSnap       BinarySource = "snap"
+)
+
+type BinaryMatch struct {
+	Path   string
+	Source BinarySource
+}
+
 type DiscoveryOptions struct {
 	PathEnv        string
 	PlaywrightDirs []string
+	ManagedDirs    []string
 	SystemPaths    []string
 }
 
@@ -35,24 +51,37 @@ type cdpEndpoint struct {
 }
 
 func DiscoverBinary() (string, error) {
-	return DiscoverBinaryIn(defaultDiscoveryOptions())
+	match, err := DiscoverBinaryDetailed()
+	return match.Path, err
+}
+
+func DiscoverBinaryDetailed() (BinaryMatch, error) {
+	return DiscoverBinaryDetailedIn(defaultDiscoveryOptions())
 }
 
 func DiscoverBinaryIn(opts DiscoveryOptions) (string, error) {
+	match, err := DiscoverBinaryDetailedIn(opts)
+	return match.Path, err
+}
+
+func DiscoverBinaryDetailedIn(opts DiscoveryOptions) (BinaryMatch, error) {
 	native, snapFallback := findInPath(opts.PathEnv)
 	if native != "" {
-		return native, nil
+		return BinaryMatch{Path: native, Source: BinarySourcePath}, nil
 	}
 	if sysPath := firstExecutable(opts.SystemPaths); sysPath != "" {
-		return sysPath, nil
+		return BinaryMatch{Path: sysPath, Source: BinarySourceSystem}, nil
 	}
 	if pwPath := findInPlaywright(opts.PlaywrightDirs); pwPath != "" {
-		return pwPath, nil
+		return BinaryMatch{Path: pwPath, Source: BinarySourcePlaywright}, nil
+	}
+	if managedPath := findInManagedBrowsers(opts.ManagedDirs); managedPath != "" {
+		return BinaryMatch{Path: managedPath, Source: BinarySourceManaged}, nil
 	}
 	if snapFallback != "" {
-		return snapFallback, nil
+		return BinaryMatch{Path: snapFallback, Source: BinarySourceSnap}, nil
 	}
-	return "", errors.New("chrome: no Chrome, Chromium, or Playwright Chromium binary found (set --chrome-bin)")
+	return BinaryMatch{}, errors.New("chrome: no Chrome, Chromium, or Playwright Chromium binary found (set --chrome-bin)")
 }
 
 func resolveExternalCDP(ctx context.Context, raw string) (cdpEndpoint, error) {
@@ -144,8 +173,95 @@ func defaultDiscoveryOptions() DiscoveryOptions {
 	return DiscoveryOptions{
 		PathEnv:        os.Getenv("PATH"),
 		PlaywrightDirs: pwDirs,
+		ManagedDirs:    defaultManagedBrowserDirs(),
 		SystemPaths:    sysPaths,
 	}
+}
+
+func defaultManagedBrowserDirs() []string {
+	if dataHome := os.Getenv("XDG_DATA_HOME"); dataHome != "" {
+		return []string{filepath.Join(dataHome, "termcast-browser", "browsers")}
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		return []string{filepath.Join(home, ".local", "share", "termcast-browser", "browsers")}
+	}
+	return nil
+}
+
+type managedBrowserDir struct {
+	version string
+	path    string
+}
+
+func findInManagedBrowsers(dirs []string) string {
+	var matches []managedBrowserDir
+	for _, root := range dirs {
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				continue
+			}
+			version, ok := strings.CutPrefix(entry.Name(), "chrome-")
+			if !ok || version == "" {
+				continue
+			}
+			matches = append(matches, managedBrowserDir{
+				version: version,
+				path:    filepath.Join(root, entry.Name()),
+			})
+		}
+	}
+
+	slices.SortFunc(matches, func(a, b managedBrowserDir) int {
+		return compareVersionStrings(b.version, a.version)
+	})
+	relCandidates := []string{
+		filepath.Join("chrome-linux64", "chrome"),
+		filepath.Join("chrome-linux-arm64", "chrome"),
+		filepath.Join("chrome-linux", "chrome"),
+		filepath.Join("chrome-mac-arm64", "Google Chrome for Testing.app", "Contents", "MacOS", "Google Chrome for Testing"),
+		filepath.Join("chrome-mac-x64", "Google Chrome for Testing.app", "Contents", "MacOS", "Google Chrome for Testing"),
+		"chrome",
+	}
+	for _, m := range matches {
+		for _, rel := range relCandidates {
+			candidate := filepath.Join(m.path, rel)
+			if isExecutableFile(candidate) {
+				return candidate
+			}
+		}
+	}
+	return ""
+}
+
+func compareVersionStrings(a, b string) int {
+	pa := strings.Split(a, ".")
+	pb := strings.Split(b, ".")
+	limit := max(len(pa), len(pb))
+	for i := range limit {
+		var sa, sb string
+		if i < len(pa) {
+			sa = pa[i]
+		}
+		if i < len(pb) {
+			sb = pb[i]
+		}
+		na, errA := strconv.Atoi(sa)
+		nb, errB := strconv.Atoi(sb)
+		if errA == nil && errB == nil {
+			if c := cmp.Compare(na, nb); c != 0 {
+				return c
+			}
+			continue
+		}
+		if c := cmp.Compare(sa, sb); c != 0 {
+			return c
+		}
+	}
+	return 0
 }
 
 func findInPath(pathEnv string) (string, string) {

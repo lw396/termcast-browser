@@ -76,6 +76,58 @@ func TestRunConnectCanceledContextDoesNotAutostart(t *testing.T) {
 	}
 }
 
+func TestDialOrStartDaemonRunsBeforeAutostartOutsideStartTimeout(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	sockPath := filepath.Join(t.TempDir(), "bootstrap.sock")
+	ran := false
+	sentinelErr := errors.New("bootstrap failed cleanly")
+
+	_, err := DialOrStartDaemon(ctx, ConnectConfig{
+		SocketPath:   sockPath,
+		AutoStart:    true,
+		StartTimeout: 50 * time.Millisecond,
+		DaemonBin:    "/nonexistent-binary-must-not-run",
+		BeforeAutostart: func(ctx context.Context) error {
+			ran = true
+			time.Sleep(120 * time.Millisecond)
+			return sentinelErr
+		},
+	})
+	if !ran {
+		t.Fatal("BeforeAutostart was not called")
+	}
+	if !errors.Is(err, sentinelErr) {
+		t.Fatalf("DialOrStartDaemon() error = %v, want %v", err, sentinelErr)
+	}
+}
+
+func TestDialOrStartDaemonSkipsBeforeAutostartWhenDaemonRunning(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	sockPath := filepath.Join(t.TempDir(), "already-running.sock")
+	startEchoDaemon(t, ctx, sockPath)
+
+	called := false
+	conn, err := DialOrStartDaemon(ctx, ConnectConfig{
+		SocketPath: sockPath,
+		AutoStart:  true,
+		BeforeAutostart: func(ctx context.Context) error {
+			called = true
+			return errors.New("must not run when daemon is already alive")
+		},
+	})
+	if err != nil {
+		t.Fatalf("DialOrStartDaemon() error = %v", err)
+	}
+	_ = conn.Close()
+	if called {
+		t.Fatal("BeforeAutostart should not run when daemon is already listening")
+	}
+}
+
 func TestRunConnectAutostartDetachedAndDoesNotHoldStdio(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping subprocess build test in short mode")

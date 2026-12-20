@@ -74,6 +74,23 @@ func TestDiscoverFFmpegInPriority(t *testing.T) {
 		}
 	})
 
+	t.Run("falls back to managed user-space ffmpeg", func(t *testing.T) {
+		managedDir := filepath.Join(t.TempDir(), "ffmpeg")
+		want := writeFakeBin(t, filepath.Join(managedDir, "ffmpeg"))
+
+		match, err := media.DiscoverFFmpegDetailedIn(media.FFmpegDiscoveryOptions{
+			PathEnv:        t.TempDir(),
+			PlaywrightDirs: []string{t.TempDir()},
+			ManagedDirs:    []string{managedDir},
+		})
+		if err != nil {
+			t.Fatalf("DiscoverFFmpegDetailedIn() error = %v", err)
+		}
+		if match.Path != want || match.Source != media.FFmpegSourceManaged {
+			t.Fatalf("DiscoverFFmpegDetailedIn() = %+v, want path=%q source=%q", match, want, media.FFmpegSourceManaged)
+		}
+	})
+
 	t.Run("returns error when ffmpeg is unavailable", func(t *testing.T) {
 		_, err := media.DiscoverFFmpegIn(media.FFmpegDiscoveryOptions{
 			PathEnv:        t.TempDir(),

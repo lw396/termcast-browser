@@ -1,12 +1,15 @@
 package ssh
 
 import (
+	"bytes"
 	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestBuildArgs(t *testing.T) {
@@ -38,6 +41,20 @@ func TestBuildArgs(t *testing.T) {
 			"'/opt/my bin/termcast-browser'", "connect",
 			"--socket", `'/tmp/o'\''reilly/d.sock'`,
 		}
+		if !slices.Equal(args, want) {
+			t.Fatalf("BuildArgs() = %q, want %q", args, want)
+		}
+	})
+
+	t.Run("appends --no-auto-install when disabled", func(t *testing.T) {
+		args, err := BuildArgs(ConnectConfig{
+			Host:          "devbox",
+			NoAutoInstall: true,
+		})
+		if err != nil {
+			t.Fatalf("BuildArgs() error = %v", err)
+		}
+		want := []string{"-T", "-e", "none", "--", "devbox", "termcast-browser", "connect", "--no-auto-install"}
 		if !slices.Equal(args, want) {
 			t.Fatalf("BuildArgs() = %q, want %q", args, want)
 		}
@@ -93,4 +110,65 @@ func TestConnectStreamsStdioViaSSHBinSeam(t *testing.T) {
 	if !slices.Equal(gotArgs, wantArgs) {
 		t.Fatalf("SSHBin received args %q, want %q", gotArgs, wantArgs)
 	}
+}
+
+func TestConnectForwardsLiveStderrUntilStopped(t *testing.T) {
+	tmpDir := t.TempDir()
+	helperPath := filepath.Join(tmpDir, "fake-ssh-progress.sh")
+
+	script := "#!/bin/sh\necho '[1/1] Downloading Chrome 50%' >&2\nread -r line\necho 'late-stderr-after-canvas' >&2\n"
+	if err := os.WriteFile(helperPath, []byte(script), 0o755); err != nil {
+		t.Fatalf("WriteFile(fake-ssh) error = %v", err)
+	}
+
+	live := &syncBuffer{}
+	pipe, err := Connect(t.Context(), ConnectConfig{
+		Host:       "remote-dev",
+		SSHBin:     helperPath,
+		LiveStderr: live,
+	})
+	if err != nil {
+		t.Fatalf("Connect() error = %v", err)
+	}
+	defer pipe.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(live.String(), "Downloading Chrome 50%") {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !strings.Contains(live.String(), "Downloading Chrome 50%") {
+		t.Fatalf("live stderr = %q, want Downloading Chrome 50%%", live.String())
+	}
+	pipe.StopLiveStderr()
+	_, _ = pipe.Write([]byte("go\n"))
+	_ = pipe.stdin.Close()
+	_, _ = io.ReadAll(pipe)
+	_ = pipe.Close()
+
+	if !strings.Contains(pipe.Stderr(), "late-stderr-after-canvas") {
+		t.Fatalf("captured stderr = %q, want late-stderr-after-canvas", pipe.Stderr())
+	}
+	if strings.Contains(live.String(), "late-stderr-after-canvas") {
+		t.Fatalf("live stderr leaked after StopLiveStderr(): %q", live.String())
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }

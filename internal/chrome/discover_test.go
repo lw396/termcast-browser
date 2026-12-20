@@ -36,6 +36,40 @@ func TestDiscoverBinaryInPriority(t *testing.T) {
 		assertDiscoveredBinary(t, chrome.DiscoveryOptions{PathEnv: binDir}, want)
 	})
 
+	t.Run("prefers managed user-space chrome over snap wrapper and picks newest version", func(t *testing.T) {
+		root := t.TempDir()
+		binDir := filepath.Join(root, "bin")
+		managedDir := filepath.Join(root, "browsers")
+		writeFakeExecutable(t, filepath.Join(binDir, "chromium-browser"), "#!/bin/sh\nexec /snap/bin/chromium \"$@\"\n")
+		writeFakeExecutable(t, filepath.Join(managedDir, "chrome-130.0.6723.91", "chrome-linux64", "chrome"), "#!/bin/sh\nexit 0\n")
+		want := writeFakeExecutable(t, filepath.Join(managedDir, "chrome-131.0.6778.204", "chrome-linux64", "chrome"), "#!/bin/sh\nexit 0\n")
+
+		match, err := chrome.DiscoverBinaryDetailedIn(chrome.DiscoveryOptions{
+			PathEnv:     binDir,
+			ManagedDirs: []string{managedDir},
+		})
+		if err != nil {
+			t.Fatalf("DiscoverBinaryDetailedIn() error = %v", err)
+		}
+		if match.Path != want || match.Source != chrome.BinarySourceManaged {
+			t.Fatalf("DiscoverBinaryDetailedIn() = %+v, want path=%q source=%q", match, want, chrome.BinarySourceManaged)
+		}
+	})
+
+	t.Run("prefers playwright over managed user-space chrome", func(t *testing.T) {
+		root := t.TempDir()
+		pwDir := filepath.Join(root, "ms-playwright")
+		managedDir := filepath.Join(root, "browsers")
+		want := writeFakeExecutable(t, filepath.Join(pwDir, "chromium-1248", "chrome-linux64", "chrome"), "#!/bin/sh\nexit 0\n")
+		writeFakeExecutable(t, filepath.Join(managedDir, "chrome-131.0.6778.204", "chrome-linux64", "chrome"), "#!/bin/sh\nexit 0\n")
+
+		assertDiscoveredBinary(t, chrome.DiscoveryOptions{
+			PathEnv:        t.TempDir(),
+			PlaywrightDirs: []string{pwDir},
+			ManagedDirs:    []string{managedDir},
+		}, want)
+	})
+
 	t.Run("returns error when no browser binary exists", func(t *testing.T) {
 		_, err := chrome.DiscoverBinaryIn(chrome.DiscoveryOptions{
 			PathEnv:        t.TempDir(),
