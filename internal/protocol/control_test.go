@@ -216,3 +216,23 @@ func TestRequestKeyFrameControlMessageRoundTrip(t *testing.T) {
 		t.Fatalf("minimal = %+v, want type=request_keyframe and nil payload", minimal)
 	}
 }
+
+func TestSessionPreemptedControlMessageRoundTrip(t *testing.T) {
+	orig := ControlMessage{
+		Type: MessageTypeSessionPreempted,
+	}
+	raw, err := orig.Marshal()
+	if err != nil {
+		t.Fatalf("Marshal() error = %v", err)
+	}
+	if string(raw) != `{"type":"session_preempted"}` {
+		t.Fatalf("wire JSON = %s, want {\"type\":\"session_preempted\"}", raw)
+	}
+	got, err := UnmarshalControlMessage(raw)
+	if err != nil {
+		t.Fatalf("UnmarshalControlMessage() error = %v", err)
+	}
+	if got.Type != MessageTypeSessionPreempted {
+		t.Fatalf("got.Type = %q, want %q", got.Type, MessageTypeSessionPreempted)
+	}
+}

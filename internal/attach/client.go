@@ -60,6 +60,7 @@ type Config struct {
 	NoAutoInstall   bool
 	QUICDialTimeout time.Duration
 	DisableQUIC     bool
+	Reconnect       ReconnectPolicy
 	Stdin           io.Reader
 	Stdout          io.Writer
 	LiveStderr      io.Writer
@@ -127,7 +128,10 @@ func (c *Client) Connect(ctx context.Context) (protocol.ServerHello, error) {
 
 func (c *Client) dial(ctx context.Context) (io.ReadWriteCloser, error) {
 	if !c.isLocal() {
-		return ssh.Connect(ctx, c.sshCfg)
+		c.mu.Lock()
+		sshCfg := c.sshCfg
+		c.mu.Unlock()
+		return ssh.Connect(ctx, sshCfg)
 	}
 	if c.cfg.DialLocal != nil {
 		return c.cfg.DialLocal(ctx)
@@ -167,12 +171,12 @@ func (c *Client) Run(ctx context.Context) error {
 		return err
 	}
 	defer terminal.Close()
+	c.disableLiveStderr()
 
 	dec, err := c.newDecoder()
 	if err != nil {
 		return err
 	}
-	defer dec.Close()
 
 	out := terminal.Out()
 	renderer, probeRes := c.initRenderer(ctx, out)
@@ -182,36 +186,100 @@ func (c *Client) Run(ctx context.Context) error {
 	}
 	defer renderer.Close()
 
+	uiCtx, cancelUI := context.WithCancel(ctx)
+	defer cancelUI()
+
+	rt := c.buildViewerRuntime(uiCtx, runtimeSetup{
+		dec:       dec,
+		renderer:  renderer,
+		probeRes:  probeRes,
+		out:       out,
+		winSrc:    winSrc,
+		initialWS: initialWS,
+	})
+	return rt.run(ctx)
+}
+
+type runtimeSetup struct {
+	dec       media.Decoder
+	renderer  *term.Renderer
+	probeRes  term.ProbeResult
+	out       io.Writer
+	winSrc    WinSizeSource
+	initialWS term.WinSize
+}
+
+func (c *Client) buildViewerRuntime(uiCtx context.Context, setup runtimeSetup) *viewerRuntime {
 	parser := term.NewInputParser()
-	parser.SetWinSize(initialWS)
+	parser.SetWinSize(setup.initialWS)
 	parser.SetTopBarRows(term.TopBarRows)
 
-	topBar := term.NewTopBar(out)
-	topBar.SetWidth(initialWS.Cols)
-	topBar.SetTheme(term.NewTheme(probeRes.Colors))
-	renderer.SetCursorRestore(topBar.CursorSequence)
+	topBar := term.NewTopBar(setup.out)
+	topBar.SetWidth(setup.initialWS.Cols)
+	topBar.SetTheme(term.NewTheme(setup.probeRes.Colors))
+	setup.renderer.SetCursorRestore(topBar.CursorSequence)
 
-	physW, physH := initialWS.CanvasPhysicalSize(term.TopBarRows)
+	var inputChunks <-chan inputChunk
+	if setup.probeRes.Input != nil {
+		inputChunks = startInputReader(uiCtx, setup.probeRes.Input)
+	}
+	var resizeCh <-chan term.WinSize
+	if setup.winSrc != nil {
+		resizeCh, _ = setup.winSrc.Watch(uiCtx)
+	}
+
+	physW, physH := setup.initialWS.CanvasPhysicalSize(term.TopBarRows)
 	if physW <= 0 || physH <= 0 {
 		physW, physH = c.cfg.Viewport.Width, c.cfg.Viewport.Height
 	}
 	rt := &viewerRuntime{
-		sess:        c.Session(),
-		dec:         dec,
-		renderer:    renderer,
-		topBar:      topBar,
-		parser:      parser,
-		in:          probeRes.Input,
-		out:         out,
-		winSrc:      winSrc,
-		dprOverride: c.cfg.DPR,
-		canvasW:     physW,
-		canvasH:     physH,
-		viewport:    c.cfg.Viewport,
-		quicUpgrade: c.quicUpgradeFunc(),
+		sess:            c.Session(),
+		dec:             setup.dec,
+		renderer:        setup.renderer,
+		topBar:          topBar,
+		parser:          parser,
+		inputChunks:     inputChunks,
+		resizeCh:        resizeCh,
+		out:             setup.out,
+		dprOverride:     c.cfg.DPR,
+		canvasW:         physW,
+		canvasH:         physH,
+		viewport:        c.cfg.Viewport,
+		quicUpgrade:     c.quicUpgradeFunc(),
+		reconnect:       c.reconnectSession,
+		reconnectPolicy: c.cfg.Reconnect,
 	}
 	rt.syncInputTransform()
-	return rt.run(ctx)
+	return rt
+}
+
+func (c *Client) disableLiveStderr() {
+	c.mu.Lock()
+	c.sshCfg.LiveStderr = nil
+	c.mu.Unlock()
+}
+
+func (c *Client) reconnectSession(ctx context.Context, vp protocol.Viewport) (reconnectedSession, error) {
+	_ = c.Close()
+	c.mu.Lock()
+	if vp.Width > 0 && vp.Height > 0 {
+		c.cfg.Viewport = vp
+	}
+	c.mu.Unlock()
+
+	if _, err := c.Connect(ctx); err != nil {
+		return reconnectedSession{}, err
+	}
+	dec, err := c.newDecoder()
+	if err != nil {
+		_ = c.Close()
+		return reconnectedSession{}, err
+	}
+	return reconnectedSession{
+		sess:        c.Session(),
+		dec:         dec,
+		quicUpgrade: c.quicUpgradeFunc(),
+	}, nil
 }
 
 func (c *Client) ensureConnected(ctx context.Context) error {
@@ -336,9 +404,13 @@ func (c *Client) performHandshake(ctx context.Context, conn io.ReadWriteCloser) 
 	})
 	defer stopCancel()
 
+	c.mu.Lock()
+	vp := c.cfg.Viewport
+	c.mu.Unlock()
+
 	req := protocol.ClientHello{
 		Version:  protocol.Version,
-		Viewport: c.cfg.Viewport,
+		Viewport: vp,
 		Codecs:   c.preferredCodecs(),
 		QUIC:     !c.isLocal() && !c.cfg.DisableQUIC,
 	}

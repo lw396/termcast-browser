@@ -16,9 +16,11 @@ import (
 )
 
 const (
-	DefaultCDPProxyAddr = chrome.DefaultProxyListenAddr
-	handshakeTimeout    = 10 * time.Second
-	browserRetryDelay   = 150 * time.Millisecond
+	DefaultCDPProxyAddr  = chrome.DefaultProxyListenAddr
+	handshakeTimeout     = 10 * time.Second
+	browserRetryDelay    = 150 * time.Millisecond
+	preemptNotifyTimeout = 200 * time.Millisecond
+	preemptGraceTimeout  = 150 * time.Millisecond
 )
 
 var errBrowserDisconnected = errors.New("serve: browser disconnected")
@@ -66,6 +68,32 @@ func (a *activeSession) stop() {
 		_ = a.session.Close()
 	}
 	<-a.done
+}
+
+func (a *activeSession) preempt() {
+	if a.session != nil {
+		notifyCtx, cancel := context.WithTimeout(context.Background(), preemptNotifyTimeout)
+		err := a.session.SendControl(notifyCtx, protocol.ControlMessage{
+			Type: protocol.MessageTypeSessionPreempted,
+		})
+		cancel()
+		if err == nil {
+			var peerClosed <-chan struct{}
+			if a.switchable != nil {
+				peerClosed = a.switchable.Done()
+			}
+			timer := time.NewTimer(preemptGraceTimeout)
+			select {
+			case <-a.done:
+				timer.Stop()
+				return
+			case <-peerClosed:
+				timer.Stop()
+			case <-timer.C:
+			}
+		}
+	}
+	a.stop()
 }
 
 func (a *activeSession) triggerKeyFrame() {
@@ -303,7 +331,7 @@ func (d *Daemon) runViewingSession(ctx context.Context, res transport.HandshakeR
 
 	if prev != nil {
 		d.revokeQUICTokens(prev)
-		prev.stop()
+		prev.preempt()
 	}
 	close(current.ready)
 	if sessCtx.Err() != nil {
