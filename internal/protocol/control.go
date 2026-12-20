@@ -16,6 +16,7 @@ const (
 	MessageTypeTab            MessageType = "tab"
 	MessageTypeTakeover       MessageType = "takeover"
 	MessageTypeWorkspaceState MessageType = "workspace_state"
+	MessageTypeZoom           MessageType = "zoom"
 )
 
 type Modifiers uint8
@@ -106,6 +107,18 @@ type TakeoverEvent struct {
 	Paused bool   `json:"paused"`
 }
 
+type ZoomAction string
+
+const (
+	ZoomIn    ZoomAction = "in"
+	ZoomOut   ZoomAction = "out"
+	ZoomReset ZoomAction = "reset"
+)
+
+type ZoomEvent struct {
+	Action ZoomAction `json:"action"`
+}
+
 type WorkspaceKind string
 
 const (
@@ -125,6 +138,7 @@ type PageSummary struct {
 	AgentPaused bool          `json:"agent_paused,omitzero"`
 	Width       int           `json:"width,omitzero"`
 	Height      int           `json:"height,omitzero"`
+	Zoom        float64       `json:"zoom,omitzero"`
 }
 
 func (p PageSummary) EffectiveSpace() string {
@@ -199,6 +213,7 @@ type ControlMessage struct {
 	Tab            *TabEvent       `json:"tab,omitzero"`
 	Takeover       *TakeoverEvent  `json:"takeover,omitzero"`
 	WorkspaceState *WorkspaceState `json:"workspace_state,omitzero"`
+	Zoom           *ZoomEvent      `json:"zoom,omitzero"`
 }
 
 func (m ControlMessage) Marshal() ([]byte, error) {

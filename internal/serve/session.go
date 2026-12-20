@@ -234,6 +234,11 @@ func (d *Daemon) handleControlMessage(ctx context.Context, msg protocol.ControlM
 			return nil
 		}
 		return d.proxy.SetAgentPaused(msg.Takeover.Space, msg.Takeover.Paused)
+	case protocol.MessageTypeZoom:
+		if msg.Zoom == nil {
+			return nil
+		}
+		return client.Zoom(ctx, msg.Zoom.Action)
 	default:
 		return nil
 	}

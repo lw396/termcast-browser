@@ -218,6 +218,34 @@ func TestInputParserPlainBacktabAndUnterminatedStringSeqCap(t *testing.T) {
 	}
 }
 
+func TestInputParserHiDPIMouseCoordsMapPhysicalToCSSViewport(t *testing.T) {
+	p := term.NewInputParser()
+	p.SetWinSize(term.WinSize{Cols: 80, Rows: 24, WidthPx: 800, HeightPx: 480})
+	p.SetTopBarRows(term.TopBarRows)
+	p.SetCanvasTransform(term.CanvasTransform{
+		CanvasWidth:  800,
+		CanvasHeight: 440,
+		ContentW:     800,
+		ContentH:     440,
+		PageWidth:    400,
+		PageHeight:   220,
+	})
+
+	msgs, err := feedControlMessages(p, []byte("\x1b[<0;15;4M\x1b[<65;15;4M"))
+	if err != nil {
+		t.Fatalf("Feed() error = %v", err)
+	}
+	if len(msgs) != 2 || msgs[0].Mouse == nil || msgs[1].Mouse == nil {
+		t.Fatalf("msgs = %+v, want 2 mouse messages", msgs)
+	}
+	if msgs[0].Mouse.X != 72.5 || msgs[0].Mouse.Y != 15 {
+		t.Fatalf("HiDPI click coords = (%v, %v), want (72.5, 15)", msgs[0].Mouse.X, msgs[0].Mouse.Y)
+	}
+	if msgs[1].Mouse.Action != protocol.MouseWheel || msgs[1].Mouse.X != 72.5 || msgs[1].Mouse.Y != 15 || msgs[1].Mouse.DeltaY != 120 {
+		t.Fatalf("HiDPI wheel = %+v, want wheel at (72.5, 15) deltaY=120", *msgs[1].Mouse)
+	}
+}
+
 func feedControlMessages(p *term.InputParser, data []byte) ([]protocol.ControlMessage, error) {
 	events, err := p.FeedEvents(data)
 	var msgs []protocol.ControlMessage

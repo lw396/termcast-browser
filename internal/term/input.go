@@ -38,6 +38,9 @@ const (
 	ShortcutNextTab
 	ShortcutPrevTab
 	ShortcutTogglePause
+	ShortcutZoomIn
+	ShortcutZoomOut
+	ShortcutZoomReset
 )
 
 type MouseCellEvent struct {

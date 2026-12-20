@@ -196,3 +196,128 @@ func startMouseCaptureDaemon(t *testing.T, ctx context.Context, sockPath string,
 		t.Fatal("timed out waiting for mouse capture daemon")
 	}
 }
+
+func TestAttachDPRMouseScalingAndZoomShortcuts(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping subprocess build test in short mode")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	gotHello := make(chan protocol.Viewport, 1)
+	gotMouse := make(chan protocol.MouseEvent, 4)
+	gotZoom := make(chan protocol.ZoomAction, 4)
+	env := newAttachTestEnv(t, ctx)
+
+	daemon, err := serve.NewDaemon(serve.DaemonConfig{
+		SocketPath: env.sockPath,
+		OnSession: func(sessCtx context.Context, vs *serve.ViewingSession) error {
+			gotHello <- vs.ClientHello.Viewport
+			state := protocol.WorkspaceState{
+				FocusedPageID: "user-1",
+				Pages: []protocol.PageSummary{
+					{PageID: "user-1", Space: protocol.UserSpace, Kind: protocol.WorkspaceUser, Title: "HiDPI", Width: 400, Height: 220},
+				},
+			}
+			_ = vs.Session.SendControl(sessCtx, protocol.ControlMessage{
+				Type: protocol.MessageTypeWorkspaceState, WorkspaceState: &state,
+			})
+			for {
+				msg, err := vs.Session.RecvControl(sessCtx)
+				if err != nil {
+					return err
+				}
+				if msg.Type == protocol.MessageTypeMouse && msg.Mouse != nil {
+					gotMouse <- *msg.Mouse
+				}
+				if msg.Type == protocol.MessageTypeZoom && msg.Zoom != nil {
+					gotZoom <- msg.Zoom.Action
+					if msg.Zoom.Action == protocol.ZoomIn {
+						state.Pages[0].Width = 320
+						state.Pages[0].Height = 176
+						state.Pages[0].Zoom = 1.25
+						_ = vs.Session.SendControl(sessCtx, protocol.ControlMessage{
+							Type: protocol.MessageTypeWorkspaceState, WorkspaceState: &state,
+						})
+					}
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewDaemon() error = %v", err)
+	}
+	dCtx, dCancel := context.WithCancel(ctx)
+	dDone := make(chan error, 1)
+	go func() { dDone <- daemon.Run(dCtx) }()
+	t.Cleanup(func() { dCancel(); <-dDone })
+	<-daemon.Ready()
+
+	inR, inW := io.Pipe()
+	t.Cleanup(func() { _ = inW.Close(); _ = inR.Close() })
+	var out syncBuffer
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	client := attach.NewClient(attach.Config{
+		Host:       "hidpi-host",
+		SSHBin:     env.sshHelper,
+		RemoteBin:  env.binPath,
+		SocketPath: env.sockPath,
+		DPR:        2,
+		Stdin:      inR,
+		Stdout:     &out,
+		WinSize:    newFakeWinSizeSource(term.WinSize{Cols: 80, Rows: 24, WidthPx: 800, HeightPx: 480}),
+	})
+	t.Cleanup(func() { _ = client.Close() })
+
+	runDone := make(chan error, 1)
+	go func() { runDone <- client.Run(runCtx) }()
+
+	select {
+	case vp := <-gotHello:
+		want := protocol.Viewport{Width: 400, Height: 220, DeviceScaleFactor: 2}
+		if vp != want {
+			t.Fatalf("ClientHello.Viewport = %+v, want %+v", vp, want)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for ClientHello.Viewport")
+	}
+
+	waitForOutputContains(t, &out, "HiDPI")
+	_, _ = io.WriteString(inW, "\x1b[<0;15;4M")
+	select {
+	case m := <-gotMouse:
+		if m.X != 72.5 || m.Y != 15 {
+			t.Fatalf("dpr=2 mouse = (%v, %v), want (72.5, 15)", m.X, m.Y)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for dpr=2 mouse click")
+	}
+
+	_, _ = io.WriteString(inW, "\x1b[61;5u")
+	select {
+	case act := <-gotZoom:
+		if act != protocol.ZoomIn {
+			t.Fatalf("zoom action = %q, want in", act)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for zoom in message")
+	}
+	waitForOutputContains(t, &out, "Zoom 125%")
+
+	_, _ = io.WriteString(inW, "\x1b[<0;15;4M")
+	select {
+	case m := <-gotMouse:
+		if m.X != 58 || m.Y != 12 {
+			t.Fatalf("zoomed 125%% mouse = (%v, %v), want (58, 12)", m.X, m.Y)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for zoomed mouse click")
+	}
+
+	runCancel()
+	if err := <-runDone; err != nil {
+		t.Fatalf("client.Run() error = %v", err)
+	}
+}

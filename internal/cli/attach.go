@@ -11,6 +11,7 @@ import (
 	"github.com/lw396/termcast-browser/internal/media"
 	"github.com/lw396/termcast-browser/internal/serve"
 	"github.com/lw396/termcast-browser/internal/ssh"
+	"github.com/lw396/termcast-browser/internal/term"
 	"github.com/urfave/cli/v2"
 )
 
@@ -33,6 +34,11 @@ func localAttachFlags() []cli.Flag {
 		&cli.StringFlag{
 			Name:  "codec",
 			Usage: "Preferred video codec (default: raw locally, h264 over SSH; options: raw, h264, vp8)",
+		},
+		&cli.StringFlag{
+			Name:  "dpr",
+			Usage: "Device pixel ratio for HiDPI rendering (auto or a positive number like 2)",
+			Value: "auto",
 		},
 	}
 }
@@ -69,6 +75,10 @@ func runAttach(c *cli.Context) error {
 	if host == "" {
 		return runLocalAttach(c)
 	}
+	dpr, err := term.ParseDPR(c.String("dpr"))
+	if err != nil {
+		return err
+	}
 
 	return attach.Run(c.Context, attach.Config{
 		Host:       host,
@@ -76,16 +86,22 @@ func runAttach(c *cli.Context) error {
 		RemoteBin:  c.String("remote-bin"),
 		SocketPath: c.String("socket"),
 		Codec:      media.Codec(c.String("codec")),
+		DPR:        dpr,
 		Stdin:      os.Stdin,
 		Stdout:     os.Stdout,
 	})
 }
 
 func runLocalAttach(c *cli.Context) error {
+	dpr, err := term.ParseDPR(c.String("dpr"))
+	if err != nil {
+		return err
+	}
 	socketPath := cmp.Or(c.String("socket"), serve.DefaultSocketPath())
 	return attach.Run(c.Context, attach.Config{
 		SocketPath: socketPath,
 		Codec:      media.Codec(c.String("codec")),
+		DPR:        dpr,
 		Stdin:      os.Stdin,
 		Stdout:     os.Stdout,
 		DialLocal: func(ctx context.Context) (io.ReadWriteCloser, error) {

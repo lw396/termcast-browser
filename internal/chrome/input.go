@@ -52,6 +52,7 @@ func (c *Client) SetViewport(ctx context.Context, evt protocol.ResizeEvent) erro
 	sessionID := c.sessionID
 	focused := c.pages[c.focusedPageID]
 	isAgent := focused != nil && focused.kind == protocol.WorkspaceAgent
+	zoom := c.zoomFactor
 	if sessionID != "" && isAgent {
 		c.lastViewport = evt
 	}
@@ -63,10 +64,11 @@ func (c *Client) SetViewport(ctx context.Context, evt protocol.ResizeEvent) erro
 	if isAgent {
 		return nil
 	}
-	if err := c.applyViewportToSession(ctx, sessionID, evt); err != nil {
+	eff := effectiveViewport(evt, zoom)
+	if err := c.applyViewportToSession(ctx, sessionID, eff); err != nil {
 		return err
 	}
-	c.recordViewport(evt)
+	c.recordViewport(evt, eff)
 	return nil
 }
 
