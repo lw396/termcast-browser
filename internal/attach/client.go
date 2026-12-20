@@ -525,7 +525,7 @@ func (v *viewerRuntime) pumpInput(ctx context.Context, cancel context.CancelFunc
 
 func (v *viewerRuntime) handleInputBytes(ctx context.Context, data []byte, cancel context.CancelFunc) bool {
 	events, err := v.parser.FeedEvents(data)
-	for _, ev := range events {
+	for _, ev := range coalesceInputEvents(events) {
 		if sendErr := v.handleInputEvent(ctx, ev); sendErr != nil {
 			return true
 		}
@@ -537,6 +537,55 @@ func (v *viewerRuntime) handleInputBytes(ctx context.Context, data []byte, cance
 		return true
 	}
 	return false
+}
+
+func coalesceInputEvents(events []term.InputEvent) []term.InputEvent {
+	if len(events) <= 1 {
+		return events
+	}
+	out := make([]term.InputEvent, 0, len(events))
+	for _, ev := range events {
+		if len(out) > 0 && mergeMouseInputEvent(&out[len(out)-1], ev) {
+			continue
+		}
+		out = append(out, ev)
+	}
+	return out
+}
+
+func mergeMouseInputEvent(prev *term.InputEvent, next term.InputEvent) bool {
+	if prev.Kind != term.InputEventControl || next.Kind != term.InputEventControl {
+		return false
+	}
+	if prev.Control == nil || next.Control == nil {
+		return false
+	}
+	if prev.Control.Type != protocol.MessageTypeMouse || next.Control.Type != protocol.MessageTypeMouse {
+		return false
+	}
+	pm, nm := prev.Control.Mouse, next.Control.Mouse
+	if pm == nil || nm == nil || pm.Action != nm.Action || pm.Modifiers != nm.Modifiers {
+		return false
+	}
+	switch pm.Action {
+	case protocol.MouseMove:
+		if pm.Button != nm.Button {
+			return false
+		}
+		cloned := *nm
+		prev.Control = &protocol.ControlMessage{Type: protocol.MessageTypeMouse, Mouse: &cloned}
+		return true
+	case protocol.MouseWheel:
+		merged := *pm
+		merged.X = nm.X
+		merged.Y = nm.Y
+		merged.DeltaX += nm.DeltaX
+		merged.DeltaY += nm.DeltaY
+		prev.Control = &protocol.ControlMessage{Type: protocol.MessageTypeMouse, Mouse: &merged}
+		return true
+	default:
+		return false
+	}
 }
 
 func (v *viewerRuntime) handleInputEvent(ctx context.Context, ev term.InputEvent) error {
@@ -656,6 +705,7 @@ func (v *viewerRuntime) handleControlInput(ctx context.Context, msg protocol.Con
 	if msg.Type == protocol.MessageTypeKey && msg.Key != nil {
 		res := v.topBar.HandleAddressKey(*msg.Key)
 		if res.Submitted {
+			v.topBar.SetPendingURL(res.SubmitURL)
 			v.topBar.SetFocus(term.FocusCanvas)
 			_ = v.topBar.Render(v.cols())
 			return v.sendNavigate(ctx, protocol.NavigateEvent{Action: protocol.NavigateURL, URL: res.SubmitURL})

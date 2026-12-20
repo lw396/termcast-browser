@@ -1301,3 +1301,99 @@ func waitForPillarboxedBlueFrame(t *testing.T, out *syncBuffer, want image.Point
 	}
 	t.Fatalf("timed out waiting for %dx%d pillarboxed blue Kitty frame", want.X, want.Y)
 }
+
+func TestAttachCoalescesBurstMouseWheels(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping subprocess build test in short mode")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	wheelCh := make(chan protocol.MouseEvent, 8)
+	env := newAttachTestEnv(t, ctx)
+	startMouseCaptureDaemon(t, ctx, env.sockPath, wheelCh)
+
+	inR, inW := io.Pipe()
+	t.Cleanup(func() { _ = inW.Close(); _ = inR.Close() })
+	var out syncBuffer
+
+	client := attach.NewClient(attach.Config{
+		Host:       "wheel-host",
+		SSHBin:     env.sshHelper,
+		RemoteBin:  env.binPath,
+		SocketPath: env.sockPath,
+		Stdin:      inR,
+		Stdout:     &out,
+		WinSize:    newFakeWinSizeSource(term.WinSize{Cols: 80, Rows: 24, WidthPx: 800, HeightPx: 480}),
+	})
+	t.Cleanup(func() { _ = client.Close() })
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	runDone := make(chan error, 1)
+	go func() { runDone <- client.Run(runCtx) }()
+
+	waitForProbeOutput(t, &out)
+	_, _ = inW.Write([]byte("\x1b[<65;40;10M\x1b[<65;40;10M\x1b[<65;40;10M"))
+
+	select {
+	case got := <-wheelCh:
+		if got.Action != protocol.MouseWheel || got.DeltaY != 360 {
+			t.Fatalf("coalesced wheel = %+v, want MouseWheel DeltaY=360", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for coalesced wheel event")
+	}
+
+	runCancel()
+	if err := <-runDone; err != nil {
+		t.Fatalf("client.Run() error = %v", err)
+	}
+}
+
+func startMouseCaptureDaemon(t *testing.T, ctx context.Context, sockPath string, mouseCh chan<- protocol.MouseEvent) {
+	t.Helper()
+	daemon, err := serve.NewDaemon(serve.DaemonConfig{
+		SocketPath: sockPath,
+		OnSession: func(sessCtx context.Context, vs *serve.ViewingSession) error {
+			for {
+				msg, err := vs.Session.RecvControl(sessCtx)
+				if err != nil {
+					return err
+				}
+				if msg.Type == protocol.MessageTypeMouse && msg.Mouse != nil {
+					mouseCh <- *msg.Mouse
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewDaemon() error = %v", err)
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- daemon.Run(runCtx) }()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	select {
+	case <-daemon.Ready():
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for mouse capture daemon")
+	}
+}
+
+func waitForProbeOutput(t *testing.T, out *syncBuffer) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(out.String(), "\x1b[?2026l") {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for initial topbar render, output=%q", out.String())
+}

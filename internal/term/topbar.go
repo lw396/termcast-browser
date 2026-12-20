@@ -85,16 +85,19 @@ type hitRegion struct {
 }
 
 type TopBar struct {
-	mu          sync.Mutex
-	out         io.Writer
-	focus       FocusMode
-	state       protocol.WorkspaceState
-	editBuf     []rune
-	cursor      int
-	selectedAll bool
-	width       int
-	cursorCol   int
-	hits        []hitRegion
+	mu              sync.Mutex
+	out             io.Writer
+	focus           FocusMode
+	state           protocol.WorkspaceState
+	pendingPageID   string
+	pendingFromURL  string
+	pendingURL      string
+	editBuf         []rune
+	cursor          int
+	selectedAll     bool
+	width           int
+	cursorCol       int
+	hits            []hitRegion
 }
 
 func NewTopBar(out io.Writer) *TopBar {
@@ -112,9 +115,19 @@ func (b *TopBar) SetState(state protocol.WorkspaceState) {
 		FocusedPageID: state.FocusedPageID,
 		Pages:         slices.Clone(state.Pages),
 	}
+	b.reconcilePendingURLLocked()
 	if b.focus != FocusAddressBar {
 		b.syncEditFromFocusedLocked()
 	}
+}
+
+func (b *TopBar) SetPendingURL(targetURL string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	b.pendingPageID = b.state.FocusedPageID
+	b.pendingFromURL = b.rawFocusedPageURLLocked()
+	b.pendingURL = strings.TrimSpace(targetURL)
 }
 
 func (b *TopBar) Focus() FocusMode {
@@ -628,7 +641,33 @@ func (b *TopBar) syncEditFromFocusedLocked() {
 	b.cursor = len(b.editBuf)
 }
 
+func (b *TopBar) reconcilePendingURLLocked() {
+	if b.pendingURL == "" {
+		return
+	}
+	if b.state.FocusedPageID != b.pendingPageID {
+		b.clearPendingURLLocked()
+		return
+	}
+	if b.rawFocusedPageURLLocked() != b.pendingFromURL {
+		b.clearPendingURLLocked()
+	}
+}
+
+func (b *TopBar) clearPendingURLLocked() {
+	b.pendingPageID = ""
+	b.pendingFromURL = ""
+	b.pendingURL = ""
+}
+
 func (b *TopBar) focusedPageURLLocked() string {
+	if b.pendingURL != "" && b.state.FocusedPageID == b.pendingPageID {
+		return b.pendingURL
+	}
+	return b.rawFocusedPageURLLocked()
+}
+
+func (b *TopBar) rawFocusedPageURLLocked() string {
 	if page, ok := b.focusedPageLocked(); ok {
 		return page.URL
 	}

@@ -16,7 +16,7 @@ const (
 	showCursor          = "\x1b[?25h"
 	enableKittyKeyboard = "\x1b[>31u"
 	disableKittyKey     = "\x1b[<u"
-	enableSGRMouse        = "\x1b[?1000h\x1b[?1003h\x1b[?1006h"
+	enableSGRMouse        = "\x1b[?1002h\x1b[?1006h"
 	disableSGRMouse       = "\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l"
 	enableBracketedPaste  = "\x1b[?2004h"
 	disableBracketedPaste = "\x1b[?2004l"

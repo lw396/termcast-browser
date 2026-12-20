@@ -269,3 +269,38 @@ func TestTopBarMultiAgentSpaceFocusedAndPauseState(t *testing.T) {
 		t.Fatal("expected clickable TogglePause badge for live Agent Space on row 2")
 	}
 }
+
+func TestTopBarPendingURLPersistsUntilNavigationConfirms(t *testing.T) {
+	var out bytes.Buffer
+	bar := term.NewTopBar(&out)
+	bar.SetState(protocol.WorkspaceState{
+		FocusedPageID: "u1",
+		Pages: []protocol.PageSummary{
+			{PageID: "u1", Space: "user", Kind: protocol.WorkspaceUser, URL: "about:blank"},
+		},
+	})
+
+	bar.SetPendingURL("https://google.com")
+	bar.SetFocus(term.FocusCanvas)
+	out.Reset()
+	if err := bar.Render(80); err != nil {
+		t.Fatalf("Render() error = %v", err)
+	}
+	if !strings.Contains(out.String(), "https://google.com") {
+		t.Fatalf("expected pending URL in top bar after submit, got %q", out.String())
+	}
+
+	bar.SetState(protocol.WorkspaceState{
+		FocusedPageID: "u1",
+		Pages: []protocol.PageSummary{
+			{PageID: "u1", Space: "user", Kind: protocol.WorkspaceUser, URL: "https://www.google.com/"},
+		},
+	})
+	out.Reset()
+	if err := bar.Render(80); err != nil {
+		t.Fatalf("Render() error = %v", err)
+	}
+	if !strings.Contains(out.String(), "https://www.google.com/") {
+		t.Fatalf("expected confirmed server URL in top bar, got %q", out.String())
+	}
+}

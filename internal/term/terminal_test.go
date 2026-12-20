@@ -18,7 +18,7 @@ func TestTerminalOpenAndCloseEmitProtocolSequencesIdempotently(t *testing.T) {
 	}
 
 	enter := out.String()
-	for _, want := range []string{"\x1b[?1049h", "\x1b[?25l", "\x1b[>31u", "\x1b[?1000h", "\x1b[?1003h", "\x1b[?1006h", "\x1b[?2004h"} {
+	for _, want := range []string{"\x1b[?1049h", "\x1b[?25l", "\x1b[>31u", "\x1b[?1002h", "\x1b[?1006h", "\x1b[?2004h"} {
 		if !strings.Contains(enter, want) {
 			t.Fatalf("Open() output %q missing %q", enter, want)
 		}
