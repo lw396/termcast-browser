@@ -1,0 +1,292 @@
+package attach
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"io"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/lw396/termcast-browser/internal/media"
+	"github.com/lw396/termcast-browser/internal/protocol"
+	"github.com/lw396/termcast-browser/internal/term"
+	"github.com/lw396/termcast-browser/internal/transport"
+)
+
+const (
+	defaultToastDuration = 2500 * time.Millisecond
+	quitHintToastText    = "Ctrl+Q to quit"
+)
+
+type viewerRuntime struct {
+	sess          transport.Session
+	dec           media.Decoder
+	renderer      *term.Renderer
+	topBar        *term.TopBar
+	parser        *term.InputParser
+	in            io.Reader
+	winSrc        WinSizeSource
+	exitRequested atomic.Bool
+
+	stateMu     sync.Mutex
+	canvasW     int
+	canvasH     int
+	workspace   protocol.WorkspaceState
+	focusedPage protocol.PageSummary
+	lastFrame   *media.Frame
+	renderMu    sync.Mutex
+
+	toastMu      sync.Mutex
+	toastTimer   *time.Timer
+	toastSeq     uint64
+	toastStopped bool
+}
+
+func (v *viewerRuntime) workspaceSnapshot() protocol.WorkspaceState {
+	v.stateMu.Lock()
+	defer v.stateMu.Unlock()
+	return v.workspace
+}
+
+func (v *viewerRuntime) run(ctx context.Context) error {
+	loopCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer v.stopToast()
+
+	_ = v.topBar.Render()
+
+	videoErrCh := make(chan error, 1)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		err := v.renderVideoStream(loopCtx)
+		videoErrCh <- err
+		if err != nil {
+			cancel()
+		}
+	})
+
+	if v.winSrc != nil {
+		wg.Go(func() { v.watchResize(loopCtx) })
+	}
+	if v.in != nil {
+		wg.Go(func() { v.pumpInput(loopCtx, cancel) })
+	}
+
+	ctrlErr := v.pumpControlFromServer(loopCtx)
+	cancel()
+	_ = v.sess.Close()
+	wg.Wait()
+
+	if v.exitRequested.Load() {
+		return nil
+	}
+	if videoErr := <-videoErrCh; videoErr != nil && !isExpectedClose(ctx, videoErr) {
+		return videoErr
+	}
+	if isExpectedClose(ctx, ctrlErr) {
+		return nil
+	}
+	return ctrlErr
+}
+
+func (v *viewerRuntime) pumpControlFromServer(ctx context.Context) error {
+	for {
+		msg, err := v.sess.RecvControl(ctx)
+		if err != nil {
+			return err
+		}
+		if msg.Type == protocol.MessageTypeWorkspaceState && msg.WorkspaceState != nil {
+			v.applyWorkspaceState(*msg.WorkspaceState)
+		}
+	}
+}
+
+func (v *viewerRuntime) applyWorkspaceState(state protocol.WorkspaceState) {
+	v.topBar.SetState(state)
+	_ = v.topBar.Render()
+
+	nextFocused, _ := state.FocusedPage()
+
+	v.stateMu.Lock()
+	if v.focusedPage.PageID != nextFocused.PageID {
+		v.lastFrame = nil
+	}
+	v.workspace = state
+	v.focusedPage = nextFocused
+	srcW, srcH := 0, 0
+	if v.lastFrame != nil {
+		srcW, srcH = v.lastFrame.Width, v.lastFrame.Height
+	}
+	v.parser.SetCanvasTransform(v.currentTransformLocked(srcW, srcH))
+	v.stateMu.Unlock()
+}
+
+func (v *viewerRuntime) currentTransformLocked(srcW, srcH int) term.CanvasTransform {
+	if v.focusedPage.Kind != protocol.WorkspaceAgent || v.canvasW <= 0 || v.canvasH <= 0 {
+		return term.CanvasTransform{}
+	}
+	fw := cmp.Or(srcW, v.focusedPage.Width)
+	fh := cmp.Or(srcH, v.focusedPage.Height)
+	if fw <= 0 || fh <= 0 {
+		return term.CanvasTransform{}
+	}
+	return term.ComputeAspectFit(term.AspectFitInput{
+		SrcW:    fw,
+		SrcH:    fh,
+		CanvasW: v.canvasW,
+		CanvasH: v.canvasH,
+		PageW:   cmp.Or(v.focusedPage.Width, fw),
+		PageH:   cmp.Or(v.focusedPage.Height, fh),
+	})
+}
+
+func (v *viewerRuntime) watchResize(ctx context.Context) {
+	ch, err := v.winSrc.Watch(ctx)
+	if err != nil {
+		return
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ws, ok := <-ch:
+			if !ok {
+				return
+			}
+			v.topBar.SetWidth(ws.Cols)
+			v.parser.SetWinSize(ws)
+			_ = v.topBar.Render()
+			vp := ws.CanvasViewport(term.TopBarRows)
+			if vp.Width <= 0 || vp.Height <= 0 {
+				continue
+			}
+			v.handleCanvasResize(vp)
+			_ = v.sess.SendControl(ctx, protocol.ControlMessage{
+				Type:   protocol.MessageTypeResize,
+				Resize: &vp,
+			})
+		}
+	}
+}
+
+func (v *viewerRuntime) handleCanvasResize(vp protocol.Viewport) {
+	v.renderMu.Lock()
+	defer v.renderMu.Unlock()
+
+	v.stateMu.Lock()
+	v.canvasW = vp.Width
+	v.canvasH = vp.Height
+	var rerender *media.Frame
+	srcW, srcH := 0, 0
+	if v.lastFrame != nil {
+		srcW, srcH = v.lastFrame.Width, v.lastFrame.Height
+		if v.focusedPage.Kind == protocol.WorkspaceAgent {
+			rerender = v.lastFrame
+		}
+	}
+	tr := v.currentTransformLocked(srcW, srcH)
+	v.parser.SetCanvasTransform(tr)
+	v.stateMu.Unlock()
+
+	if rerender != nil {
+		_ = v.renderFrameWithTransform(rerender, tr)
+	}
+}
+
+func (v *viewerRuntime) showToast(text string, alert bool) {
+	v.toastMu.Lock()
+	if v.toastStopped {
+		v.toastMu.Unlock()
+		return
+	}
+	v.toastSeq++
+	seq := v.toastSeq
+	if v.toastTimer != nil {
+		v.toastTimer.Stop()
+	}
+	v.topBar.SetToast(text, alert)
+	_ = v.topBar.Render()
+	v.toastTimer = time.AfterFunc(defaultToastDuration, func() {
+		v.clearToastIfCurrent(seq)
+	})
+	v.toastMu.Unlock()
+}
+
+func (v *viewerRuntime) clearToastIfCurrent(seq uint64) {
+	v.toastMu.Lock()
+	defer v.toastMu.Unlock()
+	if v.toastStopped || v.toastSeq != seq {
+		return
+	}
+	v.topBar.ClearToast()
+	_ = v.topBar.Render()
+}
+
+func (v *viewerRuntime) stopToast() {
+	v.toastMu.Lock()
+	v.toastStopped = true
+	if v.toastTimer != nil {
+		v.toastTimer.Stop()
+		v.toastTimer = nil
+	}
+	v.toastMu.Unlock()
+}
+
+func (v *viewerRuntime) renderVideoStream(ctx context.Context) error {
+	for {
+		pkt, err := v.sess.RecvVideo(ctx)
+		if err != nil {
+			return err
+		}
+		frame, err := v.dec.Decode(&media.EncodedPacket{
+			Codec:     media.Codec(pkt.Codec),
+			Data:      pkt.Data,
+			Timestamp: pkt.Timestamp,
+			KeyFrame:  pkt.KeyFrame,
+		})
+		if errors.Is(err, media.ErrAwaitingKeyFrame) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if err := v.renderDecodedFrame(frame); err != nil {
+			return err
+		}
+	}
+}
+
+func (v *viewerRuntime) renderDecodedFrame(frame *media.Frame) error {
+	v.renderMu.Lock()
+	defer v.renderMu.Unlock()
+
+	v.stateMu.Lock()
+	v.lastFrame = frame
+	tr := v.currentTransformLocked(frame.Width, frame.Height)
+	v.parser.SetCanvasTransform(tr)
+	v.stateMu.Unlock()
+
+	return v.renderFrameWithTransform(frame, tr)
+}
+
+func (v *viewerRuntime) renderFrameWithTransform(frame *media.Frame, tr term.CanvasTransform) error {
+	width, height, data := frame.Width, frame.Height, frame.Data
+	if tr.Active() {
+		scaled := term.ScaleAspectFitRGBA(term.RGBAImage{
+			Width:  frame.Width,
+			Height: frame.Height,
+			Data:   frame.Data,
+		}, tr)
+		width, height, data = scaled.Width, scaled.Height, scaled.Data
+	}
+	return v.renderer.RenderRGBA(width, height, data)
+}
+
+func isExpectedClose(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return true
+	}
+	return errors.Is(err, io.EOF) || errors.Is(err, transport.ErrSessionClosed) || errors.Is(err, context.Canceled)
+}
