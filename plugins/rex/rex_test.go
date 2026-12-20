@@ -157,6 +157,15 @@ assert_eq(
   "/mock/rex split --session session:work --block block:42 --split right --ratio 45 --label browser:alice@devbox --focus=false -- /opt/bin/termcast-browser attach --codec vp8 alice@devbox",
   "build_split_command"
 )
+local local_argv = plugin.build_split_command({
+  rex_bin = "/mock/rex", block_id = "block:42",
+  ratio = 50, bin = "/opt/bin/termcast-browser",
+})
+assert_eq(
+  table.concat(local_argv, " "),
+  "/mock/rex split --block block:42 --split right --ratio 50 --label browser:local -- /opt/bin/termcast-browser attach",
+  "build_split_command local"
+)
 return { ok = true }
 `, rex.PluginPath())
 
@@ -194,7 +203,7 @@ return res
 	}
 }
 
-func TestLuaPluginOpenFailsCleanlyWithoutSSH(t *testing.T) {
+func TestLuaPluginOpenFallsBackToLocalWithoutSSH(t *testing.T) {
 	rexBin := requireRexCLI(t)
 	mock := newMockRexCLI(t, mockRexFixture{
 		blockListJSON: `{"blocks":[{"block_id":"block:local-2","creator_name":"com.superlogical.terminal","placement":"placed","host_id":"local"}]}`,
@@ -204,23 +213,32 @@ func TestLuaPluginOpenFailsCleanlyWithoutSSH(t *testing.T) {
 
 	script := fmt.Sprintf(`
 local plugin = dofile(%q)
-local ok, err = pcall(plugin.open, { block_id = "block:local-2" }, {}, {
+local res = plugin.open({ block_id = "block:local-2" }, {}, {
   rex_bin = %q, use_cli = true,
   read_cmdline = function() return { "fish" } end,
 })
-if ok or not tostring(err):lower():find("ssh", 1, true) then
-  error("expected clear ssh error, got: " .. tostring(err), 0)
+if res.block_id ~= "block:local-2" or res.host ~= nil or res.mode ~= "local" then
+  error("expected local fallback result, got mode=" .. tostring(res.mode) .. " host=" .. tostring(res.host), 0)
 end
-return { err = tostring(err) }
+return res
 `, rex.PluginPath(), mock.binPath)
 
 	if _, err := rex.RunLua(t.Context(), rexBin, script); err != nil {
-		t.Fatalf("RunLua(no-ssh) error = %v", err)
+		t.Fatalf("RunLua(local-fallback) error = %v", err)
 	}
-	for _, call := range mock.calls(t) {
-		if strings.HasPrefix(call, "split ") {
-			t.Fatalf("unexpected split call when no SSH detected: %q", call)
-		}
+	wantSplit := "split --block block:local-2 --split right --ratio 50 --label browser:local -- termcast-browser attach"
+	if calls := mock.calls(t); !slices.Contains(calls, wantSplit) {
+		t.Fatalf("mock rex calls = %q, missing %q", calls, wantSplit)
+	}
+}
+
+func TestEmbeddedInitLuaMatchesDiskFile(t *testing.T) {
+	disk, err := os.ReadFile(rex.PluginPath())
+	if err != nil {
+		t.Fatalf("read init.lua: %v", err)
+	}
+	if string(rex.EmbeddedInitLua) != string(disk) {
+		t.Fatalf("EmbeddedInitLua does not match %s", rex.PluginPath())
 	}
 }
 

@@ -42,8 +42,9 @@ type QUICSession struct {
 	activeVideo         *quic.SendStream
 	activeVideoKeyFrame bool
 
-	nextVideoSeq atomic.Uint64
-	lastRecvSeq  atomic.Uint64
+	nextVideoSeq    atomic.Uint64
+	lastRecvSeq     atomic.Uint64
+	droppedVideoOut atomic.Uint64
 }
 
 func NewQUICSession(conn *quic.Conn, ctrlStream *quic.Stream) *QUICSession {
@@ -69,6 +70,14 @@ func NewQUICSession(conn *quic.Conn, ctrlStream *quic.Stream) *QUICSession {
 
 func (s *QUICSession) VideoDrops() <-chan struct{} {
 	return s.videoDrops
+}
+
+func (s *QUICSession) VideoSendStats() VideoSendStats {
+	return VideoSendStats{
+		QueuedFrames:  len(s.videoOut),
+		QueueCapacity: cap(s.videoOut),
+		DroppedFrames: s.droppedVideoOut.Load(),
+	}
 }
 
 func (s *QUICSession) SendVideo(ctx context.Context, pkt VideoPacket) error {
@@ -102,6 +111,7 @@ func (s *QUICSession) SendVideo(ctx context.Context, pkt VideoPacket) error {
 			s.cancelActiveVideo(cloned.KeyFrame)
 			select {
 			case <-s.videoOut:
+				s.droppedVideoOut.Add(1)
 			default:
 			}
 		}
