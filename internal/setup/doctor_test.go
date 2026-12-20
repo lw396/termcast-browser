@@ -3,6 +3,7 @@ package setup_test
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -99,4 +100,80 @@ func TestDoctorReportsMissingDependencies(t *testing.T) {
 	if !strings.Contains(out, "FFmpeg") || !strings.Contains(out, "local mode") {
 		t.Fatalf("missing ffmpeg report should explain local mode:\n%s", out)
 	}
+	if !strings.Contains(out, "[INFO] Hardware Encoder: skipped (ffmpeg not found)") {
+		t.Fatalf("missing ffmpeg report should mark hardware encoder skipped:\n%s", out)
+	}
+}
+
+func TestDoctorReportsHardwareEncoderAvailableAndSoftwareFallback(t *testing.T) {
+	t.Run("SoftwareFallback", func(t *testing.T) {
+		binDir := filepath.Join(t.TempDir(), "bin")
+		writeTestExec(t, filepath.Join(binDir, "google-chrome"), "#!/bin/sh\nexit 0\n")
+		writeTestExec(t, filepath.Join(binDir, "ffmpeg"), "#!/bin/sh\necho 'no hw device' >&2\nexit 1\n")
+
+		report := setup.RunDoctor(t.Context(), setup.DoctorOptions{
+			GOOS:           "linux",
+			ChromeDiscover: &chrome.DiscoveryOptions{PathEnv: binDir},
+			FFmpegDiscover: &media.FFmpegDiscoveryOptions{PathEnv: binDir},
+			RunLdd:         func(context.Context, string) (string, error) { return "", nil },
+		})
+
+		var buf bytes.Buffer
+		setup.FormatDoctorReport(&buf, report)
+		out := buf.String()
+		for _, want := range []string{
+			"[INFO] Hardware Encoder: none available (software fallback: libx264)",
+			"h264_nvenc=unavailable",
+			"h264_vaapi=unavailable",
+		} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("doctor fallback output missing %q:\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("AvailableHardware", func(t *testing.T) {
+		if testing.Short() {
+			t.Skip("skipping real ffmpeg delegate doctor test in short mode")
+		}
+		realFFmpeg, err := media.DiscoverFFmpeg()
+		if err != nil {
+			t.Skipf("real ffmpeg unavailable: %v", err)
+		}
+
+		binDir := filepath.Join(t.TempDir(), "bin")
+		writeTestExec(t, filepath.Join(binDir, "google-chrome"), "#!/bin/sh\nexit 0\n")
+		writeTestExec(t, filepath.Join(binDir, "ffmpeg"), fmt.Sprintf(`#!/bin/sh
+case " $* " in
+  *" -c:v h264_nvenc "*)
+    echo "no cuda" >&2
+    exit 1
+    ;;
+  *" -c:v h264_vaapi "*)
+    exec %q -hide_banner -loglevel error -f rawvideo -pix_fmt rgba -s 160x128 -r 30 -i pipe:0 -frames:v 1 -c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p -f flv pipe:1
+    ;;
+esac
+exit 1
+`, realFFmpeg))
+
+		report := setup.RunDoctor(t.Context(), setup.DoctorOptions{
+			GOOS:           "linux",
+			ChromeDiscover: &chrome.DiscoveryOptions{PathEnv: binDir},
+			FFmpegDiscover: &media.FFmpegDiscoveryOptions{PathEnv: binDir},
+			RunLdd:         func(context.Context, string) (string, error) { return "", nil },
+		})
+
+		var buf bytes.Buffer
+		setup.FormatDoctorReport(&buf, report)
+		out := buf.String()
+		for _, want := range []string{
+			"[OK] Hardware Encoder: h264_vaapi available (verified 1-frame encode)",
+			"h264_nvenc=unavailable",
+			"h264_vaapi=ok",
+		} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("doctor hw-ok output missing %q:\n%s", want, out)
+			}
+		}
+	})
 }

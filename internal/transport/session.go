@@ -25,3 +25,13 @@ type Session interface {
 type VideoDropNotifier interface {
 	VideoDrops() <-chan struct{}
 }
+
+type VideoSendStats struct {
+	QueuedFrames  int
+	QueueCapacity int
+	DroppedFrames uint64
+}
+
+type VideoSendStatsProvider interface {
+	VideoSendStats() VideoSendStats
+}

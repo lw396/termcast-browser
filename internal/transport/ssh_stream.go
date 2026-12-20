@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lw396/termcast-browser/internal/protocol"
@@ -36,10 +37,11 @@ type StreamSession struct {
 	ctrlOut  chan controlWriteReq
 	videoOut chan VideoPacket
 
-	done      chan struct{}
-	closeOnce sync.Once
-	errMu     sync.Mutex
-	err       error
+	done            chan struct{}
+	closeOnce       sync.Once
+	errMu           sync.Mutex
+	err             error
+	droppedVideoOut atomic.Uint64
 }
 
 func NewStreamSession(conn io.ReadWriteCloser) *StreamSession {
@@ -70,7 +72,15 @@ func (s *StreamSession) SendVideo(ctx context.Context, pkt VideoPacket) error {
 		Timestamp: pkt.Timestamp,
 		KeyFrame:  pkt.KeyFrame,
 	}
-	return s.enqueueLatestVideo(ctx, s.videoOut, cloned)
+	return s.enqueueLatestVideo(ctx, s.videoOut, cloned, &s.droppedVideoOut)
+}
+
+func (s *StreamSession) VideoSendStats() VideoSendStats {
+	return VideoSendStats{
+		QueuedFrames:  len(s.videoOut),
+		QueueCapacity: cap(s.videoOut),
+		DroppedFrames: s.droppedVideoOut.Load(),
+	}
 }
 
 func (s *StreamSession) RecvVideo(ctx context.Context) (VideoPacket, error) {
@@ -147,7 +157,7 @@ func (s *StreamSession) waitControlWrite(ctx context.Context, done <-chan error)
 	}
 }
 
-func (s *StreamSession) enqueueLatestVideo(ctx context.Context, ch chan VideoPacket, pkt VideoPacket) error {
+func (s *StreamSession) enqueueLatestVideo(ctx context.Context, ch chan VideoPacket, pkt VideoPacket, dropCounter *atomic.Uint64) error {
 	for {
 		select {
 		case <-s.done:
@@ -159,6 +169,9 @@ func (s *StreamSession) enqueueLatestVideo(ctx context.Context, ch chan VideoPac
 		default:
 			select {
 			case <-ch:
+				if dropCounter != nil {
+					dropCounter.Add(1)
+				}
 			default:
 			}
 		}
@@ -239,7 +252,7 @@ func (s *StreamSession) dispatchInbound(frame rawFrame) error {
 		if err != nil {
 			return err
 		}
-		_ = s.enqueueLatestVideo(context.Background(), s.videoIn, pkt)
+		_ = s.enqueueLatestVideo(context.Background(), s.videoIn, pkt, nil)
 		return nil
 	default:
 		return fmt.Errorf("unknown frame type %d", frame.kind)

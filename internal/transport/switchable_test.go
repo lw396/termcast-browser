@@ -146,3 +146,15 @@ func newPipeSessionPair(t *testing.T) (*StreamSession, *StreamSession) {
 	})
 	return s1, s2
 }
+
+func TestSwitchableSessionForwardsVideoSendStats(t *testing.T) {
+	s1A, _ := newPipeSessionPair(t)
+	sw := NewSwitchableSession(s1A)
+	defer sw.Close()
+
+	var provider VideoSendStatsProvider = sw
+	stats := provider.VideoSendStats()
+	if stats.QueueCapacity != defaultVideoQueueSize {
+		t.Fatalf("SwitchableSession.VideoSendStats().QueueCapacity = %d, want %d", stats.QueueCapacity, defaultVideoQueueSize)
+	}
+}

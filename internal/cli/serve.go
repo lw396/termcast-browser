@@ -62,6 +62,12 @@ func serveFlags() []cli.Flag {
 			Usage: "Default video codec (h264, vp8, or raw)",
 			Value: string(media.DefaultCodec),
 		},
+		&cli.StringFlag{
+			Name:    "hwaccel",
+			Usage:   "Hardware video encoder mode for remote streaming (auto or off)",
+			Value:   string(media.HWAccelAuto),
+			EnvVars: []string{"TERMCAST_HWACCEL"},
+		},
 		&cli.BoolFlag{
 			Name:  "no-auto-install",
 			Usage: "Do not automatically download missing browser dependency",
@@ -70,6 +76,11 @@ func serveFlags() []cli.Flag {
 }
 
 func runServe(c *cli.Context) error {
+	hwaccel, err := media.ParseHWAccelMode(c.String("hwaccel"))
+	if err != nil {
+		return err
+	}
+
 	chromeBin := c.String("chrome-bin")
 	if c.String("cdp-url") == "" && chromeBin == "" {
 		resolved, err := setup.EnsureBrowser(c.Context, setup.ChromeOptions{
@@ -82,13 +93,14 @@ func runServe(c *cli.Context) error {
 		chromeBin = resolved
 	}
 
-	err := serve.RunDaemon(c.Context, serve.DaemonConfig{
+	err = serve.RunDaemon(c.Context, serve.DaemonConfig{
 		SocketPath:     c.String("socket"),
 		CDPProxyAddr:   c.String("cdp-addr"),
 		QUICAddr:       c.String("quic-addr"),
 		ExternalCDPURL: c.String("cdp-url"),
 		UserDataDir:    c.String("user-data-dir"),
 		ChromeBin:      chromeBin,
+		HWAccel:        hwaccel,
 		InitialURL:     c.String("initial-url"),
 		Codec:          media.Codec(c.String("codec")),
 	})
