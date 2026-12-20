@@ -7,11 +7,13 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -167,6 +169,80 @@ func TestAttachLocalModePreemptsPreviousSession(t *testing.T) {
 	}
 	assertInitialStateAndVideo(t, ctx, c2, initialExpect{pageID: "page-2", codec: "raw", seq: 2})
 	assertClientPreempted(t, ctx, c1)
+}
+
+func TestAttachLocalModeFallsBackToCompressedWhenV1DaemonIgnoresRaw(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real ffmpeg fallback test in short mode")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	sockPath := filepath.Join(t.TempDir(), "v1-compat.sock")
+	startV1OnlyVP8Daemon(t, ctx, sockPath)
+
+	out := &syncBuffer{}
+	runCtx, runCancel := context.WithCancel(ctx)
+	client := attach.NewClient(attach.Config{
+		SocketPath: sockPath,
+		Stdout:     out,
+	})
+	t.Cleanup(func() { _ = client.Close() })
+
+	hello, err := client.Connect(ctx)
+	if err != nil {
+		t.Fatalf("local client.Connect() to v1 daemon error = %v", err)
+	}
+	if hello.Version != protocol.Version || hello.Codec != string(media.CodecVP8) {
+		t.Fatalf("v1 fallback ServerHello = %+v, want version=%d codec=vp8", hello, protocol.Version)
+	}
+
+	runDone := make(chan error, 1)
+	go func() { runDone <- client.Run(runCtx) }()
+
+	waitForMatchingKittyBlueFrame(t, out)
+	runCancel()
+	if err := <-runDone; err != nil {
+		t.Fatalf("client.Run() shutdown error = %v", err)
+	}
+}
+
+func startV1OnlyVP8Daemon(t *testing.T, ctx context.Context, sockPath string) {
+	t.Helper()
+	ipc := serve.NewIPCServer(sockPath)
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() {
+		done <- ipc.Serve(runCtx, func(connCtx context.Context, conn net.Conn) {
+			res, err := transport.ServerHandshake(connCtx, conn, func(ch protocol.ClientHello) protocol.ServerHello {
+				if !slices.Contains(ch.Codecs, "raw") || !slices.Contains(ch.Codecs, "vp8") {
+					return protocol.ServerHello{Version: protocol.Version, Error: "missing expected fallback codecs"}
+				}
+				return protocol.ServerHello{Version: protocol.Version, Codec: string(media.CodecVP8)}
+			})
+			if err != nil {
+				return
+			}
+			sess := transport.NewStreamSession(conn)
+			defer sess.Close()
+			_ = streamSolidBlueFrames(connCtx, &serve.ViewingSession{
+				ClientHello: res.Client,
+				ServerHello: res.Server,
+				Session:     sess,
+			})
+		})
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	select {
+	case <-ipc.Ready():
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for v1 compat IPC server")
+	}
 }
 
 func TestAttachEndToEndWithSSHBinSeam(t *testing.T) {

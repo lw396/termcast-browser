@@ -42,8 +42,8 @@ func NewLocalIsolatedEnv(t *testing.T, binaryPath, cdpAddr string) *LocalIsolate
 		}
 	}
 
-	if err := os.Symlink(chromeBin, filepath.Join(binDir, "chromium")); err != nil {
-		t.Fatalf("Symlink(chromium) error = %v", err)
+	if err := linkIsolatedChrome(chromeBin, binDir, pwDir); err != nil {
+		t.Fatalf("linkIsolatedChrome(%s) error = %v", chromeBin, err)
 	}
 
 	sshMarker := filepath.Join(h.TempDir, "ssh-invoked.marker")
@@ -91,6 +91,18 @@ func (e *LocalIsolatedEnv) AssertSSHNotInvoked(t *testing.T) {
 	if !os.IsNotExist(err) {
 		t.Fatalf("stat ssh marker %s: %v", e.SSHMarkerPath, err)
 	}
+}
+
+func linkIsolatedChrome(chromeBin, binDir, pwDir string) error {
+	base := filepath.Base(chromeBin)
+	if strings.Contains(base, "headless") {
+		dir := filepath.Join(pwDir, "chromium_headless_shell-1", "chrome-headless-shell-linux64")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+		return os.Symlink(chromeBin, filepath.Join(dir, base))
+	}
+	return os.Symlink(chromeBin, filepath.Join(binDir, "chromium"))
 }
 
 func writeTrapSSH(path, markerPath string) error {

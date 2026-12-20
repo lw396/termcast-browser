@@ -1,0 +1,306 @@
+package serve
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/lw396/termcast-browser/internal/chrome"
+	"github.com/lw396/termcast-browser/internal/media"
+	"github.com/lw396/termcast-browser/internal/protocol"
+	"github.com/lw396/termcast-browser/internal/transport"
+)
+
+type sessionStream struct {
+	sess          transport.Session
+	client        *chrome.Client
+	enc           media.Encoder
+	captureFormat chrome.ScreencastFormat
+}
+
+func (d *Daemon) serveBrowserSession(ctx context.Context, vs *ViewingSession) error {
+	for {
+		restarted := d.browser.Changed()
+		d.syncProxyUpstream()
+		cdpEndpoint := cmp.Or(d.browser.BrowserWSURL(), d.browser.CDPAddr())
+		err := d.attachAndStream(ctx, vs, cdpEndpoint)
+		if err == nil || ctx.Err() != nil {
+			return nil
+		}
+		if !errors.Is(err, errBrowserDisconnected) {
+			return err
+		}
+		if !waitForBrowserRecovery(ctx, restarted) {
+			return ctx.Err()
+		}
+	}
+}
+
+func (d *Daemon) attachAndStream(ctx context.Context, vs *ViewingSession, cdpAddr string) error {
+	client := chrome.NewClientWithConfig(chrome.ClientConfig{
+		CDPAddr:        cdpAddr,
+		Proxy:          d.proxy,
+		PreferredFocus: d.lastFocusedPage(),
+	})
+	if err := client.Connect(ctx); err != nil {
+		return fmt.Errorf("%w: %v", errBrowserDisconnected, err)
+	}
+	defer client.Close()
+
+	if err := applyInitialViewport(ctx, client, vs.ClientHello.Viewport); err != nil {
+		return fmt.Errorf("%w: %v", errBrowserDisconnected, err)
+	}
+	state := client.WorkspaceState()
+	d.setLastFocusedPage(state.FocusedPageID)
+	if err := sendWorkspaceState(ctx, vs.Session, state); err != nil {
+		return err
+	}
+
+	enc, err := d.newSessionEncoder(vs, client)
+	if err != nil {
+		return err
+	}
+	defer enc.Close()
+
+	var captureFormat chrome.ScreencastFormat
+	if d.negotiatedCodec(vs) == media.CodecRaw {
+		captureFormat = chrome.ScreencastFormatPNG
+	}
+	return d.streamSession(ctx, sessionStream{
+		sess:          vs.Session,
+		client:        client,
+		enc:           enc,
+		captureFormat: captureFormat,
+	})
+}
+
+func (d *Daemon) negotiatedCodec(vs *ViewingSession) media.Codec {
+	return media.Codec(cmp.Or(vs.ServerHello.Codec, string(d.cfg.Codec)))
+}
+
+func (d *Daemon) newSessionEncoder(vs *ViewingSession, client *chrome.Client) (media.Encoder, error) {
+	width := vs.ClientHello.Viewport.Width
+	height := vs.ClientHello.Viewport.Height
+	if focused, ok := client.FocusedPage(); ok && focused.Width > 0 && focused.Height > 0 {
+		width, height = focused.Width, focused.Height
+	}
+	return media.NewEncoder(media.EncoderConfig{
+		Codec:     d.negotiatedCodec(vs),
+		Width:     width,
+		Height:    height,
+		FFmpegBin: d.cfg.FFmpegBin,
+	})
+}
+
+func applyInitialViewport(ctx context.Context, client *chrome.Client, vp protocol.Viewport) error {
+	if vp.Width <= 0 || vp.Height <= 0 {
+		return nil
+	}
+	return client.SetViewport(ctx, vp)
+}
+
+func (d *Daemon) streamSession(ctx context.Context, stream sessionStream) error {
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	frames, err := stream.client.StartCaptureWithOptions(streamCtx, chrome.CaptureOptions{
+		Format: stream.captureFormat,
+	})
+	if err != nil {
+		return fmt.Errorf("%w: %v", errBrowserDisconnected, err)
+	}
+
+	stateCh, unsubState := stream.client.WatchState()
+	defer unsubState()
+
+	var browserDropped atomic.Bool
+	var wg sync.WaitGroup
+	wg.Go(func() { watchBrowserDrop(streamCtx, stream.client.Done(), &browserDropped, cancel) })
+	wg.Go(func() { d.pumpWorkspaceStates(streamCtx, stream.sess, stateCh) })
+
+	videoErrCh := make(chan error, 1)
+	wg.Go(func() {
+		err := pumpCapturedFrames(streamCtx, stream.sess, frames, stream.enc)
+		videoErrCh <- err
+		if err != nil {
+			cancel()
+		}
+	})
+
+	ctrlErr := d.pumpControlMessages(streamCtx, stream.sess, stream.client)
+	cancel()
+	wg.Wait()
+
+	if browserDropped.Load() && ctx.Err() == nil {
+		return errBrowserDisconnected
+	}
+	if videoErr := <-videoErrCh; videoErr != nil && ctx.Err() == nil {
+		return videoErr
+	}
+	return ctrlErr
+}
+
+func watchBrowserDrop(ctx context.Context, done <-chan struct{}, dropped *atomic.Bool, cancel context.CancelFunc) {
+	select {
+	case <-done:
+		dropped.Store(true)
+		cancel()
+	case <-ctx.Done():
+	}
+}
+
+func pumpCapturedFrames(ctx context.Context, sess transport.Session, frames <-chan chrome.CapturedFrame, enc media.Encoder) error {
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case captured, ok := <-frames:
+			if !ok {
+				return nil
+			}
+			pkt, err := enc.Encode(&media.Frame{
+				Width:     captured.Width,
+				Height:    captured.Height,
+				Stride:    captured.Width * 4,
+				Format:    media.PixelFormatRGBA,
+				Data:      captured.Data,
+				Timestamp: captured.Timestamp,
+			})
+			if err != nil {
+				return err
+			}
+			if err := sess.SendVideo(ctx, transport.VideoPacket{
+				Codec:     string(pkt.Codec),
+				Data:      pkt.Data,
+				Timestamp: pkt.Timestamp,
+				KeyFrame:  pkt.KeyFrame,
+			}); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func (d *Daemon) pumpControlMessages(ctx context.Context, sess transport.Session, client *chrome.Client) error {
+	for {
+		msg, err := sess.RecvControl(ctx)
+		if err != nil {
+			return err
+		}
+		if err := d.handleControlMessage(ctx, msg, client); err != nil {
+			if errors.Is(err, chrome.ErrClientClosed) {
+				return fmt.Errorf("%w: %v", errBrowserDisconnected, err)
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+		}
+	}
+}
+
+func (d *Daemon) handleControlMessage(ctx context.Context, msg protocol.ControlMessage, client *chrome.Client) error {
+	switch msg.Type {
+	case protocol.MessageTypeMouse:
+		if msg.Mouse == nil {
+			return nil
+		}
+		return client.DispatchMouse(ctx, *msg.Mouse)
+	case protocol.MessageTypeKey:
+		if msg.Key == nil {
+			return nil
+		}
+		return client.DispatchKey(ctx, *msg.Key)
+	case protocol.MessageTypeResize:
+		if msg.Resize == nil || msg.Resize.Width <= 0 || msg.Resize.Height <= 0 {
+			return nil
+		}
+		return client.SetViewport(ctx, *msg.Resize)
+	case protocol.MessageTypeNavigate:
+		if msg.Navigate == nil {
+			return nil
+		}
+		return handleNavigateControl(ctx, client, *msg.Navigate)
+	case protocol.MessageTypeTab:
+		if msg.Tab == nil {
+			return nil
+		}
+		return handleTabControl(ctx, client, *msg.Tab)
+	case protocol.MessageTypeTakeover:
+		if msg.Takeover == nil || d.proxy == nil {
+			return nil
+		}
+		return d.proxy.SetAgentPaused(msg.Takeover.Space, msg.Takeover.Paused)
+	default:
+		return nil
+	}
+}
+
+func handleNavigateControl(ctx context.Context, client *chrome.Client, evt protocol.NavigateEvent) error {
+	switch evt.Action {
+	case protocol.NavigateURL:
+		return client.Navigate(ctx, evt.URL)
+	case protocol.NavigateBack:
+		return client.Back(ctx)
+	case protocol.NavigateForward:
+		return client.Forward(ctx)
+	case protocol.NavigateReload:
+		return client.Reload(ctx)
+	default:
+		return nil
+	}
+}
+
+func handleTabControl(ctx context.Context, client *chrome.Client, evt protocol.TabEvent) error {
+	switch evt.Action {
+	case protocol.TabNew:
+		_, err := client.NewTab(ctx, evt.URL)
+		return err
+	case protocol.TabClose:
+		return client.CloseTab(ctx, evt.PageID)
+	case protocol.TabSelect:
+		return client.SelectPage(ctx, evt.PageID)
+	default:
+		return nil
+	}
+}
+
+func (d *Daemon) pumpWorkspaceStates(ctx context.Context, sess transport.Session, states <-chan protocol.WorkspaceState) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case state, ok := <-states:
+			if !ok {
+				return
+			}
+			d.setLastFocusedPage(state.FocusedPageID)
+			if err := sendWorkspaceState(ctx, sess, state); err != nil {
+				return
+			}
+		}
+	}
+}
+
+func sendWorkspaceState(ctx context.Context, sess transport.Session, state protocol.WorkspaceState) error {
+	return sess.SendControl(ctx, protocol.ControlMessage{
+		Type:           protocol.MessageTypeWorkspaceState,
+		WorkspaceState: &state,
+	})
+}
+
+func waitForBrowserRecovery(ctx context.Context, restarted <-chan struct{}) bool {
+	timer := time.NewTimer(browserRetryDelay)
+	defer timer.Stop()
+	select {
+	case <-restarted:
+		return true
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}

@@ -16,8 +16,13 @@ import (
 	"time"
 )
 
+type ScreencastFormat string
+
 const (
-	defaultScreencastFormat  = "jpeg"
+	ScreencastFormatJPEG ScreencastFormat = "jpeg"
+	ScreencastFormatPNG  ScreencastFormat = "png"
+
+	defaultScreencastFormat  = ScreencastFormatJPEG
 	defaultScreencastQuality = 85
 	defaultEveryNthFrame     = 1
 	defaultFallbackDelay     = 150 * time.Millisecond
@@ -34,7 +39,7 @@ type CapturedFrame struct {
 
 type CaptureOptions struct {
 	FirstFrameFallback time.Duration
-	Format             string
+	Format             ScreencastFormat
 }
 
 type rawScreencastFrame struct {
@@ -371,13 +376,13 @@ func (r *captureRunner) focusAndFallbackLoop(ctx context.Context, sig captureSig
 	}
 }
 
-func (c *Client) startScreencastCommand(ctx context.Context, sessionID, format string) error {
+func (c *Client) startScreencastCommand(ctx context.Context, sessionID string, format ScreencastFormat) error {
 	format = cmp.Or(format, defaultScreencastFormat)
 	params := map[string]any{
-		"format":        format,
+		"format":        string(format),
 		"everyNthFrame": defaultEveryNthFrame,
 	}
-	if format == defaultScreencastFormat {
+	if format == ScreencastFormatJPEG {
 		params["quality"] = defaultScreencastQuality
 	}
 	_, err := c.call(ctx, cdpRequest{

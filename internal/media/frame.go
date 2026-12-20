@@ -38,7 +38,7 @@ type codecSpec struct {
 
 var codecOrder = []Codec{CodecH264, CodecVP8}
 
-var supportedCodecs = map[Codec]codecSpec{
+var ffmpegCodecs = map[Codec]codecSpec{
 	CodecH264: {
 		container:   "flv",
 		streamMagic: []byte{'F', 'L', 'V', 0x01},
@@ -53,7 +53,7 @@ func IsSupportedCodec(codec Codec) bool {
 	if codec == CodecRaw {
 		return true
 	}
-	_, ok := supportedCodecs[codec]
+	_, ok := ffmpegCodecs[codec]
 	return ok
 }
 
@@ -85,7 +85,7 @@ func NegotiateCodec(requested []string, fallback Codec) Codec {
 }
 
 func lookupCodecSpec(codec Codec) (codecSpec, error) {
-	spec, ok := supportedCodecs[codec]
+	spec, ok := ffmpegCodecs[codec]
 	if !ok {
 		return codecSpec{}, fmt.Errorf("media: unsupported codec %q", codec)
 	}

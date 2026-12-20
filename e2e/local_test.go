@@ -39,8 +39,9 @@ func TestE2ELocalModeNoSSHNoFFmpegOverPTY(t *testing.T) {
 	daemonPID := waitForDaemonPID(t, local.Harness)
 	local.AssertSSHNotInvoked(t)
 
-	matched := navigateAndVerifyLocalSHM(t, viewer, vt, splitSrv.URL)
-	exerciseLocalInteractionTabsAndResize(t, viewer, vt, localFlowTargets{
+	session := localPTYSession{viewer: viewer, vt: vt}
+	matched := navigateAndVerifyLocalSHM(t, session, splitSrv.URL)
+	exerciseLocalInteractionTabsAndResize(t, session, localFlowTargets{
 		interaction: page,
 		greenURL:    splitSrv.URL + "/green",
 	})
@@ -57,16 +58,26 @@ func TestE2ELocalModeNoSSHNoFFmpegOverPTY(t *testing.T) {
 	verifyHostlessAttachReusesDaemon(t, ctx, local, daemonPID)
 }
 
+type localPTYSession struct {
+	viewer *PTYProcess
+	vt     *VirtualKittyTerminal
+}
+
 type localFlowTargets struct {
 	interaction *InteractionPage
 	greenURL    string
 }
 
-func navigateAndVerifyLocalSHM(t *testing.T, viewer *PTYProcess, vt *VirtualKittyTerminal, splitURL string) CapturedKittyFrame {
+type shmFrameExpect struct {
+	desc  string
+	match func(CapturedKittyFrame) bool
+}
+
+func navigateAndVerifyLocalSHM(t *testing.T, s localPTYSession, splitURL string) CapturedKittyFrame {
 	t.Helper()
-	writePTYBytes(t, viewer, "\x1b[108;6u"+splitURL+"\r")
-	waitForPTYContains(t, viewer, "Local Split")
-	matched := waitForMatchedKittyModeFrame(t, vt, "s")
+	writePTYBytes(t, s.viewer, "\x1b[108;6u"+splitURL+"\r")
+	waitForPTYContains(t, s.viewer, "Local Split")
+	matched := waitForMatchedKittyModeFrame(t, s.vt, "s")
 
 	wantLeft := color.RGBA{R: 0xe0, G: 0x20, B: 0x20, A: 0xff}
 	wantRight := color.RGBA{R: 0x20, G: 0x40, B: 0xe0, A: 0xff}
@@ -78,36 +89,42 @@ func navigateAndVerifyLocalSHM(t *testing.T, viewer *PTYProcess, vt *VirtualKitt
 	return matched
 }
 
-func exerciseLocalInteractionTabsAndResize(t *testing.T, viewer *PTYProcess, vt *VirtualKittyTerminal, targets localFlowTargets) {
+func exerciseLocalInteractionTabsAndResize(t *testing.T, s localPTYSession, targets localFlowTargets) {
 	t.Helper()
-	writePTYBytes(t, viewer, "\x1b[108;6u"+targets.interaction.URL+"\r")
-	targets.interaction.WaitFor(t, 10*time.Second, func(s InteractionState) bool {
-		return s.InnerWidth == 800 && s.InnerHeight == 440
+	writePTYBytes(t, s.viewer, "\x1b[108;6u"+targets.interaction.URL+"\r")
+	targets.interaction.WaitFor(t, 10*time.Second, func(st InteractionState) bool {
+		return st.InnerWidth == 800 && st.InnerHeight == 440
 	})
 
-	writePTYBytes(t, viewer, "\x1b[<0;12;5M\x1b[<0;12;5m\x1b[104u\x1b[105u")
-	targets.interaction.WaitFor(t, 5*time.Second, func(s InteractionState) bool {
-		return s.Clicks >= 1 && s.Text == "hi"
+	writePTYBytes(t, s.viewer, "\x1b[<0;12;5M\x1b[<0;12;5m\x1b[104u\x1b[105u")
+	targets.interaction.WaitFor(t, 5*time.Second, func(st InteractionState) bool {
+		return st.Clicks >= 1 && st.Text == "hi"
 	})
 
-	writePTYBytes(t, viewer, "\x1b[116;6u")
-	waitForPTYContains(t, viewer, "New Tab")
-	writePTYBytes(t, viewer, "\x1b[108;6u"+targets.greenURL+"\r")
-	waitForPTYContains(t, viewer, "Local Green")
-	waitForSHMFrameMatch(t, vt, func(f CapturedKittyFrame) bool {
-		return isGreenPixel(f.SamplePixel(image.Pt(f.Width/2, f.Height/2)))
-	}, "green second tab SHM frame")
+	writePTYBytes(t, s.viewer, "\x1b[116;6u")
+	waitForPTYContains(t, s.viewer, "New Tab")
+	writePTYBytes(t, s.viewer, "\x1b[108;6u"+targets.greenURL+"\r")
+	waitForPTYContains(t, s.viewer, "Local Green")
+	waitForSHMFrameMatch(t, s.vt, shmFrameExpect{
+		desc: "green second tab SHM frame",
+		match: func(f CapturedKittyFrame) bool {
+			return isGreenPixel(f.SamplePixel(image.Pt(f.Width/2, f.Height/2)))
+		},
+	})
 
-	writePTYBytes(t, viewer, "\x1b[9;5u")
-	if err := viewer.Resize(pty.Winsize{Cols: 60, Rows: 20, X: 600, Y: 400}); err != nil {
+	writePTYBytes(t, s.viewer, "\x1b[9;5u")
+	if err := s.viewer.Resize(pty.Winsize{Cols: 60, Rows: 20, X: 600, Y: 400}); err != nil {
 		t.Fatalf("viewer.Resize() error = %v", err)
 	}
-	targets.interaction.WaitFor(t, 8*time.Second, func(s InteractionState) bool {
-		return s.InnerWidth == 600 && s.InnerHeight == 360
+	targets.interaction.WaitFor(t, 8*time.Second, func(st InteractionState) bool {
+		return st.InnerWidth == 600 && st.InnerHeight == 360
 	})
-	waitForSHMFrameMatch(t, vt, func(f CapturedKittyFrame) bool {
-		return f.Width == 600 && f.Height == 360
-	}, "600x360 resized SHM frame")
+	waitForSHMFrameMatch(t, s.vt, shmFrameExpect{
+		desc: "600x360 resized SHM frame",
+		match: func(f CapturedKittyFrame) bool {
+			return f.Width == 600 && f.Height == 360
+		},
+	})
 }
 
 func verifyHostlessAttachReusesDaemon(t *testing.T, ctx context.Context, local *LocalIsolatedEnv, daemonPID int) {
@@ -163,6 +180,12 @@ func TestE2ELocalModeAgentBrowserIsolationAndTakeover(t *testing.T) {
 
 	runAB := newAgentBrowserRunner(t, ctx, agentBrowserTarget{binary: agentBin, cdpURL: cdpURL})
 	mustRunAB(t, runAB, "open", site.BaseURL+"/ab-app")
+	if ids := FetchCDPPageIDs(t, cdpURL+"/json/list"); len(ids) != 1 {
+		t.Fatalf("default Agent Space /json/list after open = %v, want 1 isolated agent tab", ids)
+	}
+	if ids := FetchCDPPageIDs(t, cdpURL+"/spaces/other/json/list"); len(ids) != 0 {
+		t.Fatalf("/spaces/other/json/list exposed pages %v, want empty isolated space", ids)
+	}
 
 	waitForPTYContains(t, viewer, "agent ·")
 	writePTYBytes(t, viewer, "\x1b[9;5u")
@@ -176,12 +199,15 @@ func TestE2ELocalModeAgentBrowserIsolationAndTakeover(t *testing.T) {
 
 func waitForAnySHMFrame(t *testing.T, vt *VirtualKittyTerminal) {
 	t.Helper()
-	waitForSHMFrameMatch(t, vt, func(f CapturedKittyFrame) bool {
-		return f.Width > 0 && f.Height > 0
-	}, "initial SHM frame")
+	waitForSHMFrameMatch(t, vt, shmFrameExpect{
+		desc: "initial SHM frame",
+		match: func(f CapturedKittyFrame) bool {
+			return f.Width > 0 && f.Height > 0
+		},
+	})
 }
 
-func waitForSHMFrameMatch(t *testing.T, vt *VirtualKittyTerminal, pred func(CapturedKittyFrame) bool, desc string) {
+func waitForSHMFrameMatch(t *testing.T, vt *VirtualKittyTerminal, want shmFrameExpect) {
 	t.Helper()
 	waitForCondition(t, 15*time.Second, func() error {
 		if err := vt.Step(); err != nil {
@@ -189,10 +215,10 @@ func waitForSHMFrameMatch(t *testing.T, vt *VirtualKittyTerminal, pred func(Capt
 		}
 		for i := len(vt.Frames) - 1; i >= 0; i-- {
 			f := vt.Frames[i]
-			if f.Medium == "s" && pred(f) {
+			if f.Medium == "s" && want.match(f) {
 				return nil
 			}
 		}
-		return fmt.Errorf("waiting for %s (captured=%d queries=%v)", desc, len(vt.Frames), vt.QueriesSeen)
+		return fmt.Errorf("waiting for %s (captured=%d queries=%v)", want.desc, len(vt.Frames), vt.QueriesSeen)
 	})
 }

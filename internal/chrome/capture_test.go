@@ -181,7 +181,7 @@ func TestScreencastUsesPNGFormatWhenRequested(t *testing.T) {
 	}
 
 	if _, err := client.StartCaptureWithOptions(ctx, chrome.CaptureOptions{
-		Format:             "png",
+		Format:             chrome.ScreencastFormatPNG,
 		FirstFrameFallback: time.Second,
 	}); err != nil {
 		t.Fatalf("StartCaptureWithOptions(png) error = %v", err)
