@@ -141,3 +141,48 @@ func TestControlMessagePasteAndClipboardRoundTrip(t *testing.T) {
 		t.Fatalf("clipboard round-trip = %+v, want %+v", gotClip, clipMsg)
 	}
 }
+
+func TestControlMessageZoomRoundTripAndPageSummaryZoom(t *testing.T) {
+	for _, action := range []ZoomAction{ZoomIn, ZoomOut, ZoomReset} {
+		orig := ControlMessage{
+			Type: MessageTypeZoom,
+			Zoom: &ZoomEvent{Action: action},
+		}
+		raw, err := orig.Marshal()
+		if err != nil {
+			t.Fatalf("Marshal(zoom %q) error = %v", action, err)
+		}
+		got, err := UnmarshalControlMessage(raw)
+		if err != nil {
+			t.Fatalf("UnmarshalControlMessage(zoom %q) error = %v", action, err)
+		}
+		if got.Type != MessageTypeZoom || got.Zoom == nil || got.Zoom.Action != action {
+			t.Fatalf("round-trip zoom = %+v, want action %q", got, action)
+		}
+	}
+
+	stateMsg := ControlMessage{
+		Type: MessageTypeWorkspaceState,
+		WorkspaceState: &WorkspaceState{
+			FocusedPageID: "u1",
+			Pages: []PageSummary{
+				{PageID: "u1", Kind: WorkspaceUser, Width: 400, Height: 220, Zoom: 1.25},
+				{PageID: "a1", Kind: WorkspaceAgent, Width: 1200, Height: 600},
+			},
+		},
+	}
+	raw, err := stateMsg.Marshal()
+	if err != nil {
+		t.Fatalf("Marshal(state) error = %v", err)
+	}
+	if !strings.Contains(string(raw), `"zoom":1.25`) {
+		t.Fatalf("wire JSON %s missing zoom:1.25", string(raw))
+	}
+	got, err := UnmarshalControlMessage(raw)
+	if err != nil {
+		t.Fatalf("UnmarshalControlMessage(state) error = %v", err)
+	}
+	if got.WorkspaceState.Pages[0].Zoom != 1.25 || got.WorkspaceState.Pages[1].Zoom != 0 {
+		t.Fatalf("round-trip page zoom = %+v, want [1.25, 0]", got.WorkspaceState.Pages)
+	}
+}

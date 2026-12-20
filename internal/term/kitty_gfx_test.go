@@ -300,6 +300,47 @@ func TestRendererInlineModeAlternatesImageIDsAndCleansPreviousOnResize(t *testin
 	}
 }
 
+func TestRendererSetCanvasCellsEmitsPlacementColumnsAndRows(t *testing.T) {
+	for _, mode := range []term.GraphicsMode{term.GraphicsModeInline, term.GraphicsModeFile, term.GraphicsModeSHM} {
+		t.Run(string(mode), func(t *testing.T) {
+			if mode == term.GraphicsModeSHM {
+				if _, err := os.Stat("/dev/shm"); err != nil {
+					t.Skip("/dev/shm unavailable")
+				}
+			}
+			var out bytes.Buffer
+			r := term.NewRenderer(&out)
+			r.SetMode(mode)
+			r.SetCanvasCells(80, 22)
+			t.Cleanup(func() { _ = r.Close() })
+
+			if err := r.RenderRGBA(4, 3, makePatternRGBA(4, 3, 7)); err != nil {
+				t.Fatalf("RenderRGBA() error = %v", err)
+			}
+			chunks := extractKittyAPCs(t, out.String())
+			if len(chunks) == 0 {
+				t.Fatal("expected Kitty APC chunks")
+			}
+			if chunks[0].params["c"] != "80" || chunks[0].params["r"] != "22" {
+				t.Fatalf("placement params = c:%q r:%q, want c:80 r:22 (all=%v)", chunks[0].params["c"], chunks[0].params["r"], chunks[0].params)
+			}
+
+			out.Reset()
+			r.SetCanvasCells(0, 0)
+			if err := r.RenderRGBA(4, 3, makePatternRGBA(4, 3, 8)); err != nil {
+				t.Fatalf("RenderRGBA(cleared cells) error = %v", err)
+			}
+			cleared := extractKittyAPCs(t, out.String())
+			if _, hasC := cleared[0].params["c"]; hasC {
+				t.Fatalf("unexpected c param when cleared: %v", cleared[0].params)
+			}
+			if _, hasR := cleared[0].params["r"]; hasR {
+				t.Fatalf("unexpected r param when cleared: %v", cleared[0].params)
+			}
+		})
+	}
+}
+
 func makePatternRGBA(width, height int, seed byte) []byte {
 	rgba := make([]byte, width*height*4)
 	for i := 0; i < len(rgba); i += 4 {

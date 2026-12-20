@@ -5,6 +5,7 @@ package term
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"os/signal"
 	"syscall"
@@ -32,28 +33,51 @@ func (ws WinSize) CellSizePx() (float64, float64) {
 	return float64(defaultCellWidthPx), float64(defaultCellHeightPx)
 }
 
-func (ws WinSize) CanvasViewport(topBarRows int) protocol.Viewport {
+func (ws WinSize) CanvasPhysicalSize(topBarRows int) (int, int) {
 	if ws.WidthPx > 0 && ws.HeightPx > 0 {
 		h := ws.HeightPx
 		if ws.Rows > topBarRows && topBarRows > 0 {
 			barPx := (ws.HeightPx * topBarRows) / ws.Rows
 			h = ws.HeightPx - barPx
 		}
-		return protocol.Viewport{
-			Width:             max(2, ws.WidthPx&^1),
-			Height:            max(2, h&^1),
-			DeviceScaleFactor: 1,
-		}
+		return max(2, ws.WidthPx&^1), max(2, h&^1)
 	}
 	if ws.Cols > 0 && ws.Rows > 0 {
 		canvasRows := max(1, ws.Rows-topBarRows)
+		return max(2, (ws.Cols*defaultCellWidthPx)&^1), max(2, (canvasRows*defaultCellHeightPx)&^1)
+	}
+	return 0, 0
+}
+
+func (ws WinSize) CanvasCells(topBarRows int) (int, int) {
+	if ws.Cols <= 0 || ws.Rows <= 0 {
+		return 0, 0
+	}
+	return ws.Cols, max(1, ws.Rows-topBarRows)
+}
+
+func (ws WinSize) CanvasViewport(topBarRows int) protocol.Viewport {
+	return ws.CanvasViewportWithDPR(topBarRows, 0)
+}
+
+func (ws WinSize) CanvasViewportWithDPR(topBarRows int, dprOverride float64) protocol.Viewport {
+	physW, physH := ws.CanvasPhysicalSize(topBarRows)
+	if physW <= 0 || physH <= 0 {
+		return protocol.Viewport{}
+	}
+	dpr := ResolveDPR(ws, dprOverride)
+	if dpr == 1 {
 		return protocol.Viewport{
-			Width:             max(2, (ws.Cols*defaultCellWidthPx)&^1),
-			Height:            max(2, (canvasRows*defaultCellHeightPx)&^1),
+			Width:             physW,
+			Height:            physH,
 			DeviceScaleFactor: 1,
 		}
 	}
-	return protocol.Viewport{}
+	return protocol.Viewport{
+		Width:             max(2, int(math.Round(float64(physW)/dpr))),
+		Height:            max(2, int(math.Round(float64(physH)/dpr))),
+		DeviceScaleFactor: dpr,
+	}
 }
 
 type resizeWatcher struct {

@@ -12,6 +12,7 @@ import (
 	"github.com/lw396/termcast-browser/internal/serve"
 	"github.com/lw396/termcast-browser/internal/setup"
 	"github.com/lw396/termcast-browser/internal/ssh"
+	"github.com/lw396/termcast-browser/internal/term"
 	"github.com/urfave/cli/v2"
 )
 
@@ -34,6 +35,11 @@ func localAttachFlags() []cli.Flag {
 		&cli.StringFlag{
 			Name:  "codec",
 			Usage: "Preferred video codec (default: raw locally, h264 over SSH; options: raw, h264, vp8)",
+		},
+		&cli.StringFlag{
+			Name:  "dpr",
+			Usage: "Device pixel ratio for HiDPI rendering (auto or a positive number like 2)",
+			Value: "auto",
 		},
 		&cli.BoolFlag{
 			Name:  "no-auto-install",
@@ -74,6 +80,10 @@ func runAttach(c *cli.Context) error {
 	if host == "" {
 		return runLocalAttach(c)
 	}
+	dpr, err := term.ParseDPR(c.String("dpr"))
+	if err != nil {
+		return err
+	}
 
 	codec := media.Codec(c.String("codec"))
 	noAutoInstall := c.Bool("no-auto-install")
@@ -97,6 +107,7 @@ func runAttach(c *cli.Context) error {
 		RemoteBin:     c.String("remote-bin"),
 		SocketPath:    c.String("socket"),
 		Codec:         codec,
+		DPR:           dpr,
 		NoAutoInstall: noAutoInstall,
 		Stdin:         os.Stdin,
 		Stdout:        os.Stdout,
@@ -106,6 +117,10 @@ func runAttach(c *cli.Context) error {
 }
 
 func runLocalAttach(c *cli.Context) error {
+	dpr, err := term.ParseDPR(c.String("dpr"))
+	if err != nil {
+		return err
+	}
 	socketPath := cmp.Or(c.String("socket"), serve.DefaultSocketPath())
 	codec := media.Codec(c.String("codec"))
 	noAutoInstall := c.Bool("no-auto-install")
@@ -115,6 +130,7 @@ func runLocalAttach(c *cli.Context) error {
 	return attach.Run(c.Context, attach.Config{
 		SocketPath:    socketPath,
 		Codec:         codec,
+		DPR:           dpr,
 		NoAutoInstall: noAutoInstall,
 		Stdin:         os.Stdin,
 		Stdout:        os.Stdout,

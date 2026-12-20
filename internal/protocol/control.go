@@ -18,6 +18,7 @@ const (
 	MessageTypeWorkspaceState MessageType = "workspace_state"
 	MessageTypePaste          MessageType = "paste"
 	MessageTypeClipboard      MessageType = "clipboard"
+	MessageTypeZoom           MessageType = "zoom"
 )
 
 type Modifiers uint8
@@ -116,6 +117,18 @@ type ClipboardEvent struct {
 	Text string `json:"text"`
 }
 
+type ZoomAction string
+
+const (
+	ZoomIn    ZoomAction = "in"
+	ZoomOut   ZoomAction = "out"
+	ZoomReset ZoomAction = "reset"
+)
+
+type ZoomEvent struct {
+	Action ZoomAction `json:"action"`
+}
+
 type WorkspaceKind string
 
 const (
@@ -135,6 +148,7 @@ type PageSummary struct {
 	AgentPaused bool          `json:"agent_paused,omitzero"`
 	Width       int           `json:"width,omitzero"`
 	Height      int           `json:"height,omitzero"`
+	Zoom        float64       `json:"zoom,omitzero"`
 }
 
 func (p PageSummary) EffectiveSpace() string {
@@ -211,6 +225,7 @@ type ControlMessage struct {
 	WorkspaceState *WorkspaceState `json:"workspace_state,omitzero"`
 	Paste          *PasteEvent     `json:"paste,omitzero"`
 	Clipboard      *ClipboardEvent `json:"clipboard,omitzero"`
+	Zoom           *ZoomEvent      `json:"zoom,omitzero"`
 }
 
 func (m ControlMessage) Marshal() ([]byte, error) {

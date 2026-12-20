@@ -245,6 +245,11 @@ func (d *Daemon) handleControlMessage(ctx context.Context, msg protocol.ControlM
 			return nil
 		}
 		return client.InsertText(ctx, msg.Paste.Text)
+	case protocol.MessageTypeZoom:
+		if msg.Zoom == nil {
+			return nil
+		}
+		return client.Zoom(ctx, msg.Zoom.Action)
 	default:
 		return nil
 	}

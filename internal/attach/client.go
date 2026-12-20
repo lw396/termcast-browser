@@ -53,6 +53,7 @@ type Config struct {
 	RemoteBin     string
 	SocketPath    string
 	Codec         media.Codec
+	DPR           float64
 	Viewport      protocol.Viewport
 	FFmpegBin     string
 	NoAutoInstall bool
@@ -171,6 +172,9 @@ func (c *Client) Run(ctx context.Context) error {
 	out := terminal.Out()
 	renderer, probeRes := c.initRenderer(ctx, out)
 	renderer.SetOrigin(term.TopBarRows+1, 1)
+	if cols, rows := initialWS.CanvasCells(term.TopBarRows); cols > 0 && rows > 0 {
+		renderer.SetCanvasCells(cols, rows)
+	}
 	defer renderer.Close()
 
 	parser := term.NewInputParser()
@@ -182,18 +186,25 @@ func (c *Client) Run(ctx context.Context) error {
 	topBar.SetTheme(term.NewTheme(probeRes.Colors))
 	renderer.SetCursorRestore(topBar.CursorSequence)
 
-	rt := &viewerRuntime{
-		sess:     c.Session(),
-		dec:      dec,
-		renderer: renderer,
-		topBar:   topBar,
-		parser:   parser,
-		in:       probeRes.Input,
-		out:      out,
-		winSrc:   winSrc,
-		canvasW:  c.cfg.Viewport.Width,
-		canvasH:  c.cfg.Viewport.Height,
+	physW, physH := initialWS.CanvasPhysicalSize(term.TopBarRows)
+	if physW <= 0 || physH <= 0 {
+		physW, physH = c.cfg.Viewport.Width, c.cfg.Viewport.Height
 	}
+	rt := &viewerRuntime{
+		sess:        c.Session(),
+		dec:         dec,
+		renderer:    renderer,
+		topBar:      topBar,
+		parser:      parser,
+		in:          probeRes.Input,
+		out:         out,
+		winSrc:      winSrc,
+		dprOverride: c.cfg.DPR,
+		canvasW:     physW,
+		canvasH:     physH,
+		viewport:    c.cfg.Viewport,
+	}
+	rt.syncInputTransform()
 	return rt.run(ctx)
 }
 
@@ -254,7 +265,7 @@ func (c *Client) prepareInitialViewport() (WinSizeSource, term.WinSize) {
 		return winSrc, term.WinSize{}
 	}
 	if c.cfg.Viewport.Width <= 0 || c.cfg.Viewport.Height <= 0 {
-		c.cfg.Viewport = ws.CanvasViewport(term.TopBarRows)
+		c.cfg.Viewport = ws.CanvasViewportWithDPR(term.TopBarRows, c.cfg.DPR)
 	}
 	return winSrc, ws
 }
