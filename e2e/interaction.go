@@ -17,8 +17,6 @@ import (
 )
 
 type PTYTermios struct {
-	Iflag uint32
-	Oflag uint32
 	Lflag uint32
 }
 
@@ -38,11 +36,7 @@ func ReadPTYTermios(proc *PTYProcess) (PTYTermios, error) {
 	if err != nil {
 		return PTYTermios{}, fmt.Errorf("e2e: read pty termios: %w", err)
 	}
-	return PTYTermios{
-		Iflag: ios.Iflag,
-		Oflag: ios.Oflag,
-		Lflag: ios.Lflag,
-	}, nil
+	return PTYTermios{Lflag: ios.Lflag}, nil
 }
 
 func HasLiveChildProcess(parentPID int) bool {
@@ -74,9 +68,10 @@ type InteractionState struct {
 }
 
 type InteractionPage struct {
-	URL string
-	mu  sync.Mutex
-	cur InteractionState
+	URL     string
+	mu      sync.Mutex
+	lastSeq int
+	cur     InteractionState
 }
 
 func NewInteractionPage(t *testing.T) *InteractionPage {
@@ -104,19 +99,20 @@ func (p *InteractionPage) Snapshot() InteractionState {
 
 func (p *InteractionPage) WaitFor(t *testing.T, timeout time.Duration, pred func(InteractionState) bool) {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if pred(p.Snapshot()) {
-			return
-		}
-		time.Sleep(defaultPollInterval)
+	if !waitUntil(timeout, func() bool { return pred(p.Snapshot()) }) {
+		t.Fatalf("timed out waiting for interaction DOM state, last = %+v", p.Snapshot())
 	}
-	t.Fatalf("timed out waiting for interaction DOM state, last = %+v", p.Snapshot())
 }
 
 func (p *InteractionPage) recordReport(r *http.Request) {
 	q := r.URL.Query()
+	seq, _ := strconv.Atoi(q.Get("seq"))
 	p.mu.Lock()
+	defer p.mu.Unlock()
+	if seq < p.lastSeq {
+		return
+	}
+	p.lastSeq = seq
 	p.cur.Clicks, _ = strconv.Atoi(q.Get("clicks"))
 	p.cur.Text = q.Get("text")
 	p.cur.CtrlC = q.Get("ctrlc") == "1"
@@ -124,7 +120,6 @@ func (p *InteractionPage) recordReport(r *http.Request) {
 	p.cur.CtrlBackslash = q.Get("ctrlbs") == "1"
 	p.cur.InnerWidth, _ = strconv.Atoi(q.Get("w"))
 	p.cur.InnerHeight, _ = strconv.Atoi(q.Get("h"))
-	p.mu.Unlock()
 }
 
 const interactionPageHTML = `<!doctype html>
@@ -133,10 +128,12 @@ const interactionPageHTML = `<!doctype html>
 <button id="btn" style="position:fixed;left:0;top:0;width:300px;height:180px;">Click</button>
 <input id="box" style="position:fixed;left:0;top:200px;width:300px;height:40px;" />
 <script>
-let clicks = 0, ctrlc = 0, esc = 0, ctrlbs = 0;
+let seq = 0, clicks = 0, ctrlc = 0, esc = 0, ctrlbs = 0;
 const box = document.getElementById('box');
 function report() {
+  seq++;
   const p = new URLSearchParams({
+    seq: String(seq),
     clicks: String(clicks),
     text: box.value,
     ctrlc: String(ctrlc),

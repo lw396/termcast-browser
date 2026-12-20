@@ -2,13 +2,10 @@ package transport
 
 import (
 	"context"
-	"errors"
 	"time"
 
 	"github.com/lw396/termcast-browser/internal/protocol"
 )
-
-var ErrNotImplemented = errors.New("transport: not implemented")
 
 type VideoPacket struct {
 	Codec     string

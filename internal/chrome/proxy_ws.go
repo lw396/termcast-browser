@@ -25,16 +25,8 @@ type pendingWSRequest struct {
 	injectedNewWindow bool
 }
 
-type targetInfoEnvelope struct {
-	TargetID string `json:"targetId"`
-	Type     string `json:"type"`
-	Title    string `json:"title"`
-	URL      string `json:"url"`
-	OpenerID string `json:"openerId"`
-}
-
 type targetEventInput struct {
-	info               targetInfoEnvelope
+	info               cdpTargetInfo
 	raw                []byte
 	allowDefer         bool
 	attachedSessionID  string
@@ -70,7 +62,7 @@ func (p *Proxy) handleBrowserWS(w http.ResponseWriter, r *http.Request, route pr
 func (p *Proxy) handlePageWS(w http.ResponseWriter, r *http.Request, route proxyRoute) {
 	targetID := strings.TrimPrefix(route.cdpPath, "/devtools/page/")
 	if !p.isPageOwnedBySpace(route.space, targetID) {
-		http.Error(w, "No such target id", http.StatusNotFound)
+		http.Error(w, errNoSuchTargetID, http.StatusNotFound)
 		return
 	}
 	host, err := p.upstreamHostAddr()
@@ -90,7 +82,7 @@ func (p *Proxy) resolveUpstreamBrowserWS(ctx context.Context, cdpPath string) (s
 	if cdpPath != "/devtools/browser" && cdpPath != "/devtools/browser/" {
 		return "ws://" + host + cdpPath, nil
 	}
-	return fetchBrowserWSURL(ctx, "http://"+host+"/json/version")
+	return fetchBrowserWSURL(ctx, p.httpClient, "http://"+host+"/json/version")
 }
 
 func (p *Proxy) proxyWebSocket(w http.ResponseWriter, r *http.Request, target wsProxyTarget) {
@@ -124,8 +116,6 @@ func (p *Proxy) proxyWebSocket(w http.ResponseWriter, r *http.Request, target ws
 func (s *wsProxySession) run(ctx context.Context) {
 	sessCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	defer s.clientConn.CloseNow()
-	defer s.upConn.CloseNow()
 
 	var wg sync.WaitGroup
 	wg.Go(func() {
@@ -178,7 +168,7 @@ func (s *wsProxySession) handleClientMessage(ctx context.Context, raw []byte) er
 	if handled, err := s.interceptTargetACL(ctx, msg); handled {
 		return err
 	}
-	if s.proxy.IsAgentPaused(s.space) && isAgentWriteMethod(msg.Method, msg.Params) {
+	if s.proxy.isAgentPaused(s.space) && isAgentWriteMethod(msg.Method, msg.Params) {
 		return s.replyCDPError(ctx, msg, takeoverErrorMessage(s.space, msg.Method))
 	}
 
@@ -208,7 +198,7 @@ func (s *wsProxySession) interceptFocusMethod(ctx context.Context, msg cdpMessag
 	}
 	targetID := extractTargetID(msg.Params)
 	if targetID != "" && !s.proxy.isPageOwnedBySpace(s.space, targetID) {
-		return true, s.replyCDPError(ctx, msg, "No target with given id found")
+		return true, s.replyCDPError(ctx, msg, errNoTargetFound)
 	}
 	return true, s.replyEmptySuccess(ctx, msg)
 }
@@ -218,12 +208,12 @@ func (s *wsProxySession) interceptTargetACL(ctx context.Context, msg cdpMessage)
 	case "Target.attachToTarget", "Target.getTargetInfo", "Target.sendMessageToTarget":
 		targetID := extractTargetID(msg.Params)
 		if targetID != "" && !s.proxy.canAttachTarget(s.space, targetID) {
-			return true, s.replyCDPError(ctx, msg, "No target with given id found")
+			return true, s.replyCDPError(ctx, msg, errNoTargetFound)
 		}
 	case "Target.closeTarget":
 		targetID := extractTargetID(msg.Params)
 		if targetID != "" && !s.proxy.isPageOwnedBySpace(s.space, targetID) {
-			return true, s.replyCDPError(ctx, msg, "No target with given id found")
+			return true, s.replyCDPError(ctx, msg, errNoTargetFound)
 		}
 	}
 	return false, nil
@@ -358,9 +348,7 @@ func (s *wsProxySession) handleTargetLifecycleEvent(
 	raw []byte,
 	allowDefer bool,
 ) error {
-	var params struct {
-		TargetInfo targetInfoEnvelope `json:"targetInfo"`
-	}
+	var params cdpTargetInfoPayload
 	if err := json.Unmarshal(msg.Params, &params); err != nil {
 		return s.writeClient(ctx, raw)
 	}
@@ -378,9 +366,9 @@ func (s *wsProxySession) handleAttachedToTargetEvent(
 	allowDefer bool,
 ) error {
 	var params struct {
-		SessionID          string             `json:"sessionId"`
-		TargetInfo         targetInfoEnvelope `json:"targetInfo"`
-		WaitingForDebugger bool               `json:"waitingForDebugger"`
+		SessionID          string        `json:"sessionId"`
+		TargetInfo         cdpTargetInfo `json:"targetInfo"`
+		WaitingForDebugger bool          `json:"waitingForDebugger"`
 	}
 	if err := json.Unmarshal(msg.Params, &params); err != nil {
 		return s.writeClient(ctx, raw)
@@ -424,7 +412,7 @@ func (s *wsProxySession) handleTargetDestroyedEvent(ctx context.Context, msg cdp
 	return s.writeClient(ctx, raw)
 }
 
-func (s *wsProxySession) claimIfOwnedOpener(info targetInfoEnvelope) {
+func (s *wsProxySession) claimIfOwnedOpener(info cdpTargetInfo) {
 	if info.OpenerID == "" || info.TargetID == "" || !isIsolatedTargetType(info.Type) {
 		return
 	}
@@ -480,7 +468,7 @@ func (s *wsProxySession) filterTargetInfosPayload(msg cdpMessage) ([]byte, bool)
 		return nil, false
 	}
 
-	infos := make([]targetInfoEnvelope, len(result.TargetInfos))
+	infos := make([]cdpTargetInfo, len(result.TargetInfos))
 	for i, rawInfo := range result.TargetInfos {
 		_ = json.Unmarshal(rawInfo, &infos[i])
 		s.claimIfOwnedOpener(infos[i])
@@ -605,6 +593,9 @@ func (s *wsProxySession) cancelInFlightCreate(id int64) {
 	delete(s.pending, id)
 	if s.inFlightCreates > 0 {
 		s.inFlightCreates--
+	}
+	if s.inFlightCreates == 0 {
+		s.deferredEvents = nil
 	}
 	s.mu.Unlock()
 }

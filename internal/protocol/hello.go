@@ -10,12 +10,6 @@ type Viewport struct {
 	DeviceScaleFactor float64 `json:"device_scale_factor,omitzero"`
 }
 
-type QUICHint struct {
-	Addrs        []string `json:"addrs,omitempty"`
-	CertSHA256   string   `json:"cert_sha256,omitempty"`
-	OneTimeToken string   `json:"one_time_token,omitempty"`
-}
-
 type ClientHello struct {
 	Version  int      `json:"version"`
 	Viewport Viewport `json:"viewport,omitzero"`
@@ -23,10 +17,9 @@ type ClientHello struct {
 }
 
 type ServerHello struct {
-	Version int       `json:"version"`
-	Codec   string    `json:"codec,omitempty"`
-	QUIC    *QUICHint `json:"quic,omitzero"`
-	Error   string    `json:"error,omitempty"`
+	Version int    `json:"version"`
+	Codec   string `json:"codec,omitempty"`
+	Error   string `json:"error,omitempty"`
 }
 
 func (h ClientHello) Marshal() ([]byte, error) {

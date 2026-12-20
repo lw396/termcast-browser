@@ -72,7 +72,6 @@ func TestComputeAspectFitAndInverseMapping(t *testing.T) {
 }
 
 func TestScaleAspectFitRGBALetterboxAndPillarboxPixels(t *testing.T) {
-	// 4x2 source: left half red, right half blue.
 	src := makeQuadrantRGBA(4, 2)
 
 	t.Run("vertical letterbox", func(t *testing.T) {
@@ -106,11 +105,9 @@ func TestScaleAspectFitRGBALetterboxAndPillarboxPixels(t *testing.T) {
 
 func TestInputParserAppliesCanvasTransformAndDropsLetterboxClicks(t *testing.T) {
 	p := term.NewInputParser()
-	// 60x20 terminal, 600x400 px -> cell 10x20 px; top bar = 2 rows (40 px); canvas = 600x360 px.
 	p.SetWinSize(term.WinSize{Cols: 60, Rows: 20, WidthPx: 600, HeightPx: 400})
 	p.SetTopBarRows(2)
 
-	// Agent page 1200x600 in 600x360 canvas -> ContentX=0, ContentY=30, ContentW=600, ContentH=300 (scale=0.5).
 	tr := term.ComputeAspectFit(term.AspectFitInput{
 		SrcW: 1200, SrcH: 600,
 		CanvasW: 600, CanvasH: 360,
@@ -118,7 +115,6 @@ func TestInputParserAppliesCanvasTransformAndDropsLetterboxClicks(t *testing.T) 
 	})
 	p.SetCanvasTransform(tr)
 
-	// Row 3 -> canvasRow 1 -> canvasY = 10 px -> inside top letterbox bar (0..30) -> MouseDown must be dropped.
 	events, err := p.FeedEvents([]byte("\x1b[<0;30;3M"))
 	if err != nil {
 		t.Fatalf("FeedEvents(letterbox click) error = %v", err)
@@ -127,8 +123,6 @@ func TestInputParserAppliesCanvasTransformAndDropsLetterboxClicks(t *testing.T) 
 		t.Fatalf("expected letterbox MouseDown to be dropped, got %+v", events)
 	}
 
-	// Col 47 -> canvasX = 46.5*10 = 465 px -> pageX = 930.
-	// Row 6 -> canvasRow 4 -> canvasY = 3.5*20 = 70 px -> relY = 40 -> pageY = 80.
 	events, err = p.FeedEvents([]byte("\x1b[<0;47;6M\x1b[<0;47;6m"))
 	if err != nil {
 		t.Fatalf("FeedEvents(content click) error = %v", err)

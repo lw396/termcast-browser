@@ -60,8 +60,8 @@ func TestClientConnectAndNavigateRealChromium(t *testing.T) {
 	}, func(c color.RGBA) bool {
 		return c.R < 60 && c.G > 150 && c.B < 80
 	})
-	if frame.Format != "rgba" || frame.Width <= 0 || frame.Height <= 0 {
-		t.Fatalf("unexpected frame metadata: %dx%d format=%q", frame.Width, frame.Height, frame.Format)
+	if frame.Width <= 0 || frame.Height <= 0 {
+		t.Fatalf("unexpected frame dimensions: %dx%d", frame.Width, frame.Height)
 	}
 	if len(frame.Data) != frame.Width*frame.Height*4 {
 		t.Fatalf("frame len = %d, want %d", len(frame.Data), frame.Width*frame.Height*4)
@@ -376,17 +376,25 @@ func TestClientIgnoresAgentSpacePopup(t *testing.T) {
 	}, pushCh)
 	defer srv.Close()
 
-	client := chrome.NewClient("ws" + strings.TrimPrefix(srv.URL, "http"))
+	proxy := chrome.NewProxy(chrome.ProxyConfig{})
+	client := chrome.NewClientWithConfig(chrome.ClientConfig{
+		CDPAddr: "ws" + strings.TrimPrefix(srv.URL, "http"),
+		Proxy:   proxy,
+	})
 	t.Cleanup(func() { _ = client.Close() })
 	if err := client.Connect(ctx); err != nil {
 		t.Fatalf("Connect() error = %v", err)
 	}
 
-	client.SyncAgentPages([]protocol.PageSummary{
-		{PageID: "page-agent", Space: "agent", Kind: protocol.WorkspaceAgent, URL: "https://agent.test"},
-	})
 	stateCh, unsub := client.WatchState()
 	defer unsub()
+	proxy.RegisterAgentPage("agent", protocol.PageSummary{
+		PageID: "page-agent",
+		URL:    "https://agent.test",
+	})
+	waitForWorkspaceState(t, stateWaiter{client: client, ch: stateCh}, func(s protocol.WorkspaceState) bool {
+		return hasPageID(s, "page-agent")
+	})
 
 	pushCh <- map[string]any{
 		"method": "Target.targetCreated",
@@ -434,10 +442,18 @@ func TestClientConnectDiscoversAllUserTabsAndPreservesFocus(t *testing.T) {
 	}, nil)
 	defer srv.Close()
 
-	client := chrome.NewClient("ws" + strings.TrimPrefix(srv.URL, "http"))
+	proxy := chrome.NewProxy(chrome.ProxyConfig{})
+	proxy.RegisterAgentPage("agent", protocol.PageSummary{
+		PageID: "page-agent",
+		Title:  "Agent",
+		URL:    "https://agent.test",
+	})
+	client := chrome.NewClientWithConfig(chrome.ClientConfig{
+		CDPAddr:        "ws" + strings.TrimPrefix(srv.URL, "http"),
+		Proxy:          proxy,
+		PreferredFocus: "page-2",
+	})
 	t.Cleanup(func() { _ = client.Close() })
-	client.SetExcludeInitialTarget(func(id string) bool { return id == "page-agent" })
-	client.SetPreferredInitialFocus("page-2")
 
 	if err := client.Connect(ctx); err != nil {
 		t.Fatalf("Connect() error = %v", err)
@@ -447,7 +463,13 @@ func TestClientConnectDiscoversAllUserTabsAndPreservesFocus(t *testing.T) {
 	if state.FocusedPageID != "page-2" {
 		t.Fatalf("FocusedPageID = %q, want page-2", state.FocusedPageID)
 	}
-	if len(state.Pages) != 2 || !hasPageID(state, "page-1") || !hasPageID(state, "page-2") {
-		t.Fatalf("Pages = %+v, want both page-1 and page-2", state.Pages)
+	var userPages []string
+	for _, p := range state.Pages {
+		if p.Kind == protocol.WorkspaceUser {
+			userPages = append(userPages, p.PageID)
+		}
+	}
+	if len(userPages) != 2 || !hasPageID(state, "page-1") || !hasPageID(state, "page-2") {
+		t.Fatalf("User pages = %v (all=%+v), want both page-1 and page-2", userPages, state.Pages)
 	}
 }

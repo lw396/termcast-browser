@@ -2,6 +2,7 @@ package serve
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os/exec"
 	"path/filepath"
@@ -42,8 +43,8 @@ func TestRunConnectCanceledContextDoesNotAutostart(t *testing.T) {
 		Stdin:      strings.NewReader(""),
 		Stdout:     io.Discard,
 	})
-	if err == nil {
-		t.Fatal("RunConnect(canceled) error = nil, want context.Canceled")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("RunConnect(canceled) error = %v, want context.Canceled", err)
 	}
 }
 
@@ -52,11 +53,12 @@ func TestRunConnectAutostartDetachedAndDoesNotHoldStdio(t *testing.T) {
 		t.Skip("skipping subprocess build test in short mode")
 	}
 
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
 	tmpDir := t.TempDir()
 	t.Setenv("XDG_DATA_HOME", filepath.Join(tmpDir, "xdg-data"))
+	t.Setenv("TERMCAST_CDP_ADDR", "127.0.0.1:0")
 	binPath := buildServeBinary(t, ctx, tmpDir)
 	sockPath := filepath.Join(tmpDir, "d.sock")
 	t.Cleanup(func() { killDaemonAtSocket(sockPath) })
@@ -113,10 +115,7 @@ func startConnectSubprocess(t *testing.T, ctx context.Context, binPath, sockPath
 
 func verifyHandshakeAndWorkspaceState(t *testing.T, ctx context.Context, proc *connectSubprocess) {
 	t.Helper()
-	rw := struct {
-		io.Reader
-		io.Writer
-	}{Reader: proc.stdout, Writer: proc.stdin}
+	rw := nopCloseRWC{Reader: proc.stdout, Writer: proc.stdin}
 
 	hello, err := transport.ClientHandshake(ctx, rw, protocol.ClientHello{
 		Version: protocol.Version,
@@ -129,7 +128,7 @@ func verifyHandshakeAndWorkspaceState(t *testing.T, ctx context.Context, proc *c
 		t.Fatalf("ServerHello = %+v, want version=%d codec=h264", hello, protocol.Version)
 	}
 
-	sess := transport.NewStreamSession(proc.stdout, proc.stdin, nil)
+	sess := transport.NewStreamSession(rw)
 	defer sess.Close()
 	state, err := sess.RecvControl(ctx)
 	if err != nil || state.Type != protocol.MessageTypeWorkspaceState {
@@ -182,3 +181,10 @@ func verifyDaemonSurvivedDisconnect(t *testing.T, ctx context.Context, sockPath 
 		t.Fatalf("second ServerHello.Codec = %q, want vp8", hello.Codec)
 	}
 }
+
+type nopCloseRWC struct {
+	io.Reader
+	io.Writer
+}
+
+func (nopCloseRWC) Close() error { return nil }

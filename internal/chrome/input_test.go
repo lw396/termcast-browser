@@ -226,9 +226,10 @@ type domSnapshot struct {
 }
 
 type interactiveDOMPage struct {
-	URL string
-	mu  sync.Mutex
-	cur domSnapshot
+	URL     string
+	mu      sync.Mutex
+	lastSeq int
+	cur     domSnapshot
 }
 
 const interactiveDOMHTML = `<!doctype html>
@@ -237,11 +238,12 @@ const interactiveDOMHTML = `<!doctype html>
 <button id="btn" style="position:fixed;left:0;top:0;width:200px;height:120px;">Click</button>
 <input id="box" style="position:fixed;left:0;top:140px;width:200px;height:40px;" />
 <script>
-let clicks = 0, ctrlc = 0, esc = 0;
+let seq = 0, clicks = 0, ctrlc = 0, esc = 0;
 const box = document.getElementById('box');
 function report() {
+  seq++;
   const p = new URLSearchParams({
-    clicks: String(clicks), text: box.value, ctrlc: String(ctrlc),
+    seq: String(seq), clicks: String(clicks), text: box.value, ctrlc: String(ctrlc),
     esc: String(esc), w: String(window.innerWidth), h: String(window.innerHeight),
   });
   fetch('/report?' + p.toString());
@@ -264,13 +266,17 @@ func newInteractiveDOMPage(t *testing.T) *interactiveDOMPage {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/report" {
 			q := r.URL.Query()
+			seq, _ := strconv.Atoi(q.Get("seq"))
 			page.mu.Lock()
-			page.cur.clicks, _ = strconv.Atoi(q.Get("clicks"))
-			page.cur.text = q.Get("text")
-			page.cur.ctrlC = q.Get("ctrlc") == "1"
-			page.cur.escaped = q.Get("esc") == "1"
-			page.cur.innerWidth, _ = strconv.Atoi(q.Get("w"))
-			page.cur.innerHeight, _ = strconv.Atoi(q.Get("h"))
+			if seq >= page.lastSeq {
+				page.lastSeq = seq
+				page.cur.clicks, _ = strconv.Atoi(q.Get("clicks"))
+				page.cur.text = q.Get("text")
+				page.cur.ctrlC = q.Get("ctrlc") == "1"
+				page.cur.escaped = q.Get("esc") == "1"
+				page.cur.innerWidth, _ = strconv.Atoi(q.Get("w"))
+				page.cur.innerHeight, _ = strconv.Atoi(q.Get("h"))
+			}
 			page.mu.Unlock()
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -314,19 +320,23 @@ func TestClientSelectAgentPagePreservesViewportAndQueriesLayoutMetrics(t *testin
 	})
 	defer srv.Close()
 
-	client := chrome.NewClient("ws" + strings.TrimPrefix(srv.URL, "http"))
+	proxy := chrome.NewProxy(chrome.ProxyConfig{})
+	proxy.RegisterAgentPage("agent", protocol.PageSummary{
+		PageID: "agent-1",
+		Title:  "Agent Task",
+		URL:    "https://agent.test",
+	})
+	client := chrome.NewClientWithConfig(chrome.ClientConfig{
+		CDPAddr: "ws" + strings.TrimPrefix(srv.URL, "http"),
+		Proxy:   proxy,
+	})
 	t.Cleanup(func() { _ = client.Close() })
-	client.SetExcludeInitialTarget(func(id string) bool { return id == "agent-1" })
 	if err := client.Connect(ctx); err != nil {
 		t.Fatalf("Connect() error = %v", err)
 	}
 	if got := client.FocusedPageID(); got != "user-1" {
 		t.Fatalf("initial FocusedPageID() = %q, want user-1", got)
 	}
-
-	client.SyncAgentPages([]protocol.PageSummary{
-		{PageID: "agent-1", Space: "agent", Kind: protocol.WorkspaceAgent, Title: "Agent Task", URL: "https://agent.test"},
-	})
 	if err := client.SetViewport(ctx, protocol.ResizeEvent{Width: 800, Height: 440}); err != nil {
 		t.Fatalf("SetViewport(user) error = %v", err)
 	}

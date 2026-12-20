@@ -19,18 +19,7 @@ func TestE2ETopBarMultiTabNavigationAndHistoryOverPTY(t *testing.T) {
 
 	site := NewTopBarTestSite(t)
 	h := NewHarness(t, testBinaryPath)
-
-	serveCmd, err := h.StartServe("--initial-url", site.BaseURL+"/red", "--codec", "vp8")
-	if err != nil {
-		t.Fatalf("StartServe() error = %v", err)
-	}
-	t.Cleanup(func() {
-		h.StopDaemon()
-		_ = serveCmd.Wait()
-	})
-	if err := h.WaitForSocket(ctx, 15*time.Second); err != nil {
-		t.Fatalf("WaitForSocket() error = %v", err)
-	}
+	h.StartServeReady(t, ctx, "--initial-url", site.BaseURL+"/red", "--codec", "vp8")
 	daemonPID := waitForDaemonPID(t, h)
 
 	viewer, err := h.StartAttach(ctx, pty.Winsize{Cols: 80, Rows: 24, X: 800, Y: 480}, "--codec", "vp8")
@@ -56,7 +45,6 @@ func TestE2ETopBarMultiTabNavigationAndHistoryOverPTY(t *testing.T) {
 
 func verifyTopBarClicksDoNotLeak(t *testing.T, viewer *PTYProcess, site *TopBarTestSite) {
 	t.Helper()
-	// Click Back button and address bar on row 2 to open address edit, then cancel with Esc.
 	writeSGRClick(t, viewer, image.Pt(2, 2))
 	writeSGRClick(t, viewer, image.Pt(40, 2))
 	if _, err := viewer.Write([]byte("discard\x1b[27u")); err != nil {
@@ -70,7 +58,6 @@ func verifyTopBarClicksDoNotLeak(t *testing.T, viewer *PTYProcess, site *TopBarT
 
 func verifyAddressBarNavigateAndHistory(t *testing.T, viewer *PTYProcess, site *TopBarTestSite) {
 	t.Helper()
-	// Ctrl+Shift+L -> navigate with UTF-8 CJK query -> Enter.
 	navSeq := "\x1b[108;6u" + site.BaseURL + "/green?q=中文\r"
 	if _, err := viewer.Write([]byte(navSeq)); err != nil {
 		t.Fatalf("Write(Ctrl+Shift+L nav) error = %v", err)
@@ -81,48 +68,40 @@ func verifyAddressBarNavigateAndHistory(t *testing.T, viewer *PTYProcess, site *
 		t.Fatalf("CJK query received by server = %q, want %q", got, "中文")
 	}
 
-	// Click Reload button (col 8, row 2) -> Green #2.
 	writeSGRClick(t, viewer, image.Pt(8, 2))
 	waitForPTYContains(t, viewer, "Green #2")
 	if site.GreenReloads() < 2 {
 		t.Fatalf("GreenReloads() = %d, want >= 2", site.GreenReloads())
 	}
 
-	// Click Back button (col 2, row 2) -> red page.
 	writeSGRClick(t, viewer, image.Pt(2, 2))
 	waitForLatestKittyColor(t, viewer, colorMatcher{label: "red after Back", match: isRedPixel})
 
-	// Click Forward button (col 5, row 2) -> green page.
 	writeSGRClick(t, viewer, image.Pt(5, 2))
 	waitForLatestKittyColor(t, viewer, colorMatcher{label: "green after Forward", match: isGreenPixel})
 }
 
 func verifyMultiTabShortcutsAndMouse(t *testing.T, viewer *PTYProcess, site *TopBarTestSite) {
 	t.Helper()
-	// Ctrl+Shift+T opens a second User Space tab.
 	if _, err := viewer.Write([]byte("\x1b[116;6u")); err != nil {
 		t.Fatalf("Write(Ctrl+Shift+T) error = %v", err)
 	}
 	waitForPTYContains(t, viewer, "New Tab")
 
-	// Navigate tab 2 to /blue via address bar.
 	if _, err := viewer.Write([]byte("\x1b[108;6u" + site.BaseURL + "/blue\r")); err != nil {
 		t.Fatalf("Write(navigate tab 2) error = %v", err)
 	}
 	waitForPTYContains(t, viewer, "Blue Tab")
 	waitForLatestKittyColor(t, viewer, colorMatcher{label: "blue tab 2", match: isBluePixel})
 
-	// Ctrl+Tab cycles back to tab 1 (green).
 	if _, err := viewer.Write([]byte("\x1b[9;5u")); err != nil {
 		t.Fatalf("Write(Ctrl+Tab) error = %v", err)
 	}
 	waitForLatestKittyColor(t, viewer, colorMatcher{label: "green tab 1 after Ctrl+Tab", match: isGreenPixel})
 
-	// Click tab 2 on row 1 (tab 1 cols 1..26, divider col 27, tab 2 cols 28..53).
 	writeSGRClick(t, viewer, image.Pt(35, 1))
 	waitForLatestKittyColor(t, viewer, colorMatcher{label: "blue tab 2 after mouse click", match: isBluePixel})
 
-	// Ctrl+Shift+W closes tab 2 and returns focus to tab 1 (green).
 	if _, err := viewer.Write([]byte("\x1b[119;6u")); err != nil {
 		t.Fatalf("Write(Ctrl+Shift+W) error = %v", err)
 	}
@@ -137,7 +116,6 @@ type exitVerifyInput struct {
 
 func verifyExitFromAddressBarRestoresPTY(t *testing.T, ctx context.Context, in exitVerifyInput) {
 	t.Helper()
-	// Enter address bar focus and press Ctrl+\ -> must exit cleanly and restore PTY.
 	if _, err := in.viewer.Write([]byte("\x1b[108;6u\x1b[92;5u")); err != nil {
 		t.Fatalf("Write(Ctrl+Shift+L + Ctrl+\\) error = %v", err)
 	}
@@ -184,15 +162,15 @@ func waitForPTYContains(t *testing.T, viewer *PTYProcess, wants ...string) {
 func waitForLatestKittyColor(t *testing.T, viewer *PTYProcess, want colorMatcher) {
 	t.Helper()
 	waitForCondition(t, 12*time.Second, func() error {
-		frames := extractDecodedKittyFrames(viewer.Output())
+		frames := ExtractInlineKittyFrames(viewer.Output())
 		if len(frames) == 0 {
 			return fmt.Errorf("no Kitty frames decoded yet while waiting for %s", want.label)
 		}
 		last := frames[len(frames)-1]
-		c := samplePixel(last, image.Pt(last.width/2, last.height/2))
+		c := last.SamplePixel(image.Pt(last.Width/2, last.Height/2))
 		if want.match(c) {
 			return nil
 		}
-		return fmt.Errorf("latest %dx%d frame center=%v does not match %s", last.width, last.height, c, want.label)
+		return fmt.Errorf("latest %dx%d frame center=%v does not match %s", last.Width, last.Height, c, want.label)
 	})
 }

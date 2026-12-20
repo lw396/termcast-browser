@@ -3,20 +3,15 @@
 package e2e
 
 import (
-	"bytes"
-	"compress/zlib"
 	"context"
-	"encoding/base64"
 	"fmt"
 	"image"
-	"image/color"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
-	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -155,7 +150,7 @@ func TestConnectBinaryHandshakeAndControlExchange(t *testing.T) {
 		t.Fatalf("negotiated codec = %q, want vp8", serverHello.Codec)
 	}
 
-	sess := transport.NewStreamSession(proc.stdout, proc.stdin, nil)
+	sess := transport.NewStreamSession(proc)
 	msg, err := sess.RecvControl(ctx)
 	if err != nil {
 		t.Fatalf("RecvControl() error = %v", err)
@@ -206,17 +201,7 @@ func runSplitColorBlockE2E(t *testing.T, pageURL, codec string) {
 	defer cancel()
 
 	h := NewHarness(t, testBinaryPath)
-	serveCmd, err := h.StartServe("--initial-url", pageURL, "--codec", codec)
-	if err != nil {
-		t.Fatalf("StartServe() error = %v", err)
-	}
-	t.Cleanup(func() {
-		h.StopDaemon()
-		_ = serveCmd.Wait()
-	})
-	if err := h.WaitForSocket(ctx, 15*time.Second); err != nil {
-		t.Fatalf("WaitForSocket() error = %v", err)
-	}
+	h.StartServeReady(t, ctx, "--initial-url", pageURL, "--codec", codec)
 
 	viewer, err := h.StartAttach(ctx, pty.Winsize{Rows: 30, Cols: 100, X: 1000, Y: 600}, "--codec", codec)
 	if err != nil {
@@ -246,102 +231,21 @@ func waitForSplitRedBlueKittyFrame(t *testing.T, viewer *PTYProcess) {
 		if !strings.Contains(out, "\x1b[?2026h") || !strings.Contains(out, "\x1b[?2026l") {
 			return fmt.Errorf("missing synchronized output wrapper (captured %d bytes)", len(out))
 		}
-		frames := extractDecodedKittyFrames(out)
+		frames := ExtractInlineKittyFrames(out)
 		if len(frames) == 0 {
 			return fmt.Errorf("no complete Kitty Graphics frames decoded yet (captured %d bytes)", len(out))
 		}
 		for _, f := range frames {
-			if matchesSplitRedBlue(f) {
+			if f.MatchesSplitRedBlue() {
 				return nil
 			}
 		}
 		last := frames[len(frames)-1]
-		left := samplePixel(last, image.Pt(last.width/4, last.height/2))
-		right := samplePixel(last, image.Pt((last.width*3)/4, last.height/2))
+		left := last.SamplePixel(image.Pt(last.Width/4, last.Height/2))
+		right := last.SamplePixel(image.Pt((last.Width*3)/4, last.Height/2))
 		return fmt.Errorf("decoded %dx%d frame did not match red/blue split: left=%v right=%v",
-			last.width, last.height, left, right)
+			last.Width, last.Height, left, right)
 	})
-}
-
-type decodedKittyFrame struct {
-	width  int
-	height int
-	rgba   []byte
-}
-
-func extractDecodedKittyFrames(stream string) []decodedKittyFrame {
-	var frames []decodedKittyFrame
-	rest := stream
-	var w, h int
-	var b64 strings.Builder
-	inFrame := false
-
-	for {
-		_, after, ok := strings.Cut(rest, "\x1b_G")
-		if !ok {
-			break
-		}
-		body, tail, ok := strings.Cut(after, "\x1b\\")
-		if !ok {
-			break
-		}
-		rest = tail
-
-		ctrl, payload, _ := strings.Cut(body, ";")
-		params := make(map[string]string)
-		for kv := range strings.SplitSeq(ctrl, ",") {
-			if k, v, ok := strings.Cut(kv, "="); ok {
-				params[k] = v
-			}
-		}
-		if params["a"] == "T" && params["f"] == "32" && params["t"] == "d" && params["o"] == "z" {
-			w, _ = strconv.Atoi(params["s"])
-			h, _ = strconv.Atoi(params["v"])
-			b64.Reset()
-			inFrame = true
-		}
-		if !inFrame {
-			continue
-		}
-		b64.WriteString(payload)
-		if params["m"] == "0" {
-			inFrame = false
-			rgba, err := inflateBase64Zlib(b64.String())
-			if err == nil && w > 0 && h > 0 && len(rgba) == w*h*4 {
-				frames = append(frames, decodedKittyFrame{width: w, height: h, rgba: rgba})
-			}
-		}
-	}
-	return frames
-}
-
-func inflateBase64Zlib(encoded string) ([]byte, error) {
-	compressed, err := base64.StdEncoding.DecodeString(encoded)
-	if err != nil {
-		return nil, err
-	}
-	zr, err := zlib.NewReader(bytes.NewReader(compressed))
-	if err != nil {
-		return nil, err
-	}
-	defer zr.Close()
-	return io.ReadAll(zr)
-}
-
-func matchesSplitRedBlue(f decodedKittyFrame) bool {
-	left := samplePixel(f, image.Pt(f.width/4, f.height/2))
-	right := samplePixel(f, image.Pt((f.width*3)/4, f.height/2))
-	leftRed := left.R > 170 && left.G < 80 && left.B < 80
-	rightBlue := right.R < 80 && right.G < 110 && right.B > 170
-	return leftRed && rightBlue
-}
-
-func samplePixel(f decodedKittyFrame, pt image.Point) color.RGBA {
-	idx := (pt.Y*f.width + pt.X) * 4
-	if idx < 0 || idx+3 >= len(f.rgba) {
-		return color.RGBA{}
-	}
-	return color.RGBA{R: f.rgba[idx], G: f.rgba[idx+1], B: f.rgba[idx+2], A: f.rgba[idx+3]}
 }
 
 type connectPipes struct {
@@ -356,6 +260,10 @@ func (p *connectPipes) Read(b []byte) (int, error) {
 
 func (p *connectPipes) Write(b []byte) (int, error) {
 	return p.stdin.Write(b)
+}
+
+func (p *connectPipes) Close() error {
+	return nil
 }
 
 func startConnectPipes(t *testing.T, h *Harness) *connectPipes {
@@ -414,7 +322,7 @@ func verifyDaemonAcceptsSession(t *testing.T, sockPath string) {
 		t.Fatalf("reconnect codec = %q, want h264", hello.Codec)
 	}
 
-	sess := transport.NewStreamSession(conn, conn, conn)
+	sess := transport.NewStreamSession(conn)
 	defer sess.Close()
 
 	msg, err := sess.RecvControl(ctx)

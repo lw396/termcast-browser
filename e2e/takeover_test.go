@@ -20,7 +20,7 @@ func TestE2EAgentSpaceMonitoringScalingClickAndTakeoverOverPTY(t *testing.T) {
 	site := NewTakeoverTestSite(t)
 	cdpAddr := ReserveLocalAddr(t)
 	h := NewHarness(t, testBinaryPath)
-	startHarnessServe(t, ctx, h, "--cdp-addr", cdpAddr, "--initial-url", site.BaseURL+"/user", "--codec", "vp8")
+	h.StartServeReady(t, ctx, "--cdp-addr", cdpAddr, "--initial-url", site.BaseURL+"/user", "--codec", "vp8")
 
 	agentCDP, agentSess := openE2EAgentPage1200x600(t, cdpAddr, site)
 	viewer, err := h.StartAttach(ctx, pty.Winsize{Cols: 80, Rows: 24, X: 800, Y: 480}, "--codec", "vp8")
@@ -124,7 +124,7 @@ func TestE2EAgentSpaceTakeoverWithAgentBrowser(t *testing.T) {
 	site := NewTakeoverTestSite(t)
 	cdpAddr := ReserveLocalAddr(t)
 	h := NewHarness(t, testBinaryPath)
-	startHarnessServe(t, ctx, h, "--cdp-addr", cdpAddr, "--initial-url", site.BaseURL+"/user", "--codec", "vp8")
+	h.StartServeReady(t, ctx, "--cdp-addr", cdpAddr, "--initial-url", site.BaseURL+"/user", "--codec", "vp8")
 
 	runAB := newAgentBrowserRunner(t, ctx, agentBrowserTarget{binary: agentBin, cdpURL: "http://" + cdpAddr})
 	mustRunAB(t, runAB, "open", site.BaseURL+"/ab-app")
@@ -173,22 +173,22 @@ func verifyAgentBrowserPausedAndResumed(t *testing.T, viewer *PTYProcess, runAB 
 func waitForLetterboxedKittyFrame(t *testing.T, viewer *PTYProcess, want image.Point) {
 	t.Helper()
 	waitForCondition(t, 12*time.Second, func() error {
-		frames := extractDecodedKittyFrames(viewer.Output())
+		frames := ExtractInlineKittyFrames(viewer.Output())
 		if len(frames) == 0 {
 			return fmt.Errorf("no Kitty frames decoded yet")
 		}
 		last := frames[len(frames)-1]
-		if last.width != want.X || last.height != want.Y {
-			return fmt.Errorf("latest frame size = %dx%d, want %dx%d", last.width, last.height, want.X, want.Y)
+		if last.Width != want.X || last.Height != want.Y {
+			return fmt.Errorf("latest frame size = %dx%d, want %dx%d", last.Width, last.Height, want.X, want.Y)
 		}
-		top := samplePixel(last, image.Pt(last.width/2, 10))
-		mid := samplePixel(last, image.Pt(last.width/2, last.height/2))
-		bot := samplePixel(last, image.Pt(last.width/2, last.height-10))
+		top := last.SamplePixel(image.Pt(last.Width/2, 10))
+		mid := last.SamplePixel(image.Pt(last.Width/2, last.Height/2))
+		bot := last.SamplePixel(image.Pt(last.Width/2, last.Height-10))
 		topBlack := top.R < 20 && top.G < 20 && top.B < 20
 		botBlack := bot.R < 20 && bot.G < 20 && bot.B < 20
 		if topBlack && botBlack && isBluePixel(mid) {
 			return nil
 		}
-		return fmt.Errorf("latest %dx%d frame top=%v mid=%v bot=%v not letterboxed blue", last.width, last.height, top, mid, bot)
+		return fmt.Errorf("latest %dx%d frame top=%v mid=%v bot=%v not letterboxed blue", last.Width, last.Height, top, mid, bot)
 	})
 }

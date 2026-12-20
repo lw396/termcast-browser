@@ -1,21 +1,25 @@
 package protocol
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
-func TestControlMessageRoundTrip(t *testing.T) {
+func TestControlMessageJSONWireKeys(t *testing.T) {
 	orig := ControlMessage{
 		Type: MessageTypeWorkspaceState,
 		WorkspaceState: &WorkspaceState{
 			FocusedPageID: "page-1",
 			Pages: []PageSummary{
 				{
-					PageID: "page-1",
-					Space:  "user",
-					Kind:   WorkspaceUser,
-					Title:  "Example",
-					URL:    "https://example.com",
-					Width:  1280,
-					Height: 800,
+					PageID:      "page-1",
+					Space:       UserSpace,
+					Kind:        WorkspaceUser,
+					Title:       "Example",
+					URL:         "https://example.com",
+					AgentPaused: false,
+					Width:       1280,
+					Height:      800,
 				},
 			},
 		},
@@ -25,19 +29,75 @@ func TestControlMessageRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Marshal() error = %v", err)
 	}
+	wire := string(raw)
+	for _, want := range []string{`"type":"workspace_state"`, `"focused_page_id":"page-1"`, `"page_id":"page-1"`} {
+		if !strings.Contains(wire, want) {
+			t.Fatalf("wire JSON %s missing %s", wire, want)
+		}
+	}
+	if strings.Contains(wire, `"agent_paused"`) {
+		t.Fatalf("omitzero bool agent_paused=false should be omitted in %s", wire)
+	}
 
 	got, err := UnmarshalControlMessage(raw)
 	if err != nil {
 		t.Fatalf("UnmarshalControlMessage() error = %v", err)
 	}
+	if got.WorkspaceState == nil || len(got.WorkspaceState.Pages) != 1 || got.WorkspaceState.Pages[0] != orig.WorkspaceState.Pages[0] {
+		t.Fatalf("round-trip mismatch: got %+v, want %+v", got.WorkspaceState, orig.WorkspaceState)
+	}
+}
 
-	if got.Type != orig.Type {
-		t.Fatalf("Type = %q, want %q", got.Type, orig.Type)
+func TestWorkspaceStateQueries(t *testing.T) {
+	state := WorkspaceState{
+		FocusedPageID: "a1",
+		Pages: []PageSummary{
+			{PageID: "u1", Kind: WorkspaceUser, Title: "User"},
+			{PageID: "a1", Kind: WorkspaceAgent, Title: "Default Agent", AgentPaused: true},
+			{PageID: "a2", Space: "research", Kind: WorkspaceAgent, Title: "Research", AgentPaused: false},
+		},
 	}
-	if got.WorkspaceState == nil || got.WorkspaceState.FocusedPageID != "page-1" {
-		t.Fatalf("WorkspaceState = %+v, want FocusedPageID=page-1", got.WorkspaceState)
+
+	if got := state.Pages[0].EffectiveSpace(); got != UserSpace {
+		t.Fatalf("user EffectiveSpace() = %q, want %q", got, UserSpace)
 	}
-	if len(got.WorkspaceState.Pages) != 1 || got.WorkspaceState.Pages[0] != orig.WorkspaceState.Pages[0] {
-		t.Fatalf("Pages = %+v, want %+v", got.WorkspaceState.Pages, orig.WorkspaceState.Pages)
+	if got := state.Pages[1].EffectiveSpace(); got != DefaultAgentSpace {
+		t.Fatalf("empty agent EffectiveSpace() = %q, want %q", got, DefaultAgentSpace)
+	}
+	if got := state.Pages[2].EffectiveSpace(); got != "research" {
+		t.Fatalf("named agent EffectiveSpace() = %q, want research", got)
+	}
+
+	focused, ok := state.FocusedPage()
+	if !ok || focused.PageID != "a1" {
+		t.Fatalf("FocusedPage() = (%+v, %v), want a1", focused, ok)
+	}
+	if _, ok := (WorkspaceState{}).FocusedPage(); ok {
+		t.Fatal("empty WorkspaceState.FocusedPage() = true, want false")
+	}
+
+	if got := state.AdjacentPageID(1); got != "a2" {
+		t.Fatalf("AdjacentPageID(+1) = %q, want a2", got)
+	}
+	if got := state.AdjacentPageID(-1); got != "u1" {
+		t.Fatalf("AdjacentPageID(-1) = %q, want u1", got)
+	}
+	if got := state.AdjacentPageID(2); got != "u1" {
+		t.Fatalf("AdjacentPageID(+2 wrap) = %q, want u1", got)
+	}
+	if got := (WorkspaceState{Pages: state.Pages[:1], FocusedPageID: "u1"}).AdjacentPageID(1); got != "" {
+		t.Fatalf("single-page AdjacentPageID(1) = %q, want empty", got)
+	}
+
+	if !state.IsSpacePaused("") || !state.IsSpacePaused(DefaultAgentSpace) {
+		t.Fatal("IsSpacePaused(default) = false, want true when empty Space page is paused")
+	}
+	if state.IsSpacePaused("research") || state.IsSpacePaused(UserSpace) {
+		t.Fatal("IsSpacePaused(unpaused/user) = true, want false")
+	}
+
+	agents := state.AgentPages()
+	if len(agents) != 2 || agents[0].PageID != "a1" || agents[1].PageID != "a2" {
+		t.Fatalf("AgentPages() = %+v, want [a1 a2]", agents)
 	}
 }

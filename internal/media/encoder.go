@@ -26,6 +26,8 @@ const (
 	maxStderrCaptureSize = 4096
 )
 
+var errEncoderClosed = errors.New("media: encoder closed")
+
 type EncoderConfig struct {
 	Codec       Codec
 	Width       int
@@ -37,7 +39,6 @@ type EncoderConfig struct {
 
 type Encoder interface {
 	Encode(frame *Frame) (*EncodedPacket, error)
-	Reconfigure(width, height int) error
 	Close() error
 }
 
@@ -49,16 +50,15 @@ type ffmpegProc struct {
 	stderr *limitedBuffer
 }
 
-func (p *ffmpegProc) stop() error {
+func (p *ffmpegProc) stop() {
 	if p == nil {
-		return nil
+		return
 	}
 	_ = p.stdin.Close()
 	if p.cmd.Process != nil {
 		_ = p.cmd.Process.Kill()
 	}
 	_ = p.cmd.Wait()
-	return nil
 }
 
 func (p *ffmpegProc) wrapError(op string, err error) error {
@@ -104,7 +104,7 @@ type FFmpegEncoder struct {
 }
 
 func NewFFmpegEncoder(cfg EncoderConfig) (*FFmpegEncoder, error) {
-	cfg.Codec = cmp.Or(cfg.Codec, CodecH264)
+	cfg.Codec = cmp.Or(cfg.Codec, DefaultCodec)
 	spec, err := lookupCodecSpec(cfg.Codec)
 	if err != nil {
 		return nil, err
@@ -140,7 +140,7 @@ func (e *FFmpegEncoder) Encode(frame *Frame) (*EncodedPacket, error) {
 	defer e.mu.Unlock()
 
 	if e.closed {
-		return nil, errors.New("media: encoder closed")
+		return nil, errEncoderClosed
 	}
 
 	wantW, wantH := normalizeEvenDims(frame.Width, frame.Height)
@@ -170,21 +170,6 @@ func (e *FFmpegEncoder) Encode(frame *Frame) (*EncodedPacket, error) {
 	}, nil
 }
 
-func (e *FFmpegEncoder) Reconfigure(width, height int) error {
-	if width <= 0 || height <= 0 {
-		return fmt.Errorf("media: invalid dimensions %dx%d", width, height)
-	}
-
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
-	if e.closed {
-		return errors.New("media: encoder closed")
-	}
-	w, h := normalizeEvenDims(width, height)
-	return e.startLocked(w, h)
-}
-
 func (e *FFmpegEncoder) Close() error {
 	e.mu.Lock()
 	if e.closed {
@@ -196,12 +181,13 @@ func (e *FFmpegEncoder) Close() error {
 	e.proc = nil
 	e.mu.Unlock()
 
-	return proc.stop()
+	proc.stop()
+	return nil
 }
 
 func (e *FFmpegEncoder) startLocked(width, height int) error {
 	if e.proc != nil {
-		_ = e.proc.stop()
+		e.proc.stop()
 		e.proc = nil
 	}
 

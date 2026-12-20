@@ -1,6 +1,7 @@
 package term_test
 
 import (
+	"bytes"
 	"errors"
 	"testing"
 
@@ -31,7 +32,7 @@ func TestInputParserSGRMouseEvents(t *testing.T) {
 	for _, tc := range sgrMouseCases {
 		t.Run(tc.name, func(t *testing.T) {
 			p := term.NewInputParser()
-			msgs, err := p.Feed([]byte(tc.raw))
+			msgs, err := feedControlMessages(p, []byte(tc.raw))
 			if err != nil {
 				t.Fatalf("Feed() error = %v", err)
 			}
@@ -49,7 +50,7 @@ func TestInputParserSGRMouseScalesCellsToPixelsUsingWinSize(t *testing.T) {
 	p := term.NewInputParser()
 	p.SetWinSize(term.WinSize{Cols: 100, Rows: 30, WidthPx: 1000, HeightPx: 600})
 
-	msgs, err := p.Feed([]byte("\x1b[<0;15;8M"))
+	msgs, err := feedControlMessages(p, []byte("\x1b[<0;15;8M"))
 	if err != nil {
 		t.Fatalf("Feed() error = %v", err)
 	}
@@ -66,7 +67,7 @@ func TestInputParserSGRMouseUsesFallbackCellSizeWhenPixelSizeOmitted(t *testing.
 	p.SetWinSize(term.WinSize{Cols: 80, Rows: 24})
 	p.SetTopBarRows(term.TopBarRows)
 
-	msgs, err := p.Feed([]byte("\x1b[<0;15;5M"))
+	msgs, err := feedControlMessages(p, []byte("\x1b[<0;15;5M"))
 	if err != nil {
 		t.Fatalf("Feed() error = %v", err)
 	}
@@ -99,7 +100,7 @@ func TestInputParserKittyKeyboardProtocol(t *testing.T) {
 	for _, tc := range kittyKeyCases {
 		t.Run(tc.name, func(t *testing.T) {
 			p := term.NewInputParser()
-			msgs, err := p.Feed([]byte(tc.raw))
+			msgs, err := feedControlMessages(p, []byte(tc.raw))
 			if err != nil {
 				t.Fatalf("Feed() error = %v", err)
 			}
@@ -116,7 +117,7 @@ func TestInputParserKittyKeyboardProtocol(t *testing.T) {
 func TestInputParserLegacyKeysAndUTF8Text(t *testing.T) {
 	p := term.NewInputParser()
 
-	msgs, err := p.Feed([]byte{0x03})
+	msgs, err := feedControlMessages(p, []byte{0x03})
 	if err != nil {
 		t.Fatalf("Feed(Ctrl+C) error = %v", err)
 	}
@@ -125,7 +126,7 @@ func TestInputParserLegacyKeysAndUTF8Text(t *testing.T) {
 		t.Fatalf("Ctrl+C msgs = %+v, want %+v", msgs, wantCtrlC)
 	}
 
-	msgs, err = p.Feed([]byte{0x1b})
+	msgs, err = feedControlMessages(p, []byte{0x1b})
 	if err != nil {
 		t.Fatalf("Feed(Esc) error = %v", err)
 	}
@@ -134,7 +135,7 @@ func TestInputParserLegacyKeysAndUTF8Text(t *testing.T) {
 		t.Fatalf("Esc msgs = %+v, want %+v", msgs, wantEsc)
 	}
 
-	msgs, err = p.Feed([]byte("hi你"))
+	msgs, err = feedControlMessages(p, []byte("hi你"))
 	if err != nil {
 		t.Fatalf("Feed(utf8) error = %v", err)
 	}
@@ -163,7 +164,7 @@ func TestInputParserInterceptsCtrlBackslashWithoutLeaking(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			p := term.NewInputParser()
-			msgs, err := p.Feed(append([]byte("\x1b[97u"), tc.raw...))
+			msgs, err := feedControlMessages(p, append([]byte("\x1b[97u"), tc.raw...))
 			if !errors.Is(err, term.ErrExitRequested) {
 				t.Fatalf("Feed() err = %v, want ErrExitRequested", err)
 			}
@@ -175,7 +176,7 @@ func TestInputParserInterceptsCtrlBackslashWithoutLeaking(t *testing.T) {
 
 	for _, raw := range []string{"\x1b[92;5:3u", "\x1b[113;5:3u"} {
 		p := term.NewInputParser()
-		msgs, err := p.Feed([]byte(raw))
+		msgs, err := feedControlMessages(p, []byte(raw))
 		if err != nil {
 			t.Fatalf("exit chord key release %q err = %v, want nil", raw, err)
 		}
@@ -185,7 +186,7 @@ func TestInputParserInterceptsCtrlBackslashWithoutLeaking(t *testing.T) {
 	}
 
 	p := term.NewInputParser()
-	msgs, err := p.Feed([]byte("\x1b[113;6u"))
+	msgs, err := feedControlMessages(p, []byte("\x1b[113;6u"))
 	if err != nil {
 		t.Fatalf("Ctrl+Shift+Q err = %v, want nil", err)
 	}
@@ -197,7 +198,7 @@ func TestInputParserInterceptsCtrlBackslashWithoutLeaking(t *testing.T) {
 func TestInputParserBuffersSplitSequencesAndIgnoresKittyReplies(t *testing.T) {
 	p := term.NewInputParser()
 
-	msgs, err := p.Feed([]byte("\x1b_Gi=1;OK\x1b\\\x1b[<0;1"))
+	msgs, err := feedControlMessages(p, []byte("\x1b_Gi=1;OK\x1b\\\x1b[<0;1"))
 	if err != nil {
 		t.Fatalf("first Feed() error = %v", err)
 	}
@@ -205,7 +206,7 @@ func TestInputParserBuffersSplitSequencesAndIgnoresKittyReplies(t *testing.T) {
 		t.Fatalf("first Feed() emitted %+v, want 0", msgs)
 	}
 
-	msgs, err = p.Feed([]byte("0;20M\x1b[97;"))
+	msgs, err = feedControlMessages(p, []byte("0;20M\x1b[97;"))
 	if err != nil {
 		t.Fatalf("second Feed() error = %v", err)
 	}
@@ -213,7 +214,7 @@ func TestInputParserBuffersSplitSequencesAndIgnoresKittyReplies(t *testing.T) {
 		t.Fatalf("second Feed() msgs = %+v, want mouse (10,20)", msgs)
 	}
 
-	msgs, err = p.Feed([]byte("5u"))
+	msgs, err = feedControlMessages(p, []byte("5u"))
 	if err != nil {
 		t.Fatalf("third Feed() error = %v", err)
 	}
@@ -318,4 +319,39 @@ func TestInputParserBracketedPasteSplitChunks(t *testing.T) {
 	if len(events) != 1 || events[0].Kind != term.InputEventPaste || events[0].Paste != "https://example.com/中文" {
 		t.Fatalf("events = %+v, want paste https://example.com/中文", events)
 	}
+}
+
+func TestInputParserPlainBacktabAndUnterminatedStringSeqCap(t *testing.T) {
+	p := term.NewInputParser()
+	events, err := p.FeedEvents([]byte("\x1b[Z"))
+	if err != nil {
+		t.Fatalf("FeedEvents(CSI Z) error = %v", err)
+	}
+	if len(events) != 1 || events[0].Control == nil || events[0].Control.Key == nil {
+		t.Fatalf("CSI Z events = %+v, want single key event", events)
+	}
+	k := events[0].Control.Key
+	if k.Key != "Tab" || k.Modifiers != protocol.ModShift {
+		t.Fatalf("CSI Z key = %+v, want Shift+Tab", k)
+	}
+
+	overflow := append([]byte("\x1b_G"), bytes.Repeat([]byte("a"), 5000)...)
+	if _, err := p.FeedEvents(overflow); err != nil {
+		t.Fatalf("FeedEvents(overflow APC) error = %v", err)
+	}
+	after, err := p.FeedEvents([]byte("x"))
+	if err != nil || len(after) != 1 || after[0].Control == nil || after[0].Control.Key.Key != "x" {
+		t.Fatalf("parser wedged after unterminated APC: events=%+v err=%v", after, err)
+	}
+}
+
+func feedControlMessages(p *term.InputParser, data []byte) ([]protocol.ControlMessage, error) {
+	events, err := p.FeedEvents(data)
+	var msgs []protocol.ControlMessage
+	for _, ev := range events {
+		if ev.Control != nil {
+			msgs = append(msgs, *ev.Control)
+		}
+	}
+	return msgs, err
 }

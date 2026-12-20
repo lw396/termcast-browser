@@ -74,14 +74,13 @@ func TestProxyBlocksFocusPreemptionAndUnauthorizedPageWS(t *testing.T) {
 
 	proxy := startTestProxy(t, upstream.addr())
 	proxy.RegisterUserPage("user-tab-1")
-	proxy.SetFocusedPage("user-tab-1")
 
 	connA := dialRawCDP(t, fmt.Sprintf("ws://%s/spaces/a/devtools/browser/fake-browser-id", proxy.Addr()))
 	idA := mustCreateTargetID(t, connA, "https://a.example")
 
 	assertFocusMethodsIntercepted(t, connA, idA)
 	assertHTTPActivateIntercepted(t, "http://"+proxy.Addr(), idA)
-	assertUpstreamNoFocusLeak(t, upstream, proxy)
+	assertUpstreamNoFocusLeak(t, upstream)
 	assertPageWSACL(t, proxy.Addr(), idA)
 }
 
@@ -212,7 +211,7 @@ func assertHTTPActivateIntercepted(t *testing.T, base, ownTargetID string) {
 	}
 }
 
-func assertUpstreamNoFocusLeak(t *testing.T, upstream *fakeUpstreamCDP, proxy *chrome.Proxy) {
+func assertUpstreamNoFocusLeak(t *testing.T, upstream *fakeUpstreamCDP) {
 	t.Helper()
 	upstream.mu.Lock()
 	activated := append([]string(nil), upstream.activatedIDs...)
@@ -220,9 +219,6 @@ func assertUpstreamNoFocusLeak(t *testing.T, upstream *fakeUpstreamCDP, proxy *c
 	upstream.mu.Unlock()
 	if len(activated) != 0 || len(brought) != 0 {
 		t.Fatalf("focus methods leaked upstream: activated=%v broughtToFront=%v", activated, brought)
-	}
-	if got := proxy.WorkspaceState().FocusedPageID; got != "user-tab-1" {
-		t.Fatalf("FocusedPageID = %q, want user-tab-1", got)
 	}
 }
 

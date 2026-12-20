@@ -20,7 +20,7 @@ func TestE2EInteractionResizeAndSafeExitOverPTY(t *testing.T) {
 
 	page := NewInteractionPage(t)
 	h := NewHarness(t, testBinaryPath)
-	startHarnessServe(t, ctx, h, "--initial-url", page.URL, "--codec", "vp8")
+	h.StartServeReady(t, ctx, "--initial-url", page.URL, "--codec", "vp8")
 	daemonPID := waitForDaemonPID(t, h)
 
 	viewer, err := h.StartAttach(ctx, pty.Winsize{Cols: 80, Rows: 24, X: 800, Y: 480}, "--codec", "vp8")
@@ -56,21 +56,6 @@ type safeExitCheck struct {
 	viewer    *PTYProcess
 	page      *InteractionPage
 	daemonPID int
-}
-
-func startHarnessServe(t *testing.T, ctx context.Context, h *Harness, args ...string) {
-	t.Helper()
-	serveCmd, err := h.StartServe(args...)
-	if err != nil {
-		t.Fatalf("StartServe() error = %v", err)
-	}
-	t.Cleanup(func() {
-		h.StopDaemon()
-		_ = serveCmd.Wait()
-	})
-	if err := h.WaitForSocket(ctx, 15*time.Second); err != nil {
-		t.Fatalf("WaitForSocket() error = %v", err)
-	}
 }
 
 func verifyCtrlBackslashExitAndDaemonSurvival(t *testing.T, ctx context.Context, chk safeExitCheck) {
@@ -159,9 +144,9 @@ func waitForRawMode(t *testing.T, viewer *PTYProcess) {
 func waitForKittyDimensions(t *testing.T, viewer *PTYProcess, want image.Point) {
 	t.Helper()
 	waitForCondition(t, 10*time.Second, func() error {
-		frames := extractDecodedKittyFrames(viewer.Output())
+		frames := ExtractInlineKittyFrames(viewer.Output())
 		for _, f := range frames {
-			if f.width == want.X && f.height == want.Y {
+			if f.Width == want.X && f.Height == want.Y {
 				return nil
 			}
 		}

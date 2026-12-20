@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -17,36 +18,66 @@ type PixelFormat string
 
 const (
 	PixelFormatRGBA PixelFormat = "rgba"
-	PixelFormatBGRA PixelFormat = "bgra"
-	PixelFormatI420 PixelFormat = "i420"
 )
 
 type Codec string
 
 const (
-	CodecH264 Codec = "h264"
-	CodecVP8  Codec = "vp8"
+	CodecH264    Codec = "h264"
+	CodecVP8     Codec = "vp8"
+	DefaultCodec Codec = CodecH264
 )
 
 var ErrAwaitingKeyFrame = errors.New("media: awaiting stream header keyframe")
 
 type codecSpec struct {
-	codec       Codec
 	container   string
 	streamMagic []byte
 }
 
+var codecOrder = []Codec{CodecH264, CodecVP8}
+
 var supportedCodecs = map[Codec]codecSpec{
 	CodecH264: {
-		codec:       CodecH264,
 		container:   "flv",
 		streamMagic: []byte{'F', 'L', 'V', 0x01},
 	},
 	CodecVP8: {
-		codec:       CodecVP8,
 		container:   "ivf",
 		streamMagic: []byte{'D', 'K', 'I', 'F'},
 	},
+}
+
+func IsSupportedCodec(codec Codec) bool {
+	_, ok := supportedCodecs[codec]
+	return ok
+}
+
+func PreferredCodecs(primary Codec) []string {
+	primary = cmp.Or(primary, DefaultCodec)
+	out := make([]string, 0, len(codecOrder))
+	if IsSupportedCodec(primary) {
+		out = append(out, string(primary))
+	}
+	for _, c := range codecOrder {
+		if c != primary {
+			out = append(out, string(c))
+		}
+	}
+	return out
+}
+
+func NegotiateCodec(requested []string, fallback Codec) Codec {
+	for _, name := range requested {
+		c := Codec(name)
+		if IsSupportedCodec(c) {
+			return c
+		}
+	}
+	if IsSupportedCodec(fallback) {
+		return fallback
+	}
+	return DefaultCodec
 }
 
 func lookupCodecSpec(codec Codec) (codecSpec, error) {
@@ -197,7 +228,7 @@ func findFFmpegInPlaywright(dirs []string) string {
 	slices.SortFunc(matches, func(a, b pwFFmpegDir) int {
 		return cmp.Compare(b.rev, a.rev)
 	})
-	names := []string{"ffmpeg-linux", "ffmpeg-linux-arm64", "ffmpeg-mac", "ffmpeg-mac-arm64", "ffmpeg"}
+	names := playwrightFFmpegCandidates(runtime.GOOS, runtime.GOARCH)
 	for _, m := range matches {
 		for _, name := range names {
 			candidate := filepath.Join(m.path, name)
@@ -207,6 +238,36 @@ func findFFmpegInPlaywright(dirs []string) string {
 		}
 	}
 	return ""
+}
+
+func playwrightFFmpegCandidates(goos, goarch string) []string {
+	var preferred string
+	switch goos {
+	case "linux":
+		if goarch == "arm64" {
+			preferred = "ffmpeg-linux-arm64"
+		} else {
+			preferred = "ffmpeg-linux"
+		}
+	case "darwin":
+		if goarch == "arm64" {
+			preferred = "ffmpeg-mac-arm64"
+		} else {
+			preferred = "ffmpeg-mac"
+		}
+	}
+	all := []string{"ffmpeg-linux", "ffmpeg-linux-arm64", "ffmpeg-mac", "ffmpeg-mac-arm64", "ffmpeg"}
+	if preferred == "" {
+		return all
+	}
+	out := make([]string, 0, len(all))
+	out = append(out, preferred)
+	for _, name := range all {
+		if name != preferred {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 func isExecutable(path string) bool {

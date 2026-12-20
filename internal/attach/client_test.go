@@ -370,6 +370,12 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
+func (b *syncBuffer) Len() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Len()
+}
+
 func waitForMatchingKittyBlueFrame(t *testing.T, out *syncBuffer) {
 	t.Helper()
 	deadline := time.Now().Add(15 * time.Second)
@@ -599,14 +605,42 @@ func assertClientPreempted(t *testing.T, ctx context.Context, client *attach.Cli
 	}
 }
 
-func buildTermcastBinary(t *testing.T, ctx context.Context, dir string) string {
-	t.Helper()
-	binPath := filepath.Join(dir, "termcast-browser")
-	cmd := exec.CommandContext(ctx, "go", "build", "-o", binPath, "../..")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("go build failed: %v\n%s", err, out)
+var (
+	sharedBinOnce sync.Once
+	sharedBinDir  string
+	sharedBinPath string
+	sharedBinErr  error
+)
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if sharedBinDir != "" {
+		_ = os.RemoveAll(sharedBinDir)
 	}
-	return binPath
+	os.Exit(code)
+}
+
+func buildTermcastBinary(t *testing.T, ctx context.Context, _ string) string {
+	t.Helper()
+	sharedBinOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "termcast-attach-test-*")
+		if err != nil {
+			sharedBinErr = err
+			return
+		}
+		sharedBinDir = dir
+		binPath := filepath.Join(dir, "termcast-browser")
+		cmd := exec.CommandContext(ctx, "go", "build", "-o", binPath, "../..")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			sharedBinErr = fmt.Errorf("go build failed: %w\n%s", err, out)
+			return
+		}
+		sharedBinPath = binPath
+	})
+	if sharedBinErr != nil {
+		t.Fatalf("%v", sharedBinErr)
+	}
+	return sharedBinPath
 }
 
 func writeLocalSSHHelper(t *testing.T, dir string) string {
@@ -621,7 +655,7 @@ while [ "$#" -gt 0 ]; do
 	fi
 	shift
 done
-exec "$@"
+exec /bin/sh -c "exec $*"
 `
 	if err := os.WriteFile(helperPath, []byte(script), 0o755); err != nil {
 		t.Fatalf("WriteFile(local-ssh.sh) error = %v", err)
@@ -1056,24 +1090,38 @@ func exerciseTopBarNavAndTabs(t *testing.T, rc runningAttachClient, baseURL stri
 	waitForKittyCenterColor(t, rc.out, isGreenRGB)
 }
 
+type outputExpect struct {
+	out    *syncBuffer
+	offset int
+	wants  []string
+}
+
 func waitForOutputContains(t *testing.T, out *syncBuffer, wants ...string) {
+	t.Helper()
+	waitForOutputAfter(t, outputExpect{out: out, wants: wants})
+}
+
+func waitForOutputAfter(t *testing.T, exp outputExpect) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		s := out.String()
-		all := true
-		for _, w := range wants {
-			if !strings.Contains(s, w) {
-				all = false
-				break
+		s := exp.out.String()
+		if exp.offset <= len(s) {
+			tail := s[exp.offset:]
+			all := true
+			for _, w := range exp.wants {
+				if !strings.Contains(tail, w) {
+					all = false
+					break
+				}
 			}
-		}
-		if all {
-			return
+			if all {
+				return
+			}
 		}
 		time.Sleep(30 * time.Millisecond)
 	}
-	t.Fatalf("timed out waiting for output to contain %v", wants)
+	t.Fatalf("timed out waiting for output after offset %d to contain %v", exp.offset, exp.wants)
 }
 
 func waitForKittyCenterColor(t *testing.T, out *syncBuffer, match func(r, g, b byte) bool) {
@@ -1152,8 +1200,12 @@ func assertAgentLetterboxAndPillarboxClicks(t *testing.T, rc runningAttachClient
 	_, _ = io.WriteString(rc.inW, "\x1b[<0;30;3M\x1b[<0;47;6M\x1b[<0;47;6m")
 	assertNextMouseDownNear(t, gotMouse, image.Pt(930, 80))
 	select {
-	case <-gotMouse:
+	case up := <-gotMouse:
+		if up.Action != protocol.MouseUp {
+			t.Fatalf("expected MouseUp after MouseDown, got %+v", up)
+		}
 	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Agent Space MouseUp")
 	}
 
 	rc.winSrc.push(term.WinSize{Cols: 100, Rows: 17, WidthPx: 1000, HeightPx: 340})
@@ -1179,16 +1231,19 @@ func assertNextMouseDownNear(t *testing.T, gotMouse <-chan protocol.MouseEvent, 
 
 func assertAgentTakeoverToggleAndResume(t *testing.T, rc runningAttachClient, gotTakeover <-chan protocol.TakeoverEvent) {
 	t.Helper()
+	beforeResize := rc.out.Len()
 	rc.winSrc.push(term.WinSize{Cols: 60, Rows: 20, WidthPx: 600, HeightPx: 400})
-	waitForOutputContains(t, rc.out, "● LIVE")
+	waitForOutputAfter(t, outputExpect{out: rc.out, offset: beforeResize, wants: []string{"● LIVE"}})
 
+	beforePause := rc.out.Len()
 	_, _ = io.WriteString(rc.inW, "\x1b[112;6u")
 	assertNextTakeover(t, gotTakeover, true)
-	waitForOutputContains(t, rc.out, "‖ PAUSED")
+	waitForOutputAfter(t, outputExpect{out: rc.out, offset: beforePause, wants: []string{"‖ PAUSED"}})
 
+	beforeResume := rc.out.Len()
 	_, _ = io.WriteString(rc.inW, "\x1b[<0;55;2M\x1b[<0;55;2m")
 	assertNextTakeover(t, gotTakeover, false)
-	waitForOutputContains(t, rc.out, "● LIVE")
+	waitForOutputAfter(t, outputExpect{out: rc.out, offset: beforeResume, wants: []string{"● LIVE"}})
 }
 
 func assertNextTakeover(t *testing.T, ch <-chan protocol.TakeoverEvent, wantPaused bool) {
@@ -1428,7 +1483,8 @@ func TestClientCtrlCShowsQuitToastAndCtrlQExitsCleanly(t *testing.T) {
 	dCtx, dCancel := context.WithCancel(ctx)
 	dDone := make(chan error, 1)
 	go func() { dDone <- daemon.Run(dCtx) }()
-	t.Cleanup(func() { dCancel(); <-dDone })
+	stopDaemon := sync.OnceFunc(func() { dCancel(); <-dDone })
+	t.Cleanup(stopDaemon)
 	<-daemon.Ready()
 
 	inR, inW := io.Pipe()
@@ -1478,6 +1534,8 @@ func TestClientCtrlCShowsQuitToastAndCtrlQExitsCleanly(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for client.Run() to exit on Ctrl+Q")
 	}
+
+	stopDaemon()
 
 	select {
 	case leaked := <-keyCh:

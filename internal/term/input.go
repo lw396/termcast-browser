@@ -13,11 +13,9 @@ import (
 )
 
 const (
-	DefaultCellWidthPx  = 10
-	DefaultCellHeightPx = 20
-
 	wheelScrollDelta = 120
 	pasteEndSeq      = "\x1b[201~"
+	maxStringSeqLen  = 4096
 )
 
 var ErrExitRequested = errors.New("term: exit requested")
@@ -44,13 +42,10 @@ const (
 )
 
 type MouseCellEvent struct {
-	Col       int
-	Row       int
-	Action    protocol.MouseAction
-	Button    protocol.MouseButton
-	DeltaX    float64
-	DeltaY    float64
-	Modifiers protocol.Modifiers
+	Col    int
+	Row    int
+	Action protocol.MouseAction
+	Button protocol.MouseButton
 }
 
 type InputEvent struct {
@@ -100,17 +95,6 @@ func (p *InputParser) SetCanvasTransform(tr CanvasTransform) {
 	p.mu.Unlock()
 }
 
-func (p *InputParser) Feed(data []byte) ([]protocol.ControlMessage, error) {
-	events, err := p.FeedEvents(data)
-	var msgs []protocol.ControlMessage
-	for _, ev := range events {
-		if ev.Control != nil {
-			msgs = append(msgs, *ev.Control)
-		}
-	}
-	return msgs, err
-}
-
 func (p *InputParser) FeedEvents(data []byte) ([]InputEvent, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -119,7 +103,12 @@ func (p *InputParser) FeedEvents(data []byte) ([]InputEvent, error) {
 	var events []InputEvent
 
 	for len(p.buf) > 0 {
-		res := p.parseStep()
+		var res parseResult
+		if p.inPaste {
+			res = p.consumePaste(p.buf)
+		} else {
+			res = p.parseNext(p.buf)
+		}
 		if res.needMore {
 			break
 		}
@@ -138,13 +127,6 @@ func (p *InputParser) FeedEvents(data []byte) ([]InputEvent, error) {
 		p.buf = bytes.Clone(p.buf)
 	}
 	return events, nil
-}
-
-func (p *InputParser) parseStep() parseResult {
-	if p.inPaste {
-		return p.consumePaste(p.buf)
-	}
-	return p.parseNext(p.buf)
 }
 
 func (p *InputParser) consumePaste(buf []byte) parseResult {
@@ -266,13 +248,10 @@ func (p *InputParser) parseSGRMouse(consumed int, body string, final byte) parse
 			event: &InputEvent{
 				Kind: InputEventTopBarMouse,
 				Mouse: &MouseCellEvent{
-					Col:       px,
-					Row:       py,
-					Action:    raw.Action,
-					Button:    raw.Button,
-					DeltaX:    raw.DeltaX,
-					DeltaY:    raw.DeltaY,
-					Modifiers: raw.Modifiers,
+					Col:    px,
+					Row:    py,
+					Action: raw.Action,
+					Button: raw.Button,
 				},
 			},
 		}
@@ -310,12 +289,7 @@ func (p *InputParser) cellToCoords(col, row int) (float64, float64) {
 	if ws.Cols <= 0 || ws.Rows <= 0 {
 		return float64(col), float64(canvasRow)
 	}
-	cellW := float64(DefaultCellWidthPx)
-	cellH := float64(DefaultCellHeightPx)
-	if ws.WidthPx > 0 && ws.HeightPx > 0 {
-		cellW = float64(ws.WidthPx) / float64(ws.Cols)
-		cellH = float64(ws.HeightPx) / float64(ws.Rows)
-	}
+	cellW, cellH := ws.CellSizePx()
 	x := (float64(max(col-1, 0)) + 0.5) * cellW
 	y := (float64(max(canvasRow-1, 0)) + 0.5) * cellH
 	return x, y
@@ -411,30 +385,32 @@ func parseKittyKey(consumed int, body string) parseResult {
 	if len(sections) >= 2 && sections[1] != "" {
 		mods, action = parseKittyModifiersAndEvent(sections[1])
 	}
-	if isExitChord(cps, mods) {
-		if action == protocol.KeyDown {
-			return parseResult{consumed: consumed, exit: true}
-		}
-		return parseResult{consumed: consumed}
-	}
-	if sc := matchLocalShortcut(cps, mods); sc != ShortcutNone {
-		if action == protocol.KeyDown {
-			return shortcutResult(consumed, sc)
-		}
-		return parseResult{consumed: consumed}
-	}
-
 	explicitText := ""
 	if len(sections) >= 3 && sections[2] != "" {
 		explicitText = decodeCodepointText(sections[2])
 	}
-	evt := buildKittyKeyEvent(kittyKeyFields{
+	return classifyKittyKey(consumed, kittyKeyFields{
 		cps:          cps,
 		mods:         mods,
 		action:       action,
 		explicitText: explicitText,
 	})
-	return keyResult(consumed, evt)
+}
+
+func classifyKittyKey(consumed int, f kittyKeyFields) parseResult {
+	if isExitChord(f.cps, f.mods) {
+		if f.action == protocol.KeyDown {
+			return parseResult{consumed: consumed, exit: true}
+		}
+		return parseResult{consumed: consumed}
+	}
+	if sc := matchLocalShortcut(f.cps, f.mods); sc != ShortcutNone {
+		if f.action == protocol.KeyDown {
+			return shortcutResult(consumed, sc)
+		}
+		return parseResult{consumed: consumed}
+	}
+	return keyResult(consumed, buildKittyKeyEvent(f))
 }
 
 type kittyKeyFields struct {
@@ -607,11 +583,17 @@ func decodeCodepointText(section string) string {
 }
 
 func parseFunctionalCSI(consumed int, body string, final byte) parseResult {
-	if isFunctionalExit(body, final) {
-		return parseResult{consumed: consumed, exit: true}
-	}
-	if sc, ok := matchFunctionalShortcut(body, final); ok {
-		return shortcutResult(consumed, sc)
+	if final == '~' {
+		if parts := strings.Split(body, ";"); len(parts) == 3 && parts[0] == "27" {
+			if cp, err := strconv.Atoi(parts[2]); err == nil && cp > 0 {
+				mods, action := parseKittyModifiersAndEvent(parts[1])
+				return classifyKittyKey(consumed, kittyKeyFields{
+					cps:    kittyCodepoints{key: cp},
+					mods:   mods,
+					action: action,
+				})
+			}
+		}
 	}
 
 	first, rest, _ := strings.Cut(body, ";")
@@ -619,6 +601,13 @@ func parseFunctionalCSI(consumed int, body string, final byte) parseResult {
 	action := protocol.KeyDown
 	if rest != "" {
 		mods, action = parseKittyModifiersAndEvent(rest)
+	}
+	if final == 'Z' {
+		return classifyKittyKey(consumed, kittyKeyFields{
+			cps:    kittyCodepoints{key: 9},
+			mods:   mods | protocol.ModShift,
+			action: action,
+		})
 	}
 
 	keyName := functionalCSIKey(first, final)
@@ -631,52 +620,6 @@ func parseFunctionalCSI(consumed int, body string, final byte) parseResult {
 		Code:      keyName,
 		Modifiers: mods,
 	})
-}
-
-func isFunctionalExit(body string, final byte) bool {
-	if final != '~' {
-		return false
-	}
-	parts := strings.Split(body, ";")
-	if len(parts) != 3 || parts[0] != "27" {
-		return false
-	}
-	mods, _ := parseKittyModifiersAndEvent(parts[1])
-	if mods&protocol.ModCtrl == 0 || mods&(protocol.ModAlt|protocol.ModMeta) != 0 {
-		return false
-	}
-	if parts[2] == "92" {
-		return true
-	}
-	return mods&protocol.ModShift == 0 && (parts[2] == "113" || parts[2] == "81")
-}
-
-func matchFunctionalShortcut(body string, final byte) (ShortcutKind, bool) {
-	if final == 'Z' {
-		_, rest, ok := strings.Cut(body, ";")
-		if ok {
-			mods, _ := parseKittyModifiersAndEvent(rest)
-			if mods&protocol.ModCtrl != 0 && mods&(protocol.ModAlt|protocol.ModMeta) == 0 {
-				return ShortcutPrevTab, true
-			}
-		}
-		return ShortcutNone, false
-	}
-	if final != '~' {
-		return ShortcutNone, false
-	}
-	parts := strings.Split(body, ";")
-	if len(parts) != 3 || parts[0] != "27" || parts[2] != "9" {
-		return ShortcutNone, false
-	}
-	mods, _ := parseKittyModifiersAndEvent(parts[1])
-	if mods&protocol.ModCtrl == 0 || mods&(protocol.ModAlt|protocol.ModMeta) != 0 {
-		return ShortcutNone, false
-	}
-	if mods&protocol.ModShift != 0 {
-		return ShortcutPrevTab, true
-	}
-	return ShortcutNextTab, true
 }
 
 func functionalCSIKey(param string, final byte) string {
@@ -770,6 +713,9 @@ func consumeStringSequence(buf []byte) parseResult {
 		if buf[i] == 0x1b && i+1 < len(buf) && buf[i+1] == '\\' {
 			return parseResult{consumed: i + 2}
 		}
+	}
+	if len(buf) >= maxStringSeqLen {
+		return parseResult{consumed: len(buf)}
 	}
 	return parseResult{needMore: true}
 }

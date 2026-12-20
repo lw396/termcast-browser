@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"sync"
@@ -29,10 +28,11 @@ type PTYProcess struct {
 	cmd  *exec.Cmd
 	file *os.File
 
-	mu     sync.Mutex
-	out    bytes.Buffer
-	done   chan error
-	closed bool
+	mu       sync.Mutex
+	out      bytes.Buffer
+	done     chan error
+	readDone chan struct{}
+	closed   bool
 }
 
 func StartPTY(ctx context.Context, cfg PTYConfig) (*PTYProcess, error) {
@@ -52,9 +52,10 @@ func StartPTY(ctx context.Context, cfg PTYConfig) (*PTYProcess, error) {
 	}
 
 	proc := &PTYProcess{
-		cmd:  cmd,
-		file: ptmx,
-		done: make(chan error, 1),
+		cmd:      cmd,
+		file:     ptmx,
+		done:     make(chan error, 1),
+		readDone: make(chan struct{}),
 	}
 	go proc.readOutput()
 	go proc.waitProcess()
@@ -98,12 +99,17 @@ func (p *PTYProcess) Output() string {
 }
 
 func (p *PTYProcess) Wait(ctx context.Context) error {
+	var err error
 	select {
-	case err := <-p.done:
-		return err
+	case err = <-p.done:
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+	select {
+	case <-p.readDone:
+	case <-ctx.Done():
+	}
+	return err
 }
 
 func (p *PTYProcess) Close() error {
@@ -136,6 +142,7 @@ func (p *PTYProcess) Close() error {
 }
 
 func (p *PTYProcess) readOutput() {
+	defer close(p.readDone)
 	buf := make([]byte, 4096)
 	for {
 		n, err := p.file.Read(buf)
@@ -145,9 +152,6 @@ func (p *PTYProcess) readOutput() {
 			p.mu.Unlock()
 		}
 		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return
-			}
 			return
 		}
 	}

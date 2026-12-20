@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/creack/pty"
+	"github.com/lw396/termcast-browser/internal/protocol"
 	"github.com/lw396/termcast-browser/internal/term"
 )
 
@@ -90,5 +91,27 @@ func TestWatchResizeEmitsUpdatedWinSizeOnSIGWINCH(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for WatchResize channel to close")
+	}
+}
+
+func TestWinSizeCellAndCanvasViewport(t *testing.T) {
+	ws := term.WinSize{Cols: 80, Rows: 24, WidthPx: 801, HeightPx: 481}
+	cw, ch := ws.CellSizePx()
+	if cw < 10.0 || ch < 20.0 {
+		t.Fatalf("CellSizePx() = (%v, %v), want ~10.01x20.04", cw, ch)
+	}
+	vp := ws.CanvasViewport(term.TopBarRows)
+	want := protocol.Viewport{Width: 800, Height: 440, DeviceScaleFactor: 1}
+	if vp != want {
+		t.Fatalf("CanvasViewport(px) = %+v, want %+v", vp, want)
+	}
+
+	cellOnly := term.WinSize{Cols: 81, Rows: 22}
+	if got := cellOnly.CanvasViewport(term.TopBarRows); got != (protocol.Viewport{Width: 810, Height: 400, DeviceScaleFactor: 1}) {
+		t.Fatalf("CanvasViewport(cells) = %+v, want 810x400", got)
+	}
+
+	if got := (term.WinSize{}).CanvasViewport(term.TopBarRows); got != (protocol.Viewport{}) {
+		t.Fatalf("CanvasViewport(zero) = %+v, want zero", got)
 	}
 }

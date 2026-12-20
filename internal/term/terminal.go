@@ -25,10 +25,19 @@ const (
 	terminalExitSeq  = kittyClearAll + disableBracketedPaste + disableSGRMouse + disableKittyKey + showCursor + exitAltScreen
 )
 
-var ErrNotImplemented = errors.New("term: not implemented")
-
 type fdProvider interface {
 	Fd() uintptr
+}
+
+type syncWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (s *syncWriter) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.w.Write(p)
 }
 
 type Terminal struct {
@@ -40,22 +49,30 @@ type Terminal struct {
 }
 
 func Open(in io.Reader, out io.Writer) (*Terminal, error) {
+	var synced io.Writer
+	if out != nil {
+		synced = &syncWriter{w: out}
+	}
 	t := &Terminal{
 		in:    in,
-		out:   out,
+		out:   synced,
 		rawFD: -1,
 	}
 
 	if err := t.enterRawMode(); err != nil {
 		return nil, err
 	}
-	if out != nil {
-		if _, err := io.WriteString(out, terminalEnterSeq); err != nil {
+	if t.out != nil {
+		if _, err := io.WriteString(t.out, terminalEnterSeq); err != nil {
 			_ = t.restoreRawMode()
 			return nil, fmt.Errorf("term: write enter sequences: %w", err)
 		}
 	}
 	return t, nil
+}
+
+func (t *Terminal) Out() io.Writer {
+	return t.out
 }
 
 func (t *Terminal) Close() error {

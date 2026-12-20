@@ -14,7 +14,9 @@ import (
 
 const socketProbeTimeout = 200 * time.Millisecond
 
-var ErrNotImplemented = errors.New("serve: not implemented")
+func errAlreadyListening(socketPath string) error {
+	return fmt.Errorf("host daemon already listening on %s", socketPath)
+}
 
 func DefaultSocketPath() string {
 	if runtimeDir := os.Getenv("XDG_RUNTIME_DIR"); runtimeDir != "" {
@@ -34,7 +36,7 @@ func DefaultProfileDir() string {
 	return filepath.Join(homeDir, ".local", "share", "termcast-browser", "profile")
 }
 
-type SessionHandler func(ctx context.Context, conn net.Conn) error
+type SessionHandler func(ctx context.Context, conn net.Conn)
 
 type IPCServer struct {
 	socketPath string
@@ -84,7 +86,7 @@ func (s *IPCServer) Serve(ctx context.Context, handler SessionHandler) error {
 
 		wg.Go(func() {
 			defer conn.Close()
-			_ = handler(ctx, conn)
+			handler(ctx, conn)
 		})
 	}
 }
@@ -94,18 +96,12 @@ func (s *IPCServer) Close() error {
 
 	s.mu.Lock()
 	ln := s.listener
-	lockFile := s.lockFile
-	s.listener = nil
-	s.lockFile = nil
 	s.mu.Unlock()
 
-	var closeErr error
 	if ln != nil {
-		closeErr = ln.Close()
-		_ = os.Remove(s.socketPath)
+		return ln.Close()
 	}
-	unlockSocketFile(lockFile)
-	return closeErr
+	return nil
 }
 
 func (s *IPCServer) listen(ctx context.Context) (net.Listener, error) {
@@ -133,6 +129,13 @@ func (s *IPCServer) listen(ctx context.Context) (net.Listener, error) {
 	}
 
 	s.mu.Lock()
+	if s.closed.Load() {
+		s.mu.Unlock()
+		_ = ln.Close()
+		_ = os.Remove(s.socketPath)
+		unlockSocketFile(lockFile)
+		return nil, net.ErrClosed
+	}
 	s.listener = ln
 	s.lockFile = lockFile
 	s.mu.Unlock()
@@ -160,14 +163,17 @@ func (s *IPCServer) cleanupListener(ln net.Listener) {
 }
 
 func removeStaleSocket(socketPath string) error {
-	if _, err := os.Stat(socketPath); errors.Is(err, os.ErrNotExist) {
-		return nil
+	if _, err := os.Stat(socketPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("stat socket %s: %w", socketPath, err)
 	}
 
 	probe, err := net.DialTimeout("unix", socketPath, socketProbeTimeout)
 	if err == nil {
 		_ = probe.Close()
-		return fmt.Errorf("host daemon already listening on %s", socketPath)
+		return errAlreadyListening(socketPath)
 	}
 	if err := os.Remove(socketPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove stale socket %s: %w", socketPath, err)

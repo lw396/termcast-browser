@@ -21,7 +21,8 @@ func TestTopBarTwoRowMultiTabAndWindowTitleSync(t *testing.T) {
 		},
 	})
 
-	if err := bar.Render(100); err != nil {
+	bar.SetWidth(100)
+	if err := bar.Render(); err != nil {
 		t.Fatalf("Render() error = %v", err)
 	}
 
@@ -39,7 +40,7 @@ func TestTopBarTwoRowMultiTabAndWindowTitleSync(t *testing.T) {
 	}
 
 	out.Reset()
-	if err := bar.Render(100); err != nil {
+	if err := bar.Render(); err != nil {
 		t.Fatalf("second Render() error = %v", err)
 	}
 	if strings.Contains(out.String(), "\x1b]2;") {
@@ -66,7 +67,8 @@ func TestTopBarRow1KeepsRightSafeZoneClearForOverlayControls(t *testing.T) {
 		},
 	})
 
-	if err := bar.Render(100); err != nil {
+	bar.SetWidth(100)
+	if err := bar.Render(); err != nil {
 		t.Fatalf("Render() error = %v", err)
 	}
 	raw := out.String()
@@ -79,7 +81,6 @@ func TestTopBarRow1KeepsRightSafeZoneClearForOverlayControls(t *testing.T) {
 			t.Fatalf("HitTest(%d, 1) = %+v, want TopBarActionNone in row-1 right safe zone", col, got)
 		}
 	}
-	// Inline + button must exist on row 1 to the left of the safe zone.
 	var foundNew bool
 	for col := 1; col <= 84; col++ {
 		if bar.HitTest(col, 1).Kind == term.TopBarActionNewTab {
@@ -102,7 +103,8 @@ func TestTopBarHitTestingTabsOnRow1AndNavAddressOnRow2(t *testing.T) {
 			{PageID: "p2", Space: "user", Kind: protocol.WorkspaceUser, Title: "Two", URL: "https://two.test"},
 		},
 	})
-	if err := bar.Render(80); err != nil {
+	bar.SetWidth(80)
+	if err := bar.Render(); err != nil {
 		t.Fatalf("Render() error = %v", err)
 	}
 
@@ -156,7 +158,8 @@ func TestTopBarAgentSpacePauseBadgeHitTest(t *testing.T) {
 			{PageID: "a1", Space: "research", Kind: protocol.WorkspaceAgent, Title: "Docs", URL: "https://docs.test", AgentPaused: true},
 		},
 	})
-	if err := bar.Render(80); err != nil {
+	bar.SetWidth(80)
+	if err := bar.Render(); err != nil {
 		t.Fatalf("Render() error = %v", err)
 	}
 
@@ -190,7 +193,8 @@ func TestTopBarAddressBarEditingCJKAndSubmitCancel(t *testing.T) {
 	exerciseCJKEditing(t, bar)
 
 	out.Reset()
-	if err := bar.Render(80); err != nil {
+	bar.SetWidth(80)
+	if err := bar.Render(); err != nil {
 		t.Fatalf("Render(FocusAddressBar) error = %v", err)
 	}
 	rendered := out.String()
@@ -201,15 +205,16 @@ func TestTopBarAddressBarEditingCJKAndSubmitCancel(t *testing.T) {
 		t.Fatalf("HitTest(78, 2) = %+v, want TopBarActionCancelAddress", got)
 	}
 
-	submit := bar.HandleAddressKey(protocol.KeyEvent{Action: protocol.KeyDown, Key: "Enter", Text: "\r"})
-	if !submit.Submitted || submit.SubmitURL != "https://example.com/中文" {
-		t.Fatalf("Enter result = %+v, want Submitted https://example.com/中文", submit)
-	}
-	bar.SetFocus(term.FocusAddressBar)
-	bar.InsertText("discard-me")
 	cancel := bar.HandleAddressKey(protocol.KeyEvent{Action: protocol.KeyDown, Key: "Escape"})
-	if !cancel.Canceled || cancel.Submitted || bar.EditText() != "http://127.0.0.1:8080/start" {
-		t.Fatalf("Escape result = %+v edit=%q", cancel, bar.EditText())
+	if !cancel.Canceled || cancel.Submitted || bar.Focus() != term.FocusCanvas || bar.EditText() != "http://127.0.0.1:8080/start" {
+		t.Fatalf("Escape result = %+v focus=%v edit=%q", cancel, bar.Focus(), bar.EditText())
+	}
+
+	bar.SetFocus(term.FocusAddressBar)
+	bar.InsertText("example.com/中文")
+	submit := bar.HandleAddressKey(protocol.KeyEvent{Action: protocol.KeyDown, Key: "Enter", Text: "\r"})
+	if !submit.Submitted || submit.SubmitURL != "https://example.com/中文" || bar.Focus() != term.FocusCanvas {
+		t.Fatalf("Enter result = %+v focus=%v, want Submitted https://example.com/中文", submit, bar.Focus())
 	}
 }
 
@@ -236,34 +241,8 @@ func exerciseCJKEditing(t *testing.T, bar *term.TopBar) {
 	}
 }
 
-func TestTopBarURLNormalizationAndAdjacentPage(t *testing.T) {
+func TestTopBarURLNormalization(t *testing.T) {
 	bar := term.NewTopBar(&bytes.Buffer{})
-	bar.SetState(protocol.WorkspaceState{
-		FocusedPageID: "p2",
-		Pages: []protocol.PageSummary{
-			{PageID: "p1", Space: "user", Kind: protocol.WorkspaceUser},
-			{PageID: "p2", Space: "user", Kind: protocol.WorkspaceUser},
-			{PageID: "p3", Space: "user", Kind: protocol.WorkspaceUser},
-		},
-	})
-
-	if got := bar.AdjacentPageID(1); got != "p3" {
-		t.Fatalf("AdjacentPageID(+1) = %q, want p3", got)
-	}
-	if got := bar.AdjacentPageID(-1); got != "p1" {
-		t.Fatalf("AdjacentPageID(-1) = %q, want p1", got)
-	}
-
-	bar.SetState(protocol.WorkspaceState{
-		FocusedPageID: "p3",
-		Pages: []protocol.PageSummary{
-			{PageID: "p1", Space: "user", Kind: protocol.WorkspaceUser},
-			{PageID: "p3", Space: "user", Kind: protocol.WorkspaceUser},
-		},
-	})
-	if got := bar.AdjacentPageID(1); got != "p1" {
-		t.Fatalf("AdjacentPageID wrap = %q, want p1", got)
-	}
 
 	cases := []struct {
 		input string
@@ -285,7 +264,7 @@ func TestTopBarURLNormalizationAndAdjacentPage(t *testing.T) {
 	}
 }
 
-func TestTopBarMultiAgentSpaceFocusedAndPauseState(t *testing.T) {
+func TestTopBarMultiAgentSpaceRendering(t *testing.T) {
 	var out bytes.Buffer
 	bar := term.NewTopBar(&out)
 	bar.SetState(protocol.WorkspaceState{
@@ -297,18 +276,8 @@ func TestTopBarMultiAgentSpaceFocusedAndPauseState(t *testing.T) {
 		},
 	})
 
-	focused, ok := bar.FocusedPage()
-	if !ok || focused.PageID != "a1" || focused.Kind != protocol.WorkspaceAgent || focused.Space != "agent" {
-		t.Fatalf("FocusedPage() = %+v, ok=%v, want agent page a1", focused, ok)
-	}
-	if bar.IsSpacePaused("agent") {
-		t.Fatal("IsSpacePaused(agent) = true, want false")
-	}
-	if !bar.IsSpacePaused("research") {
-		t.Fatal("IsSpacePaused(research) = false, want true")
-	}
-
-	if err := bar.Render(100); err != nil {
+	bar.SetWidth(100)
+	if err := bar.Render(); err != nil {
 		t.Fatalf("Render() error = %v", err)
 	}
 	rendered := out.String()
@@ -334,6 +303,7 @@ func TestTopBarMultiAgentSpaceFocusedAndPauseState(t *testing.T) {
 func TestTopBarPendingURLPersistsUntilNavigationConfirms(t *testing.T) {
 	var out bytes.Buffer
 	bar := term.NewTopBar(&out)
+	bar.SetWidth(80)
 	bar.SetState(protocol.WorkspaceState{
 		FocusedPageID: "u1",
 		Pages: []protocol.PageSummary{
@@ -341,10 +311,11 @@ func TestTopBarPendingURLPersistsUntilNavigationConfirms(t *testing.T) {
 		},
 	})
 
-	bar.SetPendingURL("https://google.com")
-	bar.SetFocus(term.FocusCanvas)
+	bar.SetFocus(term.FocusAddressBar)
+	bar.InsertText("https://google.com")
+	bar.HandleAddressKey(protocol.KeyEvent{Action: protocol.KeyDown, Key: "Enter"})
 	out.Reset()
-	if err := bar.Render(80); err != nil {
+	if err := bar.Render(); err != nil {
 		t.Fatalf("Render() error = %v", err)
 	}
 	if !strings.Contains(out.String(), "google.com") {
@@ -358,7 +329,7 @@ func TestTopBarPendingURLPersistsUntilNavigationConfirms(t *testing.T) {
 		},
 	})
 	out.Reset()
-	if err := bar.Render(80); err != nil {
+	if err := bar.Render(); err != nil {
 		t.Fatalf("Render() error = %v", err)
 	}
 	if !strings.Contains(out.String(), "Google") {
@@ -369,6 +340,7 @@ func TestTopBarPendingURLPersistsUntilNavigationConfirms(t *testing.T) {
 func TestTopBarRendersAndClearsToastOnRow2(t *testing.T) {
 	var out bytes.Buffer
 	bar := term.NewTopBar(&out)
+	bar.SetWidth(90)
 	bar.SetState(protocol.WorkspaceState{
 		FocusedPageID: "a1",
 		Pages: []protocol.PageSummary{
@@ -377,10 +349,7 @@ func TestTopBarRendersAndClearsToastOnRow2(t *testing.T) {
 	})
 
 	bar.SetToast("Ctrl+Q to quit", true)
-	if bar.Toast() != "Ctrl+Q to quit" {
-		t.Fatalf("Toast() = %q, want %q", bar.Toast(), "Ctrl+Q to quit")
-	}
-	if err := bar.Render(90); err != nil {
+	if err := bar.Render(); err != nil {
 		t.Fatalf("Render() error = %v", err)
 	}
 	rendered := out.String()
@@ -399,10 +368,60 @@ func TestTopBarRendersAndClearsToastOnRow2(t *testing.T) {
 
 	bar.ClearToast()
 	out.Reset()
-	if err := bar.Render(90); err != nil {
+	if err := bar.Render(); err != nil {
 		t.Fatalf("Render() after ClearToast error = %v", err)
 	}
 	if strings.Contains(out.String(), "Ctrl+Q to quit") {
 		t.Fatalf("toast persisted after ClearToast: %q", out.String())
+	}
+}
+
+func TestTopBarHitTestInvalidatesOnStateChangeAndCursorSequence(t *testing.T) {
+	var out bytes.Buffer
+	bar := term.NewTopBar(&out)
+	bar.SetWidth(80)
+	bar.SetState(protocol.WorkspaceState{
+		FocusedPageID: "u1",
+		Pages: []protocol.PageSummary{
+			{PageID: "u1", Space: protocol.UserSpace, Kind: protocol.WorkspaceUser, Title: "User", URL: "https://user.test"},
+		},
+	})
+	if err := bar.Render(); err != nil {
+		t.Fatalf("Render() error = %v", err)
+	}
+	if bar.CursorSequence() != "" {
+		t.Fatalf("CursorSequence() in FocusCanvas = %q, want empty", bar.CursorSequence())
+	}
+
+	bar.SetState(protocol.WorkspaceState{
+		FocusedPageID: "a1",
+		Pages: []protocol.PageSummary{
+			{PageID: "a1", Space: protocol.DefaultAgentSpace, Kind: protocol.WorkspaceAgent, Title: "Agent", URL: "https://agent.test"},
+		},
+	})
+	var foundPause bool
+	for col := 1; col <= 80; col++ {
+		if act := bar.HitTest(col, 2); act.Kind == term.TopBarActionTogglePause {
+			foundPause = true
+			break
+		}
+	}
+	if !foundPause {
+		t.Fatal("HitTest() did not recompute after SetState() without explicit Render()")
+	}
+	out.Reset()
+	if err := bar.Render(); err != nil {
+		t.Fatalf("Render() after HitTest() error = %v", err)
+	}
+	if !strings.Contains(out.String(), "\x1b]2;Agent\x1b\\") {
+		t.Fatalf("HitTest() swallowed OSC 2 window title update: %q", out.String())
+	}
+
+	bar.SetFocus(term.FocusAddressBar)
+	if err := bar.Render(); err != nil {
+		t.Fatalf("Render(FocusAddressBar) error = %v", err)
+	}
+	if seq := bar.CursorSequence(); !strings.HasPrefix(seq, "\x1b[2;") || !strings.HasSuffix(seq, "\x1b[?25h") {
+		t.Fatalf("CursorSequence() in FocusAddressBar = %q, want row-2 cursor show sequence", seq)
 	}
 }

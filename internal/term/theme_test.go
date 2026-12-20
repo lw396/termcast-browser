@@ -45,8 +45,8 @@ func TestNewThemeAdaptsToLightAndDarkTerminalColors(t *testing.T) {
 	if !light.HasTerminalBG {
 		t.Fatal("light.HasTerminalBG = false, want true")
 	}
-	if !strings.Contains(light.BarStyle(light.FG, false), ";49;") {
-		t.Fatalf("light BarStyle should use terminal default bg (49): %q", light.BarStyle(light.FG, false))
+	if !strings.Contains(light.BarStyle(light.FG), ";49;") {
+		t.Fatalf("light BarStyle should use terminal default bg (49): %q", light.BarStyle(light.FG))
 	}
 	if light.SurfaceActive.R >= light.BG.R {
 		t.Fatalf("light SurfaceActive %+v should be slightly darker than light BG %+v", light.SurfaceActive, light.BG)
@@ -69,7 +69,7 @@ func TestNewThemeAdaptsToLightAndDarkTerminalColors(t *testing.T) {
 	if fallback.HasTerminalBG {
 		t.Fatal("DefaultTheme().HasTerminalBG = true, want false")
 	}
-	if !strings.Contains(fallback.BarStyle(fallback.FG, false), ";48;2;") {
-		t.Fatalf("DefaultTheme BarStyle should emit explicit TrueColor bg: %q", fallback.BarStyle(fallback.FG, false))
+	if !strings.Contains(fallback.BarStyle(fallback.FG), ";48;2;") {
+		t.Fatalf("DefaultTheme BarStyle should emit explicit TrueColor bg: %q", fallback.BarStyle(fallback.FG))
 	}
 }

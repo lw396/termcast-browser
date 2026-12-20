@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,8 +17,7 @@ import (
 )
 
 const (
-	DefaultCDPProxyAddr = "127.0.0.1:9222"
-	DefaultQUICPort     = 0
+	DefaultCDPProxyAddr = chrome.DefaultProxyListenAddr
 	handshakeTimeout    = 10 * time.Second
 	browserRetryDelay   = 150 * time.Millisecond
 )
@@ -44,8 +42,6 @@ type DaemonConfig struct {
 	InitialURL     string
 	InitialWidth   int
 	InitialHeight  int
-	QUICListenAddr string
-	QUICPort       int
 	Codec          media.Codec
 	OnSession      ViewingSessionHandler
 }
@@ -67,29 +63,31 @@ type Daemon struct {
 	browser *chrome.Process
 	proxy   *chrome.Proxy
 	ipc     *IPCServer
-	quic    *transport.QUICServer
 
-	mu     sync.Mutex
-	active *activeSession
+	mu                sync.Mutex
+	active            *activeSession
+	lastFocusedPageID string
 }
 
 func NewDaemon(cfg DaemonConfig) (*Daemon, error) {
 	cfg.SocketPath = cmp.Or(cfg.SocketPath, DefaultSocketPath())
 	cfg.CDPProxyAddr = cmp.Or(cfg.CDPProxyAddr, DefaultCDPProxyAddr)
 	cfg.UserDataDir = cmp.Or(cfg.UserDataDir, DefaultProfileDir())
-	cfg.Codec = cmp.Or(cfg.Codec, media.CodecH264)
+	cfg.Codec = cmp.Or(cfg.Codec, media.DefaultCodec)
+	if !media.IsSupportedCodec(cfg.Codec) {
+		return nil, fmt.Errorf("serve: unsupported codec %q", cfg.Codec)
+	}
 
 	d := &Daemon{
 		cfg: cfg,
-		proxy: chrome.NewProxy(chrome.ProxyConfig{
-			ListenAddr:   cfg.CDPProxyAddr,
-			UpstreamAddr: cfg.ExternalCDPURL,
-			DefaultSpace: "agent",
-		}),
 		ipc: NewIPCServer(cfg.SocketPath),
 	}
 
 	if cfg.OnSession == nil {
+		d.proxy = chrome.NewProxy(chrome.ProxyConfig{
+			ListenAddr:   cfg.CDPProxyAddr,
+			UpstreamAddr: cfg.ExternalCDPURL,
+		})
 		d.browser = chrome.NewProcess(chrome.ProcessConfig{
 			Binary:         cfg.ChromeBin,
 			ExternalCDPURL: cfg.ExternalCDPURL,
@@ -100,17 +98,6 @@ func NewDaemon(cfg DaemonConfig) (*Daemon, error) {
 		})
 	}
 
-	if cfg.QUICPort > 0 {
-		q, err := transport.NewQUICServer(transport.QUICServerConfig{
-			ListenAddr: cfg.QUICListenAddr,
-			UDPPort:    cfg.QUICPort,
-		})
-		if err != nil {
-			return nil, err
-		}
-		d.quic = q
-	}
-
 	return d, nil
 }
 
@@ -119,11 +106,10 @@ func (d *Daemon) Ready() <-chan struct{} {
 }
 
 func (d *Daemon) CDPProxyAddr() string {
+	if d.proxy == nil {
+		return ""
+	}
 	return d.proxy.Addr()
-}
-
-func (d *Daemon) Proxy() *chrome.Proxy {
-	return d.proxy
 }
 
 func (d *Daemon) Run(ctx context.Context) error {
@@ -207,17 +193,16 @@ func (d *Daemon) watchProxyUpstream(ctx context.Context) {
 	}
 }
 
-func (d *Daemon) handleConnection(ctx context.Context, conn net.Conn) error {
+func (d *Daemon) handleConnection(ctx context.Context, conn net.Conn) {
 	handshakeCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
 	res, err := transport.ServerHandshake(handshakeCtx, conn, d.negotiateHello)
 	cancel()
 	if err != nil {
-		return nil
+		return
 	}
 
-	sess := transport.NewStreamSession(conn, conn, conn)
+	sess := transport.NewStreamSession(conn)
 	d.runViewingSession(ctx, res, sess)
-	return nil
 }
 
 func (d *Daemon) negotiateHello(ch protocol.ClientHello) protocol.ServerHello {
@@ -230,18 +215,8 @@ func (d *Daemon) negotiateHello(ch protocol.ClientHello) protocol.ServerHello {
 
 	return protocol.ServerHello{
 		Version: protocol.Version,
-		Codec:   d.selectCodec(ch.Codecs),
+		Codec:   string(media.NegotiateCodec(ch.Codecs, d.cfg.Codec)),
 	}
-}
-
-func (d *Daemon) selectCodec(requested []string) string {
-	supported := []string{string(media.CodecH264), string(media.CodecVP8)}
-	for _, codec := range requested {
-		if slices.Contains(supported, codec) {
-			return codec
-		}
-	}
-	return string(d.cfg.Codec)
 }
 
 func (d *Daemon) runViewingSession(ctx context.Context, res transport.HandshakeResult, sess transport.Session) {
@@ -280,12 +255,9 @@ func (d *Daemon) runViewingSession(ctx context.Context, res transport.HandshakeR
 }
 
 func (d *Daemon) serveBrowserSession(ctx context.Context, vs *ViewingSession) error {
-	if d.browser == nil {
-		return defaultViewingSessionLoop(ctx, vs)
-	}
-
 	for {
 		restarted := d.browser.Changed()
+		d.syncProxyUpstream()
 		cdpEndpoint := cmp.Or(d.browser.BrowserWSURL(), d.browser.CDPAddr())
 		err := d.attachAndStream(ctx, vs, cdpEndpoint)
 		if err == nil || ctx.Err() != nil {
@@ -301,18 +273,22 @@ func (d *Daemon) serveBrowserSession(ctx context.Context, vs *ViewingSession) er
 }
 
 func (d *Daemon) attachAndStream(ctx context.Context, vs *ViewingSession, cdpAddr string) error {
-	client := chrome.NewClient(cdpAddr)
-	prevFocused := d.configureInitialClient(client)
+	client := chrome.NewClientWithConfig(chrome.ClientConfig{
+		CDPAddr:        cdpAddr,
+		Proxy:          d.proxy,
+		PreferredFocus: d.lastFocusedPage(),
+	})
 	if err := client.Connect(ctx); err != nil {
 		return fmt.Errorf("%w: %v", errBrowserDisconnected, err)
 	}
 	defer client.Close()
 
-	d.restoreProxyAndFocus(ctx, client, prevFocused)
 	if err := applyInitialViewport(ctx, client, vs.ClientHello.Viewport); err != nil {
 		return fmt.Errorf("%w: %v", errBrowserDisconnected, err)
 	}
-	if err := sendWorkspaceState(ctx, vs.Session, client.WorkspaceState()); err != nil {
+	state := client.WorkspaceState()
+	d.setLastFocusedPage(state.FocusedPageID)
+	if err := sendWorkspaceState(ctx, vs.Session, state); err != nil {
 		return err
 	}
 
@@ -322,37 +298,13 @@ func (d *Daemon) attachAndStream(ctx context.Context, vs *ViewingSession, cdpAdd
 	}
 	defer enc.Close()
 
-	return d.streamSession(ctx, vs.Session, sessionControl{client: client, enc: enc})
-}
-
-func (d *Daemon) configureInitialClient(client *chrome.Client) string {
-	if d.proxy == nil {
-		return ""
-	}
-	client.SetExcludeInitialTarget(d.proxy.IsAgentPage)
-	prevFocused := d.proxy.WorkspaceState().FocusedPageID
-	if prevFocused != "" {
-		client.SetPreferredInitialFocus(prevFocused)
-	}
-	return prevFocused
-}
-
-func (d *Daemon) restoreProxyAndFocus(ctx context.Context, client *chrome.Client, prevFocused string) {
-	if d.proxy == nil {
-		return
-	}
-	d.registerUserPages(client.WorkspaceState())
-	client.SyncAgentPages(d.proxy.AgentPages())
-	if prevFocused != "" && client.FocusedPageID() != prevFocused {
-		_ = client.SelectPage(ctx, prevFocused)
-	}
-	d.proxy.SetFocusedPage(client.FocusedPageID())
+	return d.streamSession(ctx, vs.Session, client, enc)
 }
 
 func (d *Daemon) newSessionEncoder(vs *ViewingSession, client *chrome.Client) (media.Encoder, error) {
 	width := vs.ClientHello.Viewport.Width
 	height := vs.ClientHello.Viewport.Height
-	if focused, ok := client.FocusedPage(); ok && focused.Kind == protocol.WorkspaceAgent && focused.Width > 0 && focused.Height > 0 {
+	if focused, ok := client.FocusedPage(); ok && focused.Width > 0 && focused.Height > 0 {
 		width, height = focused.Width, focused.Height
 	}
 	codec := media.Codec(cmp.Or(vs.ServerHello.Codec, string(d.cfg.Codec)))
@@ -368,45 +320,36 @@ func applyInitialViewport(ctx context.Context, client *chrome.Client, vp protoco
 	if vp.Width <= 0 || vp.Height <= 0 {
 		return nil
 	}
-	return client.SetViewport(ctx, protocol.ResizeEvent{
-		Width:             vp.Width,
-		Height:            vp.Height,
-		DeviceScaleFactor: vp.DeviceScaleFactor,
-	})
+	return client.SetViewport(ctx, vp)
 }
 
-type sessionControl struct {
-	client *chrome.Client
-	enc    media.Encoder
-}
-
-func (d *Daemon) streamSession(ctx context.Context, sess transport.Session, ctrl sessionControl) error {
+func (d *Daemon) streamSession(ctx context.Context, sess transport.Session, client *chrome.Client, enc media.Encoder) error {
 	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	frames, err := ctrl.client.StartCapture(streamCtx)
+	frames, err := client.StartCapture(streamCtx)
 	if err != nil {
 		return fmt.Errorf("%w: %v", errBrowserDisconnected, err)
 	}
 
-	stateCh, unsubState := ctrl.client.WatchState()
+	stateCh, unsubState := client.WatchState()
 	defer unsubState()
-
-	proxyStateCh, unsubProxy := d.watchProxyStates(ctrl.client)
-	defer unsubProxy()
 
 	var browserDropped atomic.Bool
 	var wg sync.WaitGroup
-	wg.Go(func() { watchBrowserDrop(streamCtx, ctrl.client.Done(), &browserDropped, cancel) })
+	wg.Go(func() { watchBrowserDrop(streamCtx, client.Done(), &browserDropped, cancel) })
 	wg.Go(func() { d.pumpWorkspaceStates(streamCtx, sess, stateCh) })
-	if proxyStateCh != nil {
-		wg.Go(func() { d.pumpProxyStates(streamCtx, ctrl.client, proxyStateCh) })
-	}
 
 	videoErrCh := make(chan error, 1)
-	wg.Go(func() { videoErrCh <- pumpCapturedFrames(streamCtx, sess, frames, ctrl.enc) })
+	wg.Go(func() {
+		err := pumpCapturedFrames(streamCtx, sess, frames, enc)
+		videoErrCh <- err
+		if err != nil {
+			cancel()
+		}
+	})
 
-	ctrlErr := d.pumpControlMessages(streamCtx, sess, ctrl)
+	ctrlErr := d.pumpControlMessages(streamCtx, sess, client)
 	cancel()
 	wg.Wait()
 
@@ -417,15 +360,6 @@ func (d *Daemon) streamSession(ctx context.Context, sess transport.Session, ctrl
 		return videoErr
 	}
 	return ctrlErr
-}
-
-func (d *Daemon) watchProxyStates(client *chrome.Client) (<-chan protocol.WorkspaceState, func()) {
-	if d.proxy == nil {
-		return nil, func() {}
-	}
-	ch, unsub := d.proxy.WatchState()
-	client.SyncAgentPages(d.proxy.AgentPages())
-	return ch, unsub
 }
 
 func watchBrowserDrop(ctx context.Context, done <-chan struct{}, dropped *atomic.Bool, cancel context.CancelFunc) {
@@ -469,13 +403,13 @@ func pumpCapturedFrames(ctx context.Context, sess transport.Session, frames <-ch
 	}
 }
 
-func (d *Daemon) pumpControlMessages(ctx context.Context, sess transport.Session, ctrl sessionControl) error {
+func (d *Daemon) pumpControlMessages(ctx context.Context, sess transport.Session, client *chrome.Client) error {
 	for {
 		msg, err := sess.RecvControl(ctx)
 		if err != nil {
 			return err
 		}
-		if err := d.handleControlMessage(ctx, msg, ctrl); err != nil {
+		if err := d.handleControlMessage(ctx, msg, client); err != nil {
 			if errors.Is(err, chrome.ErrClientClosed) {
 				return fmt.Errorf("%w: %v", errBrowserDisconnected, err)
 			}
@@ -486,33 +420,33 @@ func (d *Daemon) pumpControlMessages(ctx context.Context, sess transport.Session
 	}
 }
 
-func (d *Daemon) handleControlMessage(ctx context.Context, msg protocol.ControlMessage, ctrl sessionControl) error {
+func (d *Daemon) handleControlMessage(ctx context.Context, msg protocol.ControlMessage, client *chrome.Client) error {
 	switch msg.Type {
 	case protocol.MessageTypeMouse:
 		if msg.Mouse == nil {
 			return nil
 		}
-		return ctrl.client.DispatchMouse(ctx, *msg.Mouse)
+		return client.DispatchMouse(ctx, *msg.Mouse)
 	case protocol.MessageTypeKey:
 		if msg.Key == nil {
 			return nil
 		}
-		return ctrl.client.DispatchKey(ctx, *msg.Key)
+		return client.DispatchKey(ctx, *msg.Key)
 	case protocol.MessageTypeResize:
 		if msg.Resize == nil || msg.Resize.Width <= 0 || msg.Resize.Height <= 0 {
 			return nil
 		}
-		return d.handleResizeControl(ctx, ctrl, *msg.Resize)
+		return client.SetViewport(ctx, *msg.Resize)
 	case protocol.MessageTypeNavigate:
 		if msg.Navigate == nil {
 			return nil
 		}
-		return handleNavigateControl(ctx, ctrl.client, *msg.Navigate)
+		return handleNavigateControl(ctx, client, *msg.Navigate)
 	case protocol.MessageTypeTab:
 		if msg.Tab == nil {
 			return nil
 		}
-		return d.handleTabControl(ctx, ctrl, *msg.Tab)
+		return handleTabControl(ctx, client, *msg.Tab)
 	case protocol.MessageTypeTakeover:
 		if msg.Takeover == nil || d.proxy == nil {
 			return nil
@@ -521,16 +455,6 @@ func (d *Daemon) handleControlMessage(ctx context.Context, msg protocol.ControlM
 	default:
 		return nil
 	}
-}
-
-func (d *Daemon) handleResizeControl(ctx context.Context, ctrl sessionControl, evt protocol.ResizeEvent) error {
-	if err := ctrl.client.SetViewport(ctx, evt); err != nil {
-		return err
-	}
-	if focused, ok := ctrl.client.FocusedPage(); ok && focused.Kind == protocol.WorkspaceAgent {
-		return nil
-	}
-	return ctrl.enc.Reconfigure(evt.Width, evt.Height)
 }
 
 func handleNavigateControl(ctx context.Context, client *chrome.Client, evt protocol.NavigateEvent) error {
@@ -548,66 +472,18 @@ func handleNavigateControl(ctx context.Context, client *chrome.Client, evt proto
 	}
 }
 
-func (d *Daemon) handleTabControl(ctx context.Context, ctrl sessionControl, evt protocol.TabEvent) error {
+func handleTabControl(ctx context.Context, client *chrome.Client, evt protocol.TabEvent) error {
 	switch evt.Action {
 	case protocol.TabNew:
-		pageID, err := ctrl.client.NewTab(ctx, evt.URL)
-		if err != nil {
-			return err
-		}
-		if d.proxy != nil {
-			d.proxy.RegisterUserPage(pageID)
-		}
-		return reconfigureForFocusedPage(ctrl)
+		_, err := client.NewTab(ctx, evt.URL)
+		return err
 	case protocol.TabClose:
-		targetID := cmp.Or(evt.PageID, ctrl.client.FocusedPageID())
-		if err := ctrl.client.CloseTab(ctx, targetID); err != nil {
-			return err
-		}
-		if d.proxy != nil {
-			d.proxy.UnregisterPage(targetID)
-		}
-		return reconfigureForFocusedPage(ctrl)
+		return client.CloseTab(ctx, evt.PageID)
 	case protocol.TabSelect:
-		if err := ctrl.client.SelectPage(ctx, evt.PageID); err != nil {
-			return err
-		}
-		return reconfigureForFocusedPage(ctrl)
+		return client.SelectPage(ctx, evt.PageID)
 	default:
 		return nil
 	}
-}
-
-func reconfigureForFocusedPage(ctrl sessionControl) error {
-	focused, ok := ctrl.client.FocusedPage()
-	if !ok || focused.Width <= 0 || focused.Height <= 0 {
-		return nil
-	}
-	return ctrl.enc.Reconfigure(focused.Width, focused.Height)
-}
-
-func (d *Daemon) pumpProxyStates(ctx context.Context, client *chrome.Client, states <-chan protocol.WorkspaceState) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case state, ok := <-states:
-			if !ok {
-				return
-			}
-			client.SyncAgentPages(agentPagesFromState(state))
-		}
-	}
-}
-
-func agentPagesFromState(state protocol.WorkspaceState) []protocol.PageSummary {
-	var out []protocol.PageSummary
-	for _, p := range state.Pages {
-		if p.Kind == protocol.WorkspaceAgent {
-			out = append(out, p)
-		}
-	}
-	return out
 }
 
 func (d *Daemon) pumpWorkspaceStates(ctx context.Context, sess transport.Session, states <-chan protocol.WorkspaceState) {
@@ -619,10 +495,7 @@ func (d *Daemon) pumpWorkspaceStates(ctx context.Context, sess transport.Session
 			if !ok {
 				return
 			}
-			d.registerUserPages(state)
-			if d.proxy != nil {
-				d.proxy.SetFocusedPage(state.FocusedPageID)
-			}
+			d.setLastFocusedPage(state.FocusedPageID)
 			if err := sendWorkspaceState(ctx, sess, state); err != nil {
 				return
 			}
@@ -630,15 +503,19 @@ func (d *Daemon) pumpWorkspaceStates(ctx context.Context, sess transport.Session
 	}
 }
 
-func (d *Daemon) registerUserPages(state protocol.WorkspaceState) {
-	if d.proxy == nil {
+func (d *Daemon) lastFocusedPage() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.lastFocusedPageID
+}
+
+func (d *Daemon) setLastFocusedPage(pageID string) {
+	if pageID == "" {
 		return
 	}
-	for _, p := range state.Pages {
-		if p.Kind == protocol.WorkspaceUser && p.PageID != "" {
-			d.proxy.RegisterUserPage(p.PageID)
-		}
-	}
+	d.mu.Lock()
+	d.lastFocusedPageID = pageID
+	d.mu.Unlock()
 }
 
 func sendWorkspaceState(ctx context.Context, sess transport.Session, state protocol.WorkspaceState) error {
@@ -683,22 +560,6 @@ func (d *Daemon) closeActiveSession() {
 		return
 	}
 	prev.stop()
-}
-
-func defaultViewingSessionLoop(ctx context.Context, vs *ViewingSession) error {
-	initial := protocol.ControlMessage{
-		Type:           protocol.MessageTypeWorkspaceState,
-		WorkspaceState: &protocol.WorkspaceState{},
-	}
-	if err := vs.Session.SendControl(ctx, initial); err != nil {
-		return err
-	}
-
-	for {
-		if _, err := vs.Session.RecvControl(ctx); err != nil {
-			return err
-		}
-	}
 }
 
 func RunDaemon(ctx context.Context, cfg DaemonConfig) error {

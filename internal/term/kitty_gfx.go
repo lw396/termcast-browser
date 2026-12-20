@@ -26,10 +26,9 @@ const (
 )
 
 type ProbeResult struct {
-	Mode       GraphicsMode
-	Colors     TerminalColors
-	Prefetched []byte
-	Input      io.Reader
+	Mode   GraphicsMode
+	Colors TerminalColors
+	Input  io.Reader
 }
 
 const (
@@ -70,6 +69,7 @@ type Renderer struct {
 	probeTimeout  time.Duration
 	originRow     int
 	originCol     int
+	cursorRestore func() string
 	activeImageID int
 	nextImageID   int
 	shmPool       *SHMPool
@@ -117,6 +117,12 @@ func (r *Renderer) SetOrigin(row, col int) {
 	r.originCol = max(1, col)
 }
 
+func (r *Renderer) SetCursorRestore(fn func() string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.cursorRestore = fn
+}
+
 func (r *Renderer) SetProbeTimeout(timeout time.Duration) {
 	if timeout <= 0 {
 		return
@@ -146,10 +152,9 @@ func (r *Renderer) Probe(ctx context.Context, in io.Reader) (ProbeResult, error)
 	mode := r.detectModeLocked(ctx, pr, scanner)
 	r.mode = mode
 	return ProbeResult{
-		Mode:       mode,
-		Colors:     scanner.colors,
-		Prefetched: scanner.drain(),
-		Input:      pr.continuation(),
+		Mode:   mode,
+		Colors: scanner.colors,
+		Input:  pr.continuation(scanner.drain()),
 	}, nil
 }
 
@@ -187,7 +192,10 @@ func (r *Renderer) RenderRGBA(width, height int, rgba []byte) error {
 		return err
 	}
 	if prevID != 0 {
-		fmt.Fprintf(&r.frameBuf, "%sa=d,d=I,i=%d,q=2%s", kittyAPCPrefix, prevID, kittyAPCSuffix)
+		writeKittyDeleteID(&r.frameBuf, prevID)
+	}
+	if r.cursorRestore != nil {
+		r.frameBuf.WriteString(r.cursorRestore())
 	}
 	r.frameBuf.WriteString(syncOutputEnd)
 
@@ -197,25 +205,6 @@ func (r *Renderer) RenderRGBA(width, height int, rgba []byte) error {
 	r.activeImageID = frame.imageID
 	r.nextImageID = alternateImageID(frame.imageID)
 	return nil
-}
-
-func (r *Renderer) Clear() error {
-	if r.out == nil {
-		return errors.New("term: renderer output is nil")
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	var buf bytes.Buffer
-	buf.WriteString(syncOutputBegin)
-	buf.WriteString(kittyClearAll)
-	if r.activeImageID != 0 {
-		fmt.Fprintf(&buf, "%sa=d,d=I,i=%d,q=2%s", kittyAPCPrefix, r.activeImageID, kittyAPCSuffix)
-		r.activeImageID = 0
-	}
-	buf.WriteString(syncOutputEnd)
-	_, err := r.out.Write(buf.Bytes())
-	return err
 }
 
 func (r *Renderer) Close() error {
@@ -236,8 +225,11 @@ func (r *Renderer) Close() error {
 
 	var errs []error
 	if activeID != 0 && out != nil {
-		seq := fmt.Sprintf("%s%sa=d,d=I,i=%d,q=2%s%s", syncOutputBegin, kittyAPCPrefix, activeID, kittyAPCSuffix, syncOutputEnd)
-		if _, err := io.WriteString(out, seq); err != nil {
+		var buf bytes.Buffer
+		buf.WriteString(syncOutputBegin)
+		writeKittyDeleteID(&buf, activeID)
+		buf.WriteString(syncOutputEnd)
+		if _, err := out.Write(buf.Bytes()); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -429,9 +421,13 @@ func (r *Renderer) compressZlibLocked(raw []byte) ([]byte, error) {
 	return r.zlibBuf.Bytes(), nil
 }
 
+func writeKittyDeleteID(buf *bytes.Buffer, id int) {
+	fmt.Fprintf(buf, "%sa=d,d=I,i=%d,q=2%s", kittyAPCPrefix, id, kittyAPCSuffix)
+}
+
 func (r *Renderer) writeInlineChunksLocked(frame frameSpec, encoded string) {
 	total := len(encoded)
-	for offset := 0; offset < total || (total == 0 && offset == 0); offset += kittyChunkLimit {
+	for offset := 0; offset < total; offset += kittyChunkLimit {
 		end := min(offset+kittyChunkLimit, total)
 		more := 0
 		if end < total {
@@ -450,10 +446,6 @@ func (r *Renderer) writeInlineChunksLocked(frame frameSpec, encoded string) {
 		}
 		r.frameBuf.WriteString(encoded[offset:end])
 		r.frameBuf.WriteString(kittyAPCSuffix)
-
-		if total == 0 {
-			return
-		}
 	}
 }
 
@@ -756,12 +748,13 @@ func (p *probeReader) readFallback(ctx context.Context, deadline time.Time, buf 
 	}
 }
 
-func (p *probeReader) continuation() io.Reader {
-	if p.pendingCh == nil {
+func (p *probeReader) continuation(prefetched []byte) io.Reader {
+	if p.pendingCh == nil && len(prefetched) == 0 {
 		return p.in
 	}
 	return &continuationReader{
 		pendingCh: p.pendingCh,
+		buf:       prefetched,
 		in:        p.in,
 	}
 }

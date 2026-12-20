@@ -21,23 +21,9 @@ import (
 )
 
 const (
-	defaultTerminalCols  = 80
 	defaultToastDuration = 2500 * time.Millisecond
 	quitHintToastText    = "Ctrl+Q to quit"
 )
-
-type lockedWriter struct {
-	mu sync.Mutex
-	w  io.Writer
-}
-
-func (l *lockedWriter) Write(p []byte) (int, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.w.Write(p)
-}
-
-var ErrNotImplemented = errors.New("attach: not implemented")
 
 type WinSizeSource interface {
 	Get() (term.WinSize, error)
@@ -74,11 +60,8 @@ type Config struct {
 }
 
 type Client struct {
-	cfg     Config
-	sshCfg  ssh.ConnectConfig
-	decoder media.Decoder
-	term    *term.Terminal
-	topBar  *term.TopBar
+	cfg    Config
+	sshCfg ssh.ConnectConfig
 
 	mu          sync.Mutex
 	pipe        *ssh.Pipe
@@ -87,10 +70,6 @@ type Client struct {
 }
 
 func NewClient(cfg Config) *Client {
-	cfg.SSHBin = cmp.Or(cfg.SSHBin, "ssh")
-	cfg.RemoteBin = cmp.Or(cfg.RemoteBin, "termcast-browser")
-	cfg.Codec = cmp.Or(cfg.Codec, media.CodecH264)
-
 	return &Client{
 		cfg: cfg,
 		sshCfg: ssh.ConnectConfig{
@@ -103,6 +82,9 @@ func NewClient(cfg Config) *Client {
 }
 
 func (c *Client) Connect(ctx context.Context) (protocol.ServerHello, error) {
+	if c.cfg.Codec != "" && !media.IsSupportedCodec(c.cfg.Codec) {
+		return protocol.ServerHello{}, fmt.Errorf("attach: unsupported codec %q", c.cfg.Codec)
+	}
 	pipe, err := ssh.Connect(ctx, c.sshCfg)
 	if err != nil {
 		return protocol.ServerHello{}, err
@@ -113,7 +95,7 @@ func (c *Client) Connect(ctx context.Context) (protocol.ServerHello, error) {
 		return protocol.ServerHello{}, err
 	}
 
-	sess := transport.NewStreamSession(pipe.Stdout, pipe.Stdin, closeFunc(pipe.Close))
+	sess := transport.NewStreamSession(pipe)
 
 	c.mu.Lock()
 	c.pipe = pipe
@@ -138,8 +120,7 @@ func (c *Client) Run(ctx context.Context) error {
 		return nil
 	}
 
-	out := &lockedWriter{w: cmp.Or[io.Writer](c.cfg.Stdout, os.Stdout)}
-	terminal, err := term.Open(c.cfg.Stdin, out)
+	terminal, err := term.Open(c.cfg.Stdin, cmp.Or[io.Writer](c.cfg.Stdout, os.Stdout))
 	if err != nil {
 		return err
 	}
@@ -151,6 +132,7 @@ func (c *Client) Run(ctx context.Context) error {
 	}
 	defer dec.Close()
 
+	out := terminal.Out()
 	renderer, probeRes := c.initRenderer(ctx, out)
 	renderer.SetOrigin(term.TopBarRows+1, 1)
 	defer renderer.Close()
@@ -160,21 +142,21 @@ func (c *Client) Run(ctx context.Context) error {
 	parser.SetTopBarRows(term.TopBarRows)
 
 	topBar := term.NewTopBar(out)
+	topBar.SetWidth(initialWS.Cols)
 	topBar.SetTheme(term.NewTheme(probeRes.Colors))
+	renderer.SetCursorRestore(topBar.CursorSequence)
 
 	rt := &viewerRuntime{
-		sess:       c.Session(),
-		dec:        dec,
-		renderer:   renderer,
-		topBar:     topBar,
-		parser:     parser,
-		in:         probeRes.Input,
-		prefetched: probeRes.Prefetched,
-		winSrc:     winSrc,
-		canvasW:    c.cfg.Viewport.Width,
-		canvasH:    c.cfg.Viewport.Height,
+		sess:     c.Session(),
+		dec:      dec,
+		renderer: renderer,
+		topBar:   topBar,
+		parser:   parser,
+		in:       probeRes.Input,
+		winSrc:   winSrc,
+		canvasW:  c.cfg.Viewport.Width,
+		canvasH:  c.cfg.Viewport.Height,
 	}
-	rt.setCols(initialWS.Cols)
 	return rt.run(ctx)
 }
 
@@ -235,7 +217,7 @@ func (c *Client) prepareInitialViewport() (WinSizeSource, term.WinSize) {
 		return winSrc, term.WinSize{}
 	}
 	if c.cfg.Viewport.Width <= 0 || c.cfg.Viewport.Height <= 0 {
-		c.cfg.Viewport = viewportFromWinSize(ws)
+		c.cfg.Viewport = ws.CanvasViewport(term.TopBarRows)
 	}
 	return winSrc, ws
 }
@@ -255,38 +237,6 @@ func (c *Client) resolveWinSizeSource() WinSizeSource {
 	return ttyWinSizeSource{fd: fd}
 }
 
-func viewportFromWinSize(ws term.WinSize) protocol.Viewport {
-	if ws.WidthPx > 0 && ws.HeightPx > 0 {
-		return protocol.Viewport{
-			Width:             max(2, ws.WidthPx&^1),
-			Height:            canvasHeightPx(ws),
-			DeviceScaleFactor: 1,
-		}
-	}
-	if ws.Cols > 0 && ws.Rows > 0 {
-		return protocol.Viewport{
-			Width:             max(2, (ws.Cols*term.DefaultCellWidthPx)&^1),
-			Height:            canvasHeightPx(ws),
-			DeviceScaleFactor: 1,
-		}
-	}
-	return protocol.Viewport{}
-}
-
-func canvasHeightPx(ws term.WinSize) int {
-	if ws.WidthPx > 0 && ws.HeightPx > 0 {
-		if ws.Rows > term.TopBarRows {
-			barPx := (ws.HeightPx * term.TopBarRows) / ws.Rows
-			return max(2, (ws.HeightPx-barPx)&^1)
-		}
-		return max(2, ws.HeightPx&^1)
-	}
-	if ws.Rows > 0 {
-		return max(1, ws.Rows-term.TopBarRows) * term.DefaultCellHeightPx
-	}
-	return 0
-}
-
 func (c *Client) negotiatedCodec() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -302,9 +252,9 @@ func (c *Client) performHandshake(ctx context.Context, pipe *ssh.Pipe) (protocol
 	req := protocol.ClientHello{
 		Version:  protocol.Version,
 		Viewport: c.cfg.Viewport,
-		Codecs:   preferredCodecs(c.cfg.Codec),
+		Codecs:   media.PreferredCodecs(c.cfg.Codec),
 	}
-	hello, err := transport.ClientHandshake(ctx, pipeReadWriter{pipe: pipe}, req)
+	hello, err := transport.ClientHandshake(ctx, pipe, req)
 	if err != nil {
 		_ = pipe.Close()
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -325,14 +275,13 @@ type viewerRuntime struct {
 	topBar        *term.TopBar
 	parser        *term.InputParser
 	in            io.Reader
-	prefetched    []byte
 	winSrc        WinSizeSource
-	termCols      atomic.Int64
 	exitRequested atomic.Bool
 
 	stateMu     sync.Mutex
 	canvasW     int
 	canvasH     int
+	workspace   protocol.WorkspaceState
 	focusedPage protocol.PageSummary
 	lastFrame   *media.Frame
 	renderMu    sync.Mutex
@@ -343,19 +292,10 @@ type viewerRuntime struct {
 	toastStopped bool
 }
 
-func (v *viewerRuntime) setCols(cols int) {
-	if cols <= 0 {
-		cols = defaultTerminalCols
-	}
-	v.termCols.Store(int64(cols))
-}
-
-func (v *viewerRuntime) cols() int {
-	cols := int(v.termCols.Load())
-	if cols <= 0 {
-		return defaultTerminalCols
-	}
-	return cols
+func (v *viewerRuntime) workspaceSnapshot() protocol.WorkspaceState {
+	v.stateMu.Lock()
+	defer v.stateMu.Unlock()
+	return v.workspace
 }
 
 func (v *viewerRuntime) run(ctx context.Context) error {
@@ -363,7 +303,7 @@ func (v *viewerRuntime) run(ctx context.Context) error {
 	defer cancel()
 	defer v.stopToast()
 
-	_ = v.topBar.Render(v.cols())
+	_ = v.topBar.Render()
 
 	videoErrCh := make(chan error, 1)
 	var wg sync.WaitGroup
@@ -378,7 +318,7 @@ func (v *viewerRuntime) run(ctx context.Context) error {
 	if v.winSrc != nil {
 		wg.Go(func() { v.watchResize(loopCtx) })
 	}
-	if v.in != nil || len(v.prefetched) > 0 {
+	if v.in != nil {
 		wg.Go(func() { v.pumpInput(loopCtx, cancel) })
 	}
 
@@ -413,29 +353,22 @@ func (v *viewerRuntime) pumpControlFromServer(ctx context.Context) error {
 
 func (v *viewerRuntime) applyWorkspaceState(state protocol.WorkspaceState) {
 	v.topBar.SetState(state)
-	_ = v.topBar.Render(v.cols())
+	_ = v.topBar.Render()
 
-	var nextFocused protocol.PageSummary
-	for _, p := range state.Pages {
-		if p.PageID == state.FocusedPageID {
-			nextFocused = p
-			break
-		}
-	}
+	nextFocused, _ := state.FocusedPage()
 
 	v.stateMu.Lock()
 	if v.focusedPage.PageID != nextFocused.PageID {
 		v.lastFrame = nil
 	}
+	v.workspace = state
 	v.focusedPage = nextFocused
 	srcW, srcH := 0, 0
 	if v.lastFrame != nil {
 		srcW, srcH = v.lastFrame.Width, v.lastFrame.Height
 	}
-	tr := v.currentTransformLocked(srcW, srcH)
+	v.parser.SetCanvasTransform(v.currentTransformLocked(srcW, srcH))
 	v.stateMu.Unlock()
-
-	v.parser.SetCanvasTransform(tr)
 }
 
 func (v *viewerRuntime) currentTransformLocked(srcW, srcH int) term.CanvasTransform {
@@ -470,27 +403,26 @@ func (v *viewerRuntime) watchResize(ctx context.Context) {
 			if !ok {
 				return
 			}
-			v.setCols(ws.Cols)
+			v.topBar.SetWidth(ws.Cols)
 			v.parser.SetWinSize(ws)
-			_ = v.topBar.Render(v.cols())
-			vp := viewportFromWinSize(ws)
+			_ = v.topBar.Render()
+			vp := ws.CanvasViewport(term.TopBarRows)
 			if vp.Width <= 0 || vp.Height <= 0 {
 				continue
 			}
 			v.handleCanvasResize(vp)
 			_ = v.sess.SendControl(ctx, protocol.ControlMessage{
-				Type: protocol.MessageTypeResize,
-				Resize: &protocol.ResizeEvent{
-					Width:             vp.Width,
-					Height:            vp.Height,
-					DeviceScaleFactor: vp.DeviceScaleFactor,
-				},
+				Type:   protocol.MessageTypeResize,
+				Resize: &vp,
 			})
 		}
 	}
 }
 
 func (v *viewerRuntime) handleCanvasResize(vp protocol.Viewport) {
+	v.renderMu.Lock()
+	defer v.renderMu.Unlock()
+
 	v.stateMu.Lock()
 	v.canvasW = vp.Width
 	v.canvasH = vp.Height
@@ -503,18 +435,15 @@ func (v *viewerRuntime) handleCanvasResize(vp protocol.Viewport) {
 		}
 	}
 	tr := v.currentTransformLocked(srcW, srcH)
+	v.parser.SetCanvasTransform(tr)
 	v.stateMu.Unlock()
 
-	v.parser.SetCanvasTransform(tr)
 	if rerender != nil {
-		_ = v.renderDecodedFrame(rerender)
+		_ = v.renderFrameWithTransform(rerender, tr)
 	}
 }
 
 func (v *viewerRuntime) pumpInput(ctx context.Context, cancel context.CancelFunc) {
-	if len(v.prefetched) > 0 && v.handleInputBytes(ctx, v.prefetched, cancel) {
-		return
-	}
 	if v.in == nil {
 		return
 	}
@@ -631,7 +560,7 @@ func (v *viewerRuntime) handleTopBarMouse(ctx context.Context, m term.MouseCellE
 	switch act.Kind {
 	case term.TopBarActionFocusAddress:
 		v.topBar.SetFocus(term.FocusAddressBar)
-		_ = v.topBar.Render(v.cols())
+		_ = v.topBar.Render()
 		return nil
 	case term.TopBarActionCancelAddress:
 		v.exitAddressFocusIfNeeded()
@@ -656,7 +585,7 @@ func (v *viewerRuntime) handleTopBarMouse(ctx context.Context, m term.MouseCellE
 		return v.sendNavigate(ctx, protocol.NavigateEvent{Action: protocol.NavigateReload})
 	case term.TopBarActionTogglePause:
 		v.exitAddressFocusIfNeeded()
-		paused := v.topBar.IsSpacePaused(act.Space)
+		paused := v.workspaceSnapshot().IsSpacePaused(act.Space)
 		return v.sendTakeover(ctx, protocol.TakeoverEvent{Space: act.Space, Paused: !paused})
 	default:
 		return nil
@@ -666,32 +595,35 @@ func (v *viewerRuntime) handleTopBarMouse(ctx context.Context, m term.MouseCellE
 func (v *viewerRuntime) handleShortcut(ctx context.Context, sc term.ShortcutKind) error {
 	if sc == term.ShortcutFocusAddressBar {
 		v.topBar.SetFocus(term.FocusAddressBar)
-		_ = v.topBar.Render(v.cols())
+		_ = v.topBar.Render()
 		return nil
 	}
 	if v.topBar.Focus() != term.FocusCanvas {
 		return nil
 	}
+	ws := v.workspaceSnapshot()
 	switch sc {
 	case term.ShortcutNewTab:
 		return v.sendTab(ctx, protocol.TabEvent{Action: protocol.TabNew})
 	case term.ShortcutCloseTab:
-		return v.sendTab(ctx, protocol.TabEvent{Action: protocol.TabClose, PageID: v.topBar.FocusedPageID()})
+		return v.sendTab(ctx, protocol.TabEvent{Action: protocol.TabClose, PageID: ws.FocusedPageID})
 	case term.ShortcutNextTab:
-		if nextID := v.topBar.AdjacentPageID(1); nextID != "" {
+		if nextID := ws.AdjacentPageID(1); nextID != "" {
 			return v.sendTab(ctx, protocol.TabEvent{Action: protocol.TabSelect, PageID: nextID})
 		}
 	case term.ShortcutPrevTab:
-		if prevID := v.topBar.AdjacentPageID(-1); prevID != "" {
+		if prevID := ws.AdjacentPageID(-1); prevID != "" {
 			return v.sendTab(ctx, protocol.TabEvent{Action: protocol.TabSelect, PageID: prevID})
 		}
 	case term.ShortcutTogglePause:
-		focused, ok := v.topBar.FocusedPage()
+		focused, ok := ws.FocusedPage()
 		if !ok || focused.Kind != protocol.WorkspaceAgent {
 			return nil
 		}
-		space := cmp.Or(focused.Space, "agent")
-		return v.sendTakeover(ctx, protocol.TakeoverEvent{Space: space, Paused: !focused.AgentPaused})
+		return v.sendTakeover(ctx, protocol.TakeoverEvent{
+			Space:  focused.EffectiveSpace(),
+			Paused: !focused.AgentPaused,
+		})
 	}
 	return nil
 }
@@ -702,7 +634,7 @@ func (v *viewerRuntime) handlePaste(ctx context.Context, text string) error {
 	}
 	if v.topBar.Focus() == term.FocusAddressBar {
 		v.topBar.InsertText(text)
-		_ = v.topBar.Render(v.cols())
+		_ = v.topBar.Render()
 		return nil
 	}
 	for _, r := range text {
@@ -725,18 +657,11 @@ func (v *viewerRuntime) handleControlInput(ctx context.Context, msg protocol.Con
 	if msg.Type == protocol.MessageTypeKey && msg.Key != nil {
 		res := v.topBar.HandleAddressKey(*msg.Key)
 		if res.Submitted {
-			v.topBar.SetPendingURL(res.SubmitURL)
-			v.topBar.SetFocus(term.FocusCanvas)
-			_ = v.topBar.Render(v.cols())
+			_ = v.topBar.Render()
 			return v.sendNavigate(ctx, protocol.NavigateEvent{Action: protocol.NavigateURL, URL: res.SubmitURL})
 		}
-		if res.Canceled {
-			v.topBar.SetFocus(term.FocusCanvas)
-			_ = v.topBar.Render(v.cols())
-			return nil
-		}
-		if res.Changed {
-			_ = v.topBar.Render(v.cols())
+		if res.Canceled || res.Changed {
+			_ = v.topBar.Render()
 		}
 		return nil
 	}
@@ -769,7 +694,7 @@ func (v *viewerRuntime) showToast(text string, alert bool) {
 		v.toastTimer.Stop()
 	}
 	v.topBar.SetToast(text, alert)
-	_ = v.topBar.Render(v.cols())
+	_ = v.topBar.Render()
 	v.toastTimer = time.AfterFunc(defaultToastDuration, func() {
 		v.clearToastIfCurrent(seq)
 	})
@@ -783,7 +708,7 @@ func (v *viewerRuntime) clearToastIfCurrent(seq uint64) {
 		return
 	}
 	v.topBar.ClearToast()
-	_ = v.topBar.Render(v.cols())
+	_ = v.topBar.Render()
 }
 
 func (v *viewerRuntime) stopToast() {
@@ -801,7 +726,7 @@ func (v *viewerRuntime) exitAddressFocusIfNeeded() {
 		return
 	}
 	v.topBar.SetFocus(term.FocusCanvas)
-	_ = v.topBar.Render(v.cols())
+	_ = v.topBar.Render()
 }
 
 func (v *viewerRuntime) sendNavigate(ctx context.Context, evt protocol.NavigateEvent) error {
@@ -887,10 +812,13 @@ func (v *viewerRuntime) renderDecodedFrame(frame *media.Frame) error {
 	v.stateMu.Lock()
 	v.lastFrame = frame
 	tr := v.currentTransformLocked(frame.Width, frame.Height)
+	v.parser.SetCanvasTransform(tr)
 	v.stateMu.Unlock()
 
-	v.parser.SetCanvasTransform(tr)
+	return v.renderFrameWithTransform(frame, tr)
+}
 
+func (v *viewerRuntime) renderFrameWithTransform(frame *media.Frame, tr term.CanvasTransform) error {
 	width, height, data := frame.Width, frame.Height, frame.Data
 	if tr.Active() {
 		scaled := term.ScaleAspectFitRGBA(term.RGBAImage{
@@ -900,11 +828,7 @@ func (v *viewerRuntime) renderDecodedFrame(frame *media.Frame) error {
 		}, tr)
 		width, height, data = scaled.Width, scaled.Height, scaled.Data
 	}
-	if err := v.renderer.RenderRGBA(width, height, data); err != nil {
-		return err
-	}
-	_ = v.topBar.PlaceCursor()
-	return nil
+	return v.renderer.RenderRGBA(width, height, data)
 }
 
 func isExpectedClose(ctx context.Context, err error) bool {
@@ -912,36 +836,6 @@ func isExpectedClose(ctx context.Context, err error) bool {
 		return true
 	}
 	return errors.Is(err, io.EOF) || errors.Is(err, transport.ErrSessionClosed) || errors.Is(err, context.Canceled)
-}
-
-func preferredCodecs(primary media.Codec) []string {
-	switch primary {
-	case media.CodecVP8:
-		return []string{string(media.CodecVP8), string(media.CodecH264)}
-	default:
-		return []string{string(media.CodecH264), string(media.CodecVP8)}
-	}
-}
-
-type pipeReadWriter struct {
-	pipe *ssh.Pipe
-}
-
-func (p pipeReadWriter) Read(b []byte) (int, error) {
-	return p.pipe.Stdout.Read(b)
-}
-
-func (p pipeReadWriter) Write(b []byte) (int, error) {
-	return p.pipe.Stdin.Write(b)
-}
-
-type closeFunc func() error
-
-func (f closeFunc) Close() error {
-	if f == nil {
-		return nil
-	}
-	return f()
 }
 
 func Run(ctx context.Context, cfg Config) error {

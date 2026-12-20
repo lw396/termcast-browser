@@ -33,11 +33,6 @@ func testServerHelloRoundTrip(t *testing.T) {
 	orig := ServerHello{
 		Version: Version,
 		Codec:   "h264",
-		QUIC: &QUICHint{
-			Addrs:        []string{"10.0.0.1:9443"},
-			CertSHA256:   "abc123",
-			OneTimeToken: "tok-1",
-		},
 	}
 	raw, err := orig.Marshal()
 	if err != nil {
@@ -47,10 +42,7 @@ func testServerHelloRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UnmarshalServerHello() error = %v", err)
 	}
-	if got.Version != orig.Version || got.Codec != orig.Codec || got.Error != "" {
+	if got != orig {
 		t.Fatalf("got = %+v, want %+v", got, orig)
-	}
-	if got.QUIC == nil || got.QUIC.CertSHA256 != "abc123" || got.QUIC.OneTimeToken != "tok-1" {
-		t.Fatalf("QUIC = %+v, want %+v", got.QUIC, orig.QUIC)
 	}
 }

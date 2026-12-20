@@ -2,7 +2,6 @@ package chrome
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
 	"github.com/lw396/termcast-browser/internal/protocol"
@@ -11,7 +10,7 @@ import (
 func (c *Client) DispatchMouse(ctx context.Context, evt protocol.MouseEvent) error {
 	sessionID := c.focusedSessionID()
 	if sessionID == "" {
-		return errors.New("chrome: no focused page attached")
+		return errNoFocusedPage
 	}
 
 	params, err := buildCDPMouseParams(evt)
@@ -29,7 +28,7 @@ func (c *Client) DispatchMouse(ctx context.Context, evt protocol.MouseEvent) err
 func (c *Client) DispatchKey(ctx context.Context, evt protocol.KeyEvent) error {
 	sessionID := c.focusedSessionID()
 	if sessionID == "" {
-		return errors.New("chrome: no focused page attached")
+		return errNoFocusedPage
 	}
 
 	params, err := buildCDPKeyParams(evt)
@@ -45,15 +44,21 @@ func (c *Client) DispatchKey(ctx context.Context, evt protocol.KeyEvent) error {
 }
 
 func (c *Client) SetViewport(ctx context.Context, evt protocol.ResizeEvent) error {
+	if evt.Width <= 0 || evt.Height <= 0 {
+		return fmt.Errorf("chrome: invalid viewport %dx%d", evt.Width, evt.Height)
+	}
+
 	c.mu.Lock()
-	c.lastViewport = evt
 	sessionID := c.sessionID
 	focused := c.pages[c.focusedPageID]
 	isAgent := focused != nil && focused.kind == protocol.WorkspaceAgent
+	if sessionID != "" && isAgent {
+		c.lastViewport = evt
+	}
 	c.mu.Unlock()
 
 	if sessionID == "" {
-		return errors.New("chrome: no focused page attached")
+		return errNoFocusedPage
 	}
 	if isAgent {
 		return nil

@@ -6,6 +6,7 @@ import (
 
 	"github.com/lw396/termcast-browser/internal/attach"
 	"github.com/lw396/termcast-browser/internal/media"
+	"github.com/lw396/termcast-browser/internal/ssh"
 	"github.com/urfave/cli/v2"
 )
 
@@ -24,12 +25,12 @@ func attachFlags() []cli.Flag {
 		&cli.StringFlag{
 			Name:  "ssh-bin",
 			Usage: "SSH executable used to connect to the remote host",
-			Value: "ssh",
+			Value: ssh.DefaultSSHBin,
 		},
 		&cli.StringFlag{
 			Name:  "remote-bin",
 			Usage: "Path to termcast-browser binary on the remote host",
-			Value: "termcast-browser",
+			Value: ssh.DefaultRemoteBin,
 		},
 		&cli.StringFlag{
 			Name:  "socket",
@@ -38,7 +39,7 @@ func attachFlags() []cli.Flag {
 		&cli.StringFlag{
 			Name:  "codec",
 			Usage: "Preferred video codec (h264 or vp8)",
-			Value: string(media.CodecH264),
+			Value: string(media.DefaultCodec),
 		},
 	}
 }

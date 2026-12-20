@@ -23,22 +23,20 @@ func TestBuildArgs(t *testing.T) {
 		}
 	})
 
-	t.Run("includes socket, extra args, and quotes paths with spaces", func(t *testing.T) {
+	t.Run("includes socket and quotes paths with spaces and single quotes", func(t *testing.T) {
 		args, err := BuildArgs(ConnectConfig{
 			Host:       "prod-box",
 			RemoteBin:  "/opt/my bin/termcast-browser",
-			SocketPath: "/tmp/my socket/d.sock",
-			ExtraArgs:  []string{"-J", "bastion"},
+			SocketPath: "/tmp/o'reilly/d.sock",
 		})
 		if err != nil {
 			t.Fatalf("BuildArgs() error = %v", err)
 		}
 		want := []string{
 			"-T", "-e", "none",
-			"-J", "bastion",
 			"--", "prod-box",
 			"'/opt/my bin/termcast-browser'", "connect",
-			"--socket", "'/tmp/my socket/d.sock'",
+			"--socket", `'/tmp/o'\''reilly/d.sock'`,
 		}
 		if !slices.Equal(args, want) {
 			t.Fatalf("BuildArgs() = %q, want %q", args, want)
@@ -70,14 +68,14 @@ func TestConnectStreamsStdioViaSSHBinSeam(t *testing.T) {
 	}
 
 	payload := []byte("hello-binary-\x00\xff-stream")
-	if _, err := pipe.Stdin.Write(payload); err != nil {
-		t.Fatalf("Stdin.Write() error = %v", err)
+	if _, err := pipe.Write(payload); err != nil {
+		t.Fatalf("pipe.Write() error = %v", err)
 	}
-	if err := pipe.Stdin.Close(); err != nil {
-		t.Fatalf("Stdin.Close() error = %v", err)
+	if err := pipe.stdin.Close(); err != nil {
+		t.Fatalf("stdin.Close() error = %v", err)
 	}
-	if got, err := io.ReadAll(pipe.Stdout); err != nil || string(got) != string(payload) {
-		t.Fatalf("Stdout = (%q, %v), want %q", got, err, payload)
+	if got, err := io.ReadAll(pipe); err != nil || string(got) != string(payload) {
+		t.Fatalf("io.ReadAll(pipe) = (%q, %v), want %q", got, err, payload)
 	}
 	if err := pipe.Close(); err != nil {
 		t.Fatalf("pipe.Close() error = %v", err)

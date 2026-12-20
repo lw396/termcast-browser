@@ -102,8 +102,26 @@ func (h *Harness) StartServe(extraArgs ...string) (*exec.Cmd, error) {
 	return cmd, nil
 }
 
+func (h *Harness) StartServeReady(t *testing.T, ctx context.Context, extraArgs ...string) {
+	t.Helper()
+	serveCmd, err := h.StartServe(extraArgs...)
+	if err != nil {
+		t.Fatalf("StartServe() error = %v", err)
+	}
+	t.Cleanup(func() {
+		h.StopDaemon()
+		_ = serveCmd.Wait()
+	})
+	if err := h.WaitForSocket(ctx, 15*time.Second); err != nil {
+		t.Fatalf("WaitForSocket() error = %v", err)
+	}
+}
+
 func (h *Harness) RunCommand(ctx context.Context, args ...string) (CommandResult, error) {
-	cmd := exec.CommandContext(ctx, h.BinaryPath, args...)
+	return runCommand(exec.CommandContext(ctx, h.BinaryPath, args...))
+}
+
+func runCommand(cmd *exec.Cmd) (CommandResult, error) {
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -118,9 +136,19 @@ func (h *Harness) RunCommand(ctx context.Context, args ...string) (CommandResult
 	}
 	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
 		res.ExitCode = exitErr.ExitCode()
-		return res, err
 	}
 	return res, err
+}
+
+func waitUntil(timeout time.Duration, pred func() bool) bool {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if pred() {
+			return true
+		}
+		time.Sleep(defaultPollInterval)
+	}
+	return false
 }
 
 func (h *Harness) StartAttach(ctx context.Context, size pty.Winsize, extraArgs ...string) (*PTYProcess, error) {

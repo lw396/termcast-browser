@@ -2,6 +2,7 @@ package media
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
 	"errors"
 	"fmt"
@@ -22,15 +23,17 @@ type Decoder interface {
 }
 
 type FFmpegDecoder struct {
-	mu     sync.Mutex
-	spec   codecSpec
-	bin    string
-	proc   *ffmpegProc
-	closed bool
+	mu           sync.Mutex
+	codec        Codec
+	spec         codecSpec
+	bin          string
+	proc         *ffmpegProc
+	streamHeader []byte
+	closed       bool
 }
 
 func NewFFmpegDecoder(cfg DecoderConfig) (*FFmpegDecoder, error) {
-	cfg.Codec = cmp.Or(cfg.Codec, CodecH264)
+	cfg.Codec = cmp.Or(cfg.Codec, DefaultCodec)
 	spec, err := lookupCodecSpec(cfg.Codec)
 	if err != nil {
 		return nil, err
@@ -40,8 +43,9 @@ func NewFFmpegDecoder(cfg DecoderConfig) (*FFmpegDecoder, error) {
 		return nil, err
 	}
 	return &FFmpegDecoder{
-		spec: spec,
-		bin:  bin,
+		codec: cfg.Codec,
+		spec:  spec,
+		bin:   bin,
 	}, nil
 }
 
@@ -57,37 +61,93 @@ func (d *FFmpegDecoder) Decode(pkt *EncodedPacket) (*Frame, error) {
 		return nil, errors.New("media: decoder closed")
 	}
 
-	codec := cmp.Or(pkt.Codec, d.spec.codec)
+	codec := cmp.Or(pkt.Codec, d.codec)
 	spec, err := lookupCodecSpec(codec)
 	if err != nil {
 		return nil, err
 	}
 
-	hasHeader := isStreamHeader(spec, pkt.Data)
-	if d.proc == nil || spec.codec != d.spec.codec {
-		if !hasHeader {
-			return nil, ErrAwaitingKeyFrame
-		}
-		d.spec = spec
-		if err := d.restartLocked(); err != nil {
-			return nil, err
-		}
-	} else if hasHeader {
-		if err := d.restartLocked(); err != nil {
-			return nil, err
-		}
+	payload, err := d.preparePacketLocked(codec, spec, pkt.Data)
+	if err != nil {
+		return nil, err
 	}
 
-	if _, err := d.proc.stdin.Write(pkt.Data); err != nil {
-		return nil, d.proc.wrapError("write packet", err)
+	if _, err := d.proc.stdin.Write(payload); err != nil {
+		wrapped := d.proc.wrapError("write packet", err)
+		d.resetProcLocked()
+		return nil, wrapped
 	}
 
 	frame, err := readPAMFrame(d.proc.stdout)
 	if err != nil {
-		return nil, d.proc.wrapError("read decoded frame", err)
+		wrapped := d.proc.wrapError("read decoded frame", err)
+		d.resetProcLocked()
+		return nil, wrapped
 	}
 	frame.Timestamp = pkt.Timestamp
 	return frame, nil
+}
+
+func (d *FFmpegDecoder) resetProcLocked() {
+	if d.proc != nil {
+		d.proc.stop()
+		d.proc = nil
+	}
+	d.streamHeader = nil
+}
+
+func (d *FFmpegDecoder) preparePacketLocked(codec Codec, spec codecSpec, data []byte) ([]byte, error) {
+	hasHeader := isStreamHeader(spec, data)
+	if d.proc == nil || codec != d.codec {
+		if !hasHeader {
+			return nil, ErrAwaitingKeyFrame
+		}
+		d.codec = codec
+		d.spec = spec
+		d.streamHeader = extractStreamHeader(spec, data)
+		if err := d.restartLocked(); err != nil {
+			return nil, err
+		}
+		return data, nil
+	}
+	if !hasHeader {
+		return data, nil
+	}
+	if len(d.streamHeader) > 0 && bytes.HasPrefix(data, d.streamHeader) && len(data) > len(d.streamHeader) {
+		return data[len(d.streamHeader):], nil
+	}
+	d.streamHeader = extractStreamHeader(spec, data)
+	if err := d.restartLocked(); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+func extractStreamHeader(spec codecSpec, data []byte) []byte {
+	if spec.container == "ivf" {
+		if len(data) < ivfHeaderSize {
+			return nil
+		}
+		return bytes.Clone(data[:ivfHeaderSize])
+	}
+	if len(data) < flvHeaderSize {
+		return nil
+	}
+	offset := flvHeaderSize
+	for offset+flvTagHeaderSize <= len(data) {
+		tagType := data[offset]
+		tagSize := int(data[offset+1])<<16 | int(data[offset+2])<<8 | int(data[offset+3])
+		payloadStart := offset + flvTagHeaderSize
+		nextOffset := payloadStart + tagSize + flvPrevTagSize
+		if nextOffset > len(data) {
+			return nil
+		}
+		if tagType == flvTagTypeVideo && tagSize >= 2 && data[payloadStart+1] == 1 {
+			return bytes.Clone(data[:offset])
+		}
+		offset = nextOffset
+	}
+	return nil
 }
 
 func (d *FFmpegDecoder) Close() error {
@@ -101,12 +161,13 @@ func (d *FFmpegDecoder) Close() error {
 	d.proc = nil
 	d.mu.Unlock()
 
-	return proc.stop()
+	proc.stop()
+	return nil
 }
 
 func (d *FFmpegDecoder) restartLocked() error {
 	if d.proc != nil {
-		_ = d.proc.stop()
+		d.proc.stop()
 		d.proc = nil
 	}
 
@@ -191,11 +252,23 @@ func readPAMHeader(r *bufio.Reader) (pamHeader, error) {
 		}
 		switch key {
 		case "WIDTH":
-			hdr.width, _ = strconv.Atoi(strings.TrimSpace(val))
+			v, err := strconv.Atoi(strings.TrimSpace(val))
+			if err != nil {
+				return pamHeader{}, fmt.Errorf("media: invalid PAM WIDTH %q: %w", val, err)
+			}
+			hdr.width = v
 		case "HEIGHT":
-			hdr.height, _ = strconv.Atoi(strings.TrimSpace(val))
+			v, err := strconv.Atoi(strings.TrimSpace(val))
+			if err != nil {
+				return pamHeader{}, fmt.Errorf("media: invalid PAM HEIGHT %q: %w", val, err)
+			}
+			hdr.height = v
 		case "DEPTH":
-			hdr.depth, _ = strconv.Atoi(strings.TrimSpace(val))
+			v, err := strconv.Atoi(strings.TrimSpace(val))
+			if err != nil {
+				return pamHeader{}, fmt.Errorf("media: invalid PAM DEPTH %q: %w", val, err)
+			}
+			hdr.depth = v
 		}
 	}
 }

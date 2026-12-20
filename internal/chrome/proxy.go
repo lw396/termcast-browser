@@ -18,14 +18,14 @@ import (
 )
 
 const (
-	defaultProxyListenAddr = "127.0.0.1:9222"
-	defaultAgentSpace      = "agent"
-	userSpaceName          = "user"
+	DefaultProxyListenAddr = "127.0.0.1:9222"
 	proxyShutdownTimeout   = 2 * time.Second
 	proxyHTTPBodyLimit     = 8 << 20
 	cdpServerErrorCode     = -32000
 	internalCDPReqIDBase   = 1 << 29
 	maxDestroyedTombstones = 4096
+	errNoSuchTargetID      = "No such target id"
+	errNoTargetFound       = "No target with given id found"
 )
 
 type ProxyConfig struct {
@@ -40,8 +40,6 @@ type trackedPage struct {
 	kind   protocol.WorkspaceKind
 	title  string
 	url    string
-	width  int
-	height int
 	order  int64
 }
 
@@ -57,7 +55,7 @@ type targetOwner struct {
 }
 
 type Proxy struct {
-	cfg          ProxyConfig
+	listenAddr   string
 	defaultSpace string
 	httpClient   *http.Client
 
@@ -70,7 +68,6 @@ type Proxy struct {
 	boundAddr       string
 	server          *http.Server
 	listener        net.Listener
-	focusedPageID   string
 	nextOrder       int64
 	pages           map[string]*trackedPage
 	hiddenTargets   map[string]struct{}
@@ -82,11 +79,11 @@ type Proxy struct {
 }
 
 func NewProxy(cfg ProxyConfig) *Proxy {
-	defaultSpace := cmp.Or(strings.TrimSpace(cfg.DefaultSpace), defaultAgentSpace)
+	defaultSpace := cmp.Or(strings.TrimSpace(cfg.DefaultSpace), protocol.DefaultAgentSpace)
 	return &Proxy{
-		cfg:             cfg,
+		listenAddr:      cmp.Or(cfg.ListenAddr, DefaultProxyListenAddr),
 		defaultSpace:    defaultSpace,
-		httpClient:      &http.Client{Timeout: 10 * time.Second},
+		httpClient:      &http.Client{Timeout: cdpHTTPTimeout},
 		ready:           make(chan struct{}),
 		upstreamHost:    normalizeUpstreamHost(cfg.UpstreamAddr),
 		pages:           make(map[string]*trackedPage),
@@ -104,10 +101,7 @@ func (p *Proxy) Ready() <-chan struct{} {
 func (p *Proxy) Addr() string {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	if p.boundAddr != "" {
-		return p.boundAddr
-	}
-	return cmp.Or(p.cfg.ListenAddr, defaultProxyListenAddr)
+	return cmp.Or(p.boundAddr, p.listenAddr)
 }
 
 func (p *Proxy) SetUpstream(addr string) {
@@ -120,7 +114,6 @@ func (p *Proxy) SetUpstream(addr string) {
 		clear(p.hiddenTargets)
 		clear(p.destroyedOwners)
 		p.destroyedOrder = nil
-		p.focusedPageID = ""
 	}
 	p.mu.Unlock()
 	if changed {
@@ -139,20 +132,26 @@ func (p *Proxy) RegisterUserPage(targetID string) {
 		if existing.kind == protocol.WorkspaceAgent {
 			return
 		}
-		existing.space = userSpaceName
+		existing.space = protocol.UserSpace
 		existing.kind = protocol.WorkspaceUser
-	} else {
-		p.nextOrder++
-		p.pages[targetID] = &trackedPage{
-			pageID: targetID,
-			space:  userSpaceName,
-			kind:   protocol.WorkspaceUser,
-			order:  p.nextOrder,
-		}
+		return
 	}
-	if p.focusedPageID == "" {
-		p.focusedPageID = targetID
+	p.nextOrder++
+	p.pages[targetID] = &trackedPage{
+		pageID: targetID,
+		space:  protocol.UserSpace,
+		kind:   protocol.WorkspaceUser,
+		order:  p.nextOrder,
 	}
+}
+
+func (p *Proxy) RegisterAgentPage(space string, page protocol.PageSummary) {
+	resolved := cmp.Or(strings.TrimSpace(space), page.Space, p.defaultSpace)
+	p.registerAgentPage(resolved, targetMeta{
+		targetID: page.PageID,
+		title:    page.Title,
+		url:      page.URL,
+	})
 }
 
 func (p *Proxy) IsAgentPage(targetID string) bool {
@@ -165,13 +164,19 @@ func (p *Proxy) IsAgentPage(targetID string) bool {
 	return ok && pg.kind == protocol.WorkspaceAgent
 }
 
-func (p *Proxy) AgentPages() []protocol.PageSummary {
-	state := p.WorkspaceState()
-	var out []protocol.PageSummary
-	for _, pg := range state.Pages {
-		if pg.Kind == protocol.WorkspaceAgent {
-			out = append(out, pg)
+func (p *Proxy) agentPages() []protocol.PageSummary {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	var tracked []*trackedPage
+	for _, pg := range p.pages {
+		if pg.kind == protocol.WorkspaceAgent {
+			tracked = append(tracked, pg)
 		}
+	}
+	slices.SortFunc(tracked, compareTrackedPages)
+	out := make([]protocol.PageSummary, 0, len(tracked))
+	for _, pg := range tracked {
+		out = append(out, p.summaryLocked(pg))
 	}
 	return out
 }
@@ -200,13 +205,10 @@ func (p *Proxy) UnregisterPage(targetID string) {
 	if existed {
 		p.recordDestroyedOwnerLocked(targetID, targetOwner{kind: pg.kind, space: pg.space})
 	} else if _, hidden := p.hiddenTargets[targetID]; hidden {
-		p.recordDestroyedOwnerLocked(targetID, targetOwner{kind: protocol.WorkspaceUser, space: userSpaceName})
+		p.recordDestroyedOwnerLocked(targetID, targetOwner{kind: protocol.WorkspaceUser, space: protocol.UserSpace})
 	}
 	delete(p.pages, targetID)
 	delete(p.hiddenTargets, targetID)
-	if p.focusedPageID == targetID {
-		p.focusedPageID = ""
-	}
 	p.mu.Unlock()
 	if existed {
 		p.notifyState()
@@ -225,15 +227,9 @@ func (p *Proxy) recordDestroyedOwnerLocked(targetID string, owner targetOwner) {
 	}
 }
 
-func (p *Proxy) SetFocusedPage(targetID string) {
-	p.mu.Lock()
-	p.focusedPageID = targetID
-	p.mu.Unlock()
-}
-
 func (p *Proxy) SetAgentPaused(space string, paused bool) error {
 	resolved := cmp.Or(strings.TrimSpace(space), p.defaultSpace)
-	if resolved == userSpaceName {
+	if resolved == protocol.UserSpace {
 		return errors.New("chrome: cannot pause User Space")
 	}
 	p.mu.Lock()
@@ -250,7 +246,7 @@ func (p *Proxy) SetAgentPaused(space string, paused bool) error {
 	return nil
 }
 
-func (p *Proxy) IsAgentPaused(space string) bool {
+func (p *Proxy) isAgentPaused(space string) bool {
 	resolved := cmp.Or(strings.TrimSpace(space), p.defaultSpace)
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -263,6 +259,17 @@ func (p *Proxy) WorkspaceState() protocol.WorkspaceState {
 	return p.workspaceStateLocked()
 }
 
+func (p *Proxy) summaryLocked(pg *trackedPage) protocol.PageSummary {
+	return protocol.PageSummary{
+		PageID:      pg.pageID,
+		Space:       pg.space,
+		Kind:        pg.kind,
+		Title:       pg.title,
+		URL:         pg.url,
+		AgentPaused: pg.kind == protocol.WorkspaceAgent && p.pausedSpaces[pg.space],
+	}
+}
+
 func (p *Proxy) workspaceStateLocked() protocol.WorkspaceState {
 	tracked := make([]*trackedPage, 0, len(p.pages))
 	for _, pg := range p.pages {
@@ -272,21 +279,9 @@ func (p *Proxy) workspaceStateLocked() protocol.WorkspaceState {
 
 	pages := make([]protocol.PageSummary, 0, len(tracked))
 	for _, pg := range tracked {
-		pages = append(pages, protocol.PageSummary{
-			PageID:      pg.pageID,
-			Space:       pg.space,
-			Kind:        pg.kind,
-			Title:       pg.title,
-			URL:         pg.url,
-			AgentPaused: pg.kind == protocol.WorkspaceAgent && p.pausedSpaces[pg.space],
-			Width:       pg.width,
-			Height:      pg.height,
-		})
+		pages = append(pages, p.summaryLocked(pg))
 	}
-	return protocol.WorkspaceState{
-		FocusedPageID: p.focusedPageID,
-		Pages:         pages,
-	}
+	return protocol.WorkspaceState{Pages: pages}
 }
 
 func (p *Proxy) notifyState() {
@@ -308,10 +303,9 @@ func (p *Proxy) notifyState() {
 }
 
 func (p *Proxy) Serve(ctx context.Context) error {
-	listenAddr := cmp.Or(p.cfg.ListenAddr, defaultProxyListenAddr)
-	ln, err := net.Listen("tcp", listenAddr)
+	ln, err := net.Listen("tcp", p.listenAddr)
 	if err != nil {
-		return fmt.Errorf("chrome: listen cdp proxy %s: %w", listenAddr, err)
+		return fmt.Errorf("chrome: listen cdp proxy %s: %w", p.listenAddr, err)
 	}
 
 	srv := &http.Server{Handler: http.HandlerFunc(p.serveHTTP)}

@@ -106,8 +106,8 @@ func TestStreamSessionSlowReceiverDropsOldVideo(t *testing.T) {
 	defer cancel()
 
 	clientConn, serverConn := newPipePair(t)
-	clientSess := NewStreamSession(clientConn, clientConn, clientConn)
-	serverSess := NewStreamSession(serverConn, serverConn, serverConn)
+	clientSess := NewStreamSession(clientConn)
+	serverSess := NewStreamSession(serverConn)
 	t.Cleanup(func() {
 		_ = clientSess.Close()
 		_ = serverSess.Close()
@@ -130,12 +130,9 @@ func TestStreamSessionSlowReceiverDropsOldVideo(t *testing.T) {
 		t.Fatalf("RecvControl() = %+v, err = %v", gotCtrl, err)
 	}
 
-	pkt, err := clientSess.RecvVideo(ctx)
-	if err != nil {
-		t.Fatalf("RecvVideo() error = %v", err)
-	}
-	if seq := packetSeq(pkt); seq == 0 {
-		t.Fatalf("expected old video frames dropped under backpressure, got first seq=%d", seq)
+	received, lastSeq := drainReceivedVideoUntil(t, ctx, clientSess, 63)
+	if received == 0 || received >= 64 || lastSeq != 63 {
+		t.Fatalf("received=%d lastSeq=%d, want 0<received<64 and lastSeq=63", received, lastSeq)
 	}
 }
 
@@ -146,8 +143,8 @@ func TestStreamSessionSlowWriterDropsOldVideoAndPrioritizesControl(t *testing.T)
 	pr, pw := io.Pipe()
 	br, bw := io.Pipe()
 	gate := newGatedWriter(pw)
-	clientSess := NewStreamSession(pr, io.Discard, pr)
-	serverSess := NewStreamSession(br, gate, multiCloser{pw, bw})
+	clientSess := NewStreamSession(splitRWC{pr, io.Discard, pr})
+	serverSess := NewStreamSession(splitRWC{br, gate, multiCloser{pw, bw}})
 	t.Cleanup(func() {
 		gate.Release()
 		_ = clientSess.Close()
@@ -180,7 +177,7 @@ func TestStreamSessionSlowWriterDropsOldVideoAndPrioritizesControl(t *testing.T)
 		t.Fatalf("RecvControl() = %+v, err = %v", gotCtrl, err)
 	}
 
-	received, lastSeq := drainReceivedVideo(t, ctx, clientSess)
+	received, lastSeq := drainReceivedVideoUntil(t, ctx, clientSess, 39)
 	if received == 0 || received >= 40 || lastSeq != 39 {
 		t.Fatalf("received=%d lastSeq=%d, want 0<received<40 and lastSeq=39", received, lastSeq)
 	}
@@ -188,7 +185,7 @@ func TestStreamSessionSlowWriterDropsOldVideoAndPrioritizesControl(t *testing.T)
 
 func TestStreamSessionSendVideoFailsWhenClosed(t *testing.T) {
 	clientConn, serverConn := newPipePair(t)
-	sess := NewStreamSession(clientConn, clientConn, clientConn)
+	sess := NewStreamSession(clientConn)
 	_ = serverConn.Close()
 	_ = sess.Close()
 
@@ -200,8 +197,8 @@ func TestStreamSessionSendVideoFailsWhenClosed(t *testing.T) {
 func TestStreamSessionDrainsBufferedControlOnEOF(t *testing.T) {
 	ctx := t.Context()
 	clientConn, serverConn := newPipePair(t)
-	clientSess := NewStreamSession(clientConn, clientConn, clientConn)
-	serverSess := NewStreamSession(serverConn, serverConn, serverConn)
+	clientSess := NewStreamSession(clientConn)
+	serverSess := NewStreamSession(serverConn)
 	t.Cleanup(func() {
 		_ = clientSess.Close()
 		_ = serverSess.Close()
@@ -252,8 +249,8 @@ func newHandshakedSessions(t *testing.T, ctx context.Context) (*StreamSession, *
 	}
 	wg.Wait()
 
-	clientSess := NewStreamSession(clientConn, clientConn, clientConn)
-	serverSess := NewStreamSession(serverConn, serverConn, serverConn)
+	clientSess := NewStreamSession(clientConn)
+	serverSess := NewStreamSession(serverConn)
 	t.Cleanup(func() {
 		_ = clientSess.Close()
 		_ = serverSess.Close()
@@ -261,21 +258,19 @@ func newHandshakedSessions(t *testing.T, ctx context.Context) (*StreamSession, *
 	return clientSess, serverSess
 }
 
-func drainReceivedVideo(t *testing.T, ctx context.Context, sess *StreamSession) (int, int) {
+func drainReceivedVideoUntil(t *testing.T, ctx context.Context, sess *StreamSession, targetSeq int) (int, int) {
 	t.Helper()
 	var count, lastSeq int
 	for {
-		readCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
-		pkt, err := sess.RecvVideo(readCtx)
-		cancel()
-		if errors.Is(err, context.DeadlineExceeded) {
-			return count, lastSeq
-		}
+		pkt, err := sess.RecvVideo(ctx)
 		if err != nil {
-			t.Fatalf("RecvVideo() error = %v", err)
+			t.Fatalf("RecvVideo() error = %v (count=%d lastSeq=%d)", err, count, lastSeq)
 		}
 		count++
 		lastSeq = packetSeq(pkt)
+		if lastSeq == targetSeq {
+			return count, lastSeq
+		}
 	}
 }
 
@@ -354,4 +349,10 @@ func (g *gatedWriter) Write(p []byte) (int, error) {
 		<-release
 	}
 	return g.w.Write(p)
+}
+
+type splitRWC struct {
+	io.Reader
+	io.Writer
+	io.Closer
 }

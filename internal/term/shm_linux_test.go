@@ -23,6 +23,7 @@ func TestSHMBufferCreateWriteReadAndUnlink(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSHMBuffer() error = %v", err)
 	}
+	t.Cleanup(func() { _ = buf.Close() })
 	if buf.Name() != name || len(buf.Bytes()) != 16 {
 		t.Fatalf("buf = (%q, len %d), want (%q, 16)", buf.Name(), len(buf.Bytes()), name)
 	}

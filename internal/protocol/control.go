@@ -1,6 +1,10 @@
 package protocol
 
-import json "encoding/json/v2"
+import (
+	"cmp"
+	json "encoding/json/v2"
+	"slices"
+)
 
 type MessageType string
 
@@ -67,11 +71,7 @@ type KeyEvent struct {
 	Modifiers Modifiers `json:"modifiers,omitzero"`
 }
 
-type ResizeEvent struct {
-	Width             int     `json:"width"`
-	Height            int     `json:"height"`
-	DeviceScaleFactor float64 `json:"device_scale_factor,omitzero"`
-}
+type ResizeEvent = Viewport
 
 type NavigateAction string
 
@@ -111,6 +111,9 @@ type WorkspaceKind string
 const (
 	WorkspaceUser  WorkspaceKind = "user"
 	WorkspaceAgent WorkspaceKind = "agent"
+
+	UserSpace         = "user"
+	DefaultAgentSpace = "agent"
 )
 
 type PageSummary struct {
@@ -124,9 +127,67 @@ type PageSummary struct {
 	Height      int           `json:"height,omitzero"`
 }
 
+func (p PageSummary) EffectiveSpace() string {
+	if p.Space != "" {
+		return p.Space
+	}
+	if p.Kind == WorkspaceUser {
+		return UserSpace
+	}
+	return DefaultAgentSpace
+}
+
 type WorkspaceState struct {
 	FocusedPageID string        `json:"focused_page_id,omitempty"`
 	Pages         []PageSummary `json:"pages,omitempty"`
+}
+
+func (s WorkspaceState) FocusedPage() (PageSummary, bool) {
+	if s.FocusedPageID == "" {
+		return PageSummary{}, false
+	}
+	idx := slices.IndexFunc(s.Pages, func(p PageSummary) bool {
+		return p.PageID == s.FocusedPageID
+	})
+	if idx < 0 {
+		return PageSummary{}, false
+	}
+	return s.Pages[idx], true
+}
+
+func (s WorkspaceState) AdjacentPageID(delta int) string {
+	n := len(s.Pages)
+	if n <= 1 {
+		return ""
+	}
+	idx := slices.IndexFunc(s.Pages, func(p PageSummary) bool {
+		return p.PageID == s.FocusedPageID
+	})
+	if idx < 0 {
+		return s.Pages[0].PageID
+	}
+	next := (idx + delta) % n
+	if next < 0 {
+		next += n
+	}
+	return s.Pages[next].PageID
+}
+
+func (s WorkspaceState) IsSpacePaused(space string) bool {
+	target := cmp.Or(space, DefaultAgentSpace)
+	return slices.ContainsFunc(s.Pages, func(p PageSummary) bool {
+		return p.Kind == WorkspaceAgent && p.EffectiveSpace() == target && p.AgentPaused
+	})
+}
+
+func (s WorkspaceState) AgentPages() []PageSummary {
+	var pages []PageSummary
+	for _, p := range s.Pages {
+		if p.Kind == WorkspaceAgent {
+			pages = append(pages, p)
+		}
+	}
+	return pages
 }
 
 type ControlMessage struct {

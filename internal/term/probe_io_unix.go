@@ -1,4 +1,4 @@
-//go:build !linux
+//go:build unix
 
 package term
 
@@ -7,12 +7,39 @@ import (
 	"errors"
 	"io"
 	"os"
+	"sync"
 	"syscall"
 	"time"
+
+	xterm "golang.org/x/term"
 )
 
-func enterProbeTTY(_ *os.File) func() {
-	return func() {}
+func enterProbeTTY(f *os.File) func() {
+	if f == nil {
+		return func() {}
+	}
+	rawConn, err := f.SyscallConn()
+	if err != nil {
+		return func() {}
+	}
+
+	var saved *xterm.State
+	_ = rawConn.Control(func(fd uintptr) {
+		if !xterm.IsTerminal(int(fd)) {
+			return
+		}
+		if st, err := xterm.MakeRaw(int(fd)); err == nil {
+			saved = st
+		}
+	})
+	if saved == nil {
+		return func() {}
+	}
+	return sync.OnceFunc(func() {
+		_ = rawConn.Control(func(fd uintptr) {
+			_ = xterm.Restore(int(fd), saved)
+		})
+	})
 }
 
 func readNonblockFile(ctx context.Context, f *os.File, deadline time.Time, buf []byte) (int, error) {
@@ -21,21 +48,33 @@ func readNonblockFile(ctx context.Context, f *os.File, deadline time.Time, buf [
 		return 0, err
 	}
 
+	restore, err := setRawNonblock(rawConn)
+	if err != nil {
+		return 0, err
+	}
+	defer restore()
+
+	return pollRawRead(ctx, rawConn, deadline, buf)
+}
+
+func setRawNonblock(rawConn syscall.RawConn) (func(), error) {
 	var setErr error
 	if err := rawConn.Control(func(fd uintptr) {
 		setErr = syscall.SetNonblock(int(fd), true)
 	}); err != nil {
-		return 0, err
+		return nil, err
 	}
 	if setErr != nil {
-		return 0, setErr
+		return nil, setErr
 	}
-	defer func() {
+	return func() {
 		_ = rawConn.Control(func(fd uintptr) {
 			_ = syscall.SetNonblock(int(fd), false)
 		})
-	}()
+	}, nil
+}
 
+func pollRawRead(ctx context.Context, rawConn syscall.RawConn, deadline time.Time, buf []byte) (int, error) {
 	for {
 		var n int
 		var readErr error

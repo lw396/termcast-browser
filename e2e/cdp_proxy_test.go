@@ -149,17 +149,7 @@ func startIsolatedServeForE2E(t *testing.T, ctx context.Context, initialURL stri
 	t.Helper()
 	cdpAddr := ReserveLocalAddr(t)
 	h := NewHarness(t, testBinaryPath)
-	serveCmd, err := h.StartServe("--cdp-addr", cdpAddr, "--initial-url", initialURL)
-	if err != nil {
-		t.Fatalf("StartServe() error = %v", err)
-	}
-	t.Cleanup(func() {
-		h.StopDaemon()
-		_ = serveCmd.Wait()
-	})
-	if err := h.WaitForSocket(ctx, 15*time.Second); err != nil {
-		t.Fatalf("WaitForSocket() error = %v", err)
-	}
+	h.StartServeReady(t, ctx, "--cdp-addr", cdpAddr, "--initial-url", initialURL)
 	select {
 	case <-readyCh:
 	case <-ctx.Done():

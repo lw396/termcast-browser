@@ -70,17 +70,7 @@ func runKittyGraphicsModeE2E(t *testing.T, sc kittyModeScenario) {
 	defer cancel()
 
 	h := NewHarness(t, testBinaryPath)
-	serveCmd, err := h.StartServe("--initial-url", sc.pageURL, "--codec", "vp8")
-	if err != nil {
-		t.Fatalf("StartServe() error = %v", err)
-	}
-	t.Cleanup(func() {
-		h.StopDaemon()
-		_ = serveCmd.Wait()
-	})
-	if err := h.WaitForSocket(ctx, 15*time.Second); err != nil {
-		t.Fatalf("WaitForSocket() error = %v", err)
-	}
+	h.StartServeReady(t, ctx, "--initial-url", sc.pageURL, "--codec", "vp8")
 
 	viewer, err := h.StartAttach(ctx, pty.Winsize{Rows: 30, Cols: 100, X: 1000, Y: 600}, "--codec", "vp8")
 	if err != nil {

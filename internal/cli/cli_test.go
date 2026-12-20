@@ -22,4 +22,7 @@ func TestCLIAttachRequiresHost(t *testing.T) {
 	if err == nil {
 		t.Fatal("cli attach without host error = nil, want error")
 	}
+	if !strings.Contains(err.Error(), "<ssh-host>") {
+		t.Fatalf("cli attach error = %q, want missing <ssh-host> message", err.Error())
+	}
 }

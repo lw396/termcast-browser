@@ -96,7 +96,7 @@ func TestRendererChunksLargePayloadAt4096Bytes(t *testing.T) {
 	}
 }
 
-func TestRendererValidationAndClear(t *testing.T) {
+func TestRendererValidation(t *testing.T) {
 	var out bytes.Buffer
 	r := term.NewRenderer(&out)
 
@@ -105,12 +105,6 @@ func TestRendererValidationAndClear(t *testing.T) {
 	}
 	if err := r.RenderRGBA(4, 4, make([]byte, 10)); err == nil {
 		t.Fatal("RenderRGBA with short buffer error = nil, want error")
-	}
-	if err := r.Clear(); err != nil {
-		t.Fatalf("Clear() error = %v", err)
-	}
-	if !strings.Contains(out.String(), "\x1b_Ga=d,d=a") {
-		t.Fatalf("Clear() output = %q, want Kitty delete sequence", out.String())
 	}
 }
 
@@ -157,8 +151,9 @@ func TestRendererProbeSelectsSHMAndPreservesInterleavedInput(t *testing.T) {
 	if res.Mode != term.GraphicsModeSHM || r.Mode() != term.GraphicsModeSHM {
 		t.Fatalf("Probe mode = %q (renderer %q), want %q", res.Mode, r.Mode(), term.GraphicsModeSHM)
 	}
-	if string(res.Prefetched) != "hi\x1b[A!" {
-		t.Fatalf("Prefetched = %q, want %q", string(res.Prefetched), "hi\x1b[A!")
+	gotBuf := make([]byte, len("hi\x1b[A!"))
+	if _, err := io.ReadFull(res.Input, gotBuf); err != nil || string(gotBuf) != "hi\x1b[A!" {
+		t.Fatalf("Input read = (%q, %v), want %q", string(gotBuf), err, "hi\x1b[A!")
 	}
 	if _, err := os.Stat(probedSHMPath); !os.IsNotExist(err) {
 		t.Fatalf("probe shm %s not cleaned up after Probe(), err = %v", probedSHMPath, err)
@@ -306,8 +301,12 @@ func testProbeTimeoutPreservesTypedKeys(t *testing.T) {
 	r.SetProbeTimeout(35 * time.Millisecond)
 	t.Cleanup(func() { _ = r.Close() })
 	res, err := r.Probe(t.Context(), inR)
-	if err != nil || res.Mode != term.GraphicsModeInline || string(res.Prefetched) != "q\x1b" {
-		t.Fatalf("Probe() = (%q, %q, %v), want inline + q\\x1b", res.Mode, string(res.Prefetched), err)
+	if err != nil || res.Mode != term.GraphicsModeInline {
+		t.Fatalf("Probe() = (%q, %v), want inline", res.Mode, err)
+	}
+	gotBuf := make([]byte, 2)
+	if _, err := io.ReadFull(res.Input, gotBuf); err != nil || string(gotBuf) != "q\x1b" {
+		t.Fatalf("Input read = (%q, %v), want q\\x1b", string(gotBuf), err)
 	}
 }
 
@@ -495,27 +494,29 @@ func TestRendererInlineModeAlternatesImageIDsAndCleansPreviousOnResize(t *testin
 		t.Fatalf("frame 1 RenderRGBA() error = %v", err)
 	}
 	frame1Chunks := extractKittyAPCs(t, out.String())
-	if len(frame1Chunks) != 1 || frame1Chunks[0].params["i"] != "1" {
-		t.Fatalf("frame 1 chunks = %+v, want single i=1 chunk", frame1Chunks)
+	if len(frame1Chunks) != 1 || frame1Chunks[0].params["i"] == "" {
+		t.Fatalf("frame 1 chunks = %+v, want single chunk with image id", frame1Chunks)
 	}
+	id1 := frame1Chunks[0].params["i"]
 
+	r.SetCursorRestore(func() string { return "\x1b[2;14H\x1b[?25h" })
 	out.Reset()
 	if err := r.RenderRGBA(2, 2, makePatternRGBA(2, 2, 2)); err != nil {
 		t.Fatalf("frame 2 RenderRGBA() error = %v", err)
 	}
 	frame2Raw := out.String()
-	if !strings.HasPrefix(frame2Raw, "\x1b[?2026h") || !strings.HasSuffix(frame2Raw, "\x1b[?2026l") {
-		t.Fatalf("frame 2 missing sync output wrapper")
+	if !strings.HasPrefix(frame2Raw, "\x1b[?2026h") || !strings.HasSuffix(frame2Raw, "\x1b[2;14H\x1b[?25h\x1b[?2026l") {
+		t.Fatalf("frame 2 missing sync output wrapper or cursor restore: %q", frame2Raw)
 	}
 	frame2Chunks := extractKittyAPCs(t, frame2Raw)
 	if len(frame2Chunks) != 2 {
 		t.Fatalf("frame 2 chunks = %d, want 2", len(frame2Chunks))
 	}
-	if frame2Chunks[0].params["i"] != "2" {
-		t.Fatalf("frame 2 tx id = %q, want 2", frame2Chunks[0].params["i"])
+	if frame2Chunks[0].params["i"] == "" || frame2Chunks[0].params["i"] == id1 {
+		t.Fatalf("frame 2 tx id = %q, want distinct from frame 1 id %q", frame2Chunks[0].params["i"], id1)
 	}
-	if frame2Chunks[1].params["a"] != "d" || frame2Chunks[1].params["d"] != "I" || frame2Chunks[1].params["i"] != "1" {
-		t.Fatalf("frame 2 delete = %v, want a=d,d=I,i=1", frame2Chunks[1].params)
+	if frame2Chunks[1].params["a"] != "d" || frame2Chunks[1].params["d"] != "I" || frame2Chunks[1].params["i"] != id1 {
+		t.Fatalf("frame 2 delete = %v, want a=d,d=I,i=%s", frame2Chunks[1].params, id1)
 	}
 }
 
@@ -654,7 +655,8 @@ func TestRendererProbeParsesOSC10AndOSC11Colors(t *testing.T) {
 	if !res.Colors.HasBG || res.Colors.BG != wantBG {
 		t.Fatalf("Colors.BG = (%+v, %v), want (%+v, true)", res.Colors.BG, res.Colors.HasBG, wantBG)
 	}
-	if string(res.Prefetched) != "ab" {
-		t.Fatalf("Prefetched = %q, want %q", string(res.Prefetched), "ab")
+	gotBuf := make([]byte, 2)
+	if _, err := io.ReadFull(res.Input, gotBuf); err != nil || string(gotBuf) != "ab" {
+		t.Fatalf("Input read = (%q, %v), want %q", string(gotBuf), err, "ab")
 	}
 }

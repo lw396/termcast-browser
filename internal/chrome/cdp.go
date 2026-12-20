@@ -18,12 +18,15 @@ import (
 )
 
 const (
-	cdpReadLimit     = 64 << 20
-	cdpAckTimeout    = 2 * time.Second
-	cdpShutdownGrace = 1 * time.Second
+	cdpReadLimit  = 64 << 20
+	cdpAckTimeout = 2 * time.Second
+	aboutBlankURL = "about:blank"
 )
 
-var ErrClientClosed = errors.New("chrome: client closed")
+var (
+	ErrClientClosed  = errors.New("chrome: client closed")
+	errNoFocusedPage = errors.New("chrome: no focused page attached")
+)
 
 type cdpRequest struct {
 	ID        int64  `json:"id"`
@@ -56,9 +59,21 @@ type cdpResponse struct {
 }
 
 type cdpEvent struct {
-	method    string
 	sessionID string
 	params    jsontext.Value
+}
+
+type cdpTargetInfoPayload struct {
+	TargetInfo cdpTargetInfo `json:"targetInfo"`
+}
+
+type cdpNavHistory struct {
+	CurrentIndex int `json:"currentIndex"`
+	Entries      []struct {
+		ID    int    `json:"id"`
+		Title string `json:"title"`
+		URL   string `json:"url"`
+	} `json:"entries"`
 }
 
 type eventSubscription struct {
@@ -87,8 +102,16 @@ type cdpTargetInfo struct {
 	OpenerID string `json:"openerId"`
 }
 
+type ClientConfig struct {
+	CDPAddr        string
+	Proxy          *Proxy
+	PreferredFocus string
+}
+
 type Client struct {
-	cdpAddr string
+	cdpAddr        string
+	proxy          *Proxy
+	preferredFocus string
 
 	nextID atomic.Int64
 
@@ -98,17 +121,15 @@ type Client struct {
 	pending map[int64]chan cdpResponse
 	subs    []eventSubscription
 
-	focusedPageID        string
-	sessionID            string
-	pages                map[string]*managedPage
-	pageOrder            []string
-	sessionToPage        map[string]string
-	lastViewport          protocol.ResizeEvent
-	excludeInitialTarget  func(string) bool
-	preferredInitialFocus string
-	stateWatchers         map[int64]chan protocol.WorkspaceState
-	focusWatchers         map[int64]chan string
-	viewportWatchers      map[int64]chan struct{}
+	focusedPageID    string
+	sessionID        string
+	pages            map[string]*managedPage
+	pageOrder        []string
+	sessionToPage    map[string]string
+	lastViewport     protocol.ResizeEvent
+	stateWatchers    map[int64]chan protocol.WorkspaceState
+	focusWatchers    map[int64]chan string
+	viewportWatchers map[int64]chan struct{}
 
 	done      chan struct{}
 	readDone  chan struct{}
@@ -116,15 +137,21 @@ type Client struct {
 }
 
 func NewClient(cdpAddr string) *Client {
+	return NewClientWithConfig(ClientConfig{CDPAddr: cdpAddr})
+}
+
+func NewClientWithConfig(cfg ClientConfig) *Client {
 	return &Client{
-		cdpAddr:       cdpAddr,
-		pending:       make(map[int64]chan cdpResponse),
-		pages:         make(map[string]*managedPage),
-		sessionToPage: make(map[string]string),
+		cdpAddr:          cfg.CDPAddr,
+		proxy:            cfg.Proxy,
+		preferredFocus:   cfg.PreferredFocus,
+		pending:          make(map[int64]chan cdpResponse),
+		pages:            make(map[string]*managedPage),
+		sessionToPage:    make(map[string]string),
 		stateWatchers:    make(map[int64]chan protocol.WorkspaceState),
 		focusWatchers:    make(map[int64]chan string),
 		viewportWatchers: make(map[int64]chan struct{}),
-		done:          make(chan struct{}),
+		done:             make(chan struct{}),
 	}
 }
 
@@ -152,6 +179,14 @@ func (c *Client) Connect(ctx context.Context) error {
 		_ = c.Close()
 		return err
 	}
+	if c.proxy != nil {
+		proxyCh, unsubProxy := c.proxy.WatchState()
+		c.syncAgentPages(c.proxy.agentPages())
+		if c.preferredFocus != "" && c.FocusedPageID() != c.preferredFocus {
+			_ = c.SelectPage(ctx, c.preferredFocus)
+		}
+		go c.watchProxyLoop(proxyCh, unsubProxy)
+	}
 	_, _ = c.call(ctx, cdpRequest{
 		Method: "Target.setDiscoverTargets",
 		Params: map[string]any{"discover": true},
@@ -159,16 +194,19 @@ func (c *Client) Connect(ctx context.Context) error {
 	return nil
 }
 
-func (c *Client) SetExcludeInitialTarget(fn func(string) bool) {
-	c.mu.Lock()
-	c.excludeInitialTarget = fn
-	c.mu.Unlock()
-}
-
-func (c *Client) SetPreferredInitialFocus(pageID string) {
-	c.mu.Lock()
-	c.preferredInitialFocus = pageID
-	c.mu.Unlock()
+func (c *Client) watchProxyLoop(states <-chan protocol.WorkspaceState, unsub func()) {
+	defer unsub()
+	for {
+		select {
+		case <-c.done:
+			return
+		case state, ok := <-states:
+			if !ok {
+				return
+			}
+			c.syncAgentPages(state.AgentPages())
+		}
+	}
 }
 
 func (c *Client) FocusedPageID() string {
@@ -187,7 +225,7 @@ func (c *Client) FocusedPage() (protocol.PageSummary, bool) {
 	return pageSummaryFromManaged(p), true
 }
 
-func (c *Client) SyncAgentPages(agentPages []protocol.PageSummary) {
+func (c *Client) syncAgentPages(agentPages []protocol.PageSummary) {
 	c.mu.Lock()
 	res := c.syncAgentPagesLocked(agentPages)
 	c.mu.Unlock()
@@ -238,7 +276,7 @@ func (c *Client) Navigate(ctx context.Context, targetURL string) error {
 	}
 	sessionID := c.focusedSessionID()
 	if sessionID == "" {
-		return errors.New("chrome: no focused page attached")
+		return errNoFocusedPage
 	}
 	_, err := c.call(ctx, cdpRequest{
 		Method:    "Page.navigate",
@@ -259,7 +297,7 @@ func (c *Client) Forward(ctx context.Context) error {
 func (c *Client) Reload(ctx context.Context) error {
 	sessionID := c.focusedSessionID()
 	if sessionID == "" {
-		return errors.New("chrome: no focused page attached")
+		return errNoFocusedPage
 	}
 	_, err := c.call(ctx, cdpRequest{
 		Method:    "Page.reload",
@@ -269,10 +307,13 @@ func (c *Client) Reload(ctx context.Context) error {
 }
 
 func (c *Client) NewTab(ctx context.Context, targetURL string) (string, error) {
-	targetURL = cmp.Or(targetURL, "about:blank")
-	targetID, err := c.createPageTarget(ctx, "about:blank")
+	targetURL = cmp.Or(targetURL, aboutBlankURL)
+	targetID, err := c.createPageTarget(ctx, aboutBlankURL)
 	if err != nil {
 		return "", err
+	}
+	if c.proxy != nil {
+		c.proxy.RegisterUserPage(targetID)
 	}
 	sessionID, err := c.attachAndEnablePage(ctx, targetID)
 	if err != nil {
@@ -292,10 +333,10 @@ func (c *Client) NewTab(ctx context.Context, targetURL string) (string, error) {
 	})
 	if vp.Width > 0 && vp.Height > 0 {
 		if err := c.applyViewportToSession(ctx, sessionID, vp); err == nil {
-			c.setPageMetrics(targetID, vp.Width, vp.Height)
+			c.updatePageMetrics(targetID, vp.Width, vp.Height)
 		}
 	}
-	if targetURL != "about:blank" {
+	if targetURL != aboutBlankURL {
 		if _, err := c.call(ctx, cdpRequest{
 			Method:    "Page.navigate",
 			SessionID: sessionID,
@@ -428,7 +469,7 @@ func (c *Client) CloseTab(ctx context.Context, pageID string) error {
 
 	// Create a blank replacement before closing the final page so Chromium does not exit.
 	if isLast {
-		if _, err := c.NewTab(ctx, "about:blank"); err != nil {
+		if _, err := c.NewTab(ctx, aboutBlankURL); err != nil {
 			return err
 		}
 	} else if closingFocused && replacementID != "" {
@@ -444,63 +485,41 @@ func (c *Client) CloseTab(ctx context.Context, pageID string) error {
 		return fmt.Errorf("chrome: close target %s: %w", pageID, err)
 	}
 
-	c.removePage(pageID)
+	c.removePageWithReplacement(pageID)
+	if c.proxy != nil {
+		c.proxy.UnregisterPage(pageID)
+	}
 	c.notifyState()
 	return nil
 }
 
-func (c *Client) CaptureScreenshot(ctx context.Context) (CapturedFrame, error) {
-	sessionID := c.focusedSessionID()
-	if sessionID == "" {
-		return CapturedFrame{}, errors.New("chrome: no focused page attached")
-	}
-	return c.captureScreenshotForSession(ctx, sessionID)
-}
-
-func (c *Client) captureScreenshotForSession(ctx context.Context, sessionID string) (CapturedFrame, error) {
-	raw, err := c.call(ctx, cdpRequest{
-		Method:    "Page.captureScreenshot",
-		SessionID: sessionID,
-		Params:    map[string]any{"format": "png"},
-	})
-	if err != nil {
-		return CapturedFrame{}, err
-	}
-
-	var result struct {
-		Data string `json:"data"`
-	}
-	if err := json.Unmarshal(raw, &result); err != nil {
-		return CapturedFrame{}, fmt.Errorf("chrome: decode screenshot response: %w", err)
-	}
-	return decodeBase64Frame(result.Data, time.Duration(time.Now().UnixNano()))
-}
-
 func (c *Client) Close() error {
 	var closeErr error
-	var readDone chan struct{}
 	c.closeOnce.Do(func() {
-		close(c.done)
-
-		c.mu.Lock()
-		conn := c.conn
-		readDone = c.readDone
-		pending := c.pending
-		c.pending = make(map[int64]chan cdpResponse)
-		c.subs = nil
-		c.mu.Unlock()
-
-		for _, ch := range pending {
-			ch <- cdpResponse{err: ErrClientClosed}
-		}
-		if conn != nil {
-			closeErr = conn.CloseNow()
-		}
+		closeErr = c.shutdownConnection()
 	})
+	c.mu.Lock()
+	readDone := c.readDone
+	c.mu.Unlock()
 	if readDone != nil {
 		<-readDone
 	}
 	return closeErr
+}
+
+func (c *Client) shutdownConnection() error {
+	close(c.done)
+
+	c.mu.Lock()
+	conn := c.conn
+	c.subs = nil
+	c.mu.Unlock()
+
+	c.failPending(ErrClientClosed)
+	if conn != nil {
+		return conn.CloseNow()
+	}
+	return nil
 }
 
 func (c *Client) focusedSessionID() string {
@@ -580,7 +599,7 @@ func (c *Client) recordViewport(evt protocol.ResizeEvent) {
 func (c *Client) stepHistory(ctx context.Context, delta int) error {
 	sessionID := c.focusedSessionID()
 	if sessionID == "" {
-		return errors.New("chrome: no focused page attached")
+		return errNoFocusedPage
 	}
 
 	raw, err := c.call(ctx, cdpRequest{
@@ -591,12 +610,7 @@ func (c *Client) stepHistory(ctx context.Context, delta int) error {
 		return fmt.Errorf("chrome: Page.getNavigationHistory: %w", err)
 	}
 
-	var hist struct {
-		CurrentIndex int `json:"currentIndex"`
-		Entries      []struct {
-			ID int `json:"id"`
-		} `json:"entries"`
-	}
+	var hist cdpNavHistory
 	if err := json.Unmarshal(raw, &hist); err != nil {
 		return fmt.Errorf("chrome: decode navigation history: %w", err)
 	}
@@ -624,9 +638,7 @@ func (c *Client) registerLifecycleSubscriptions() {
 }
 
 func (c *Client) handleTargetCreated(evt cdpEvent) {
-	var payload struct {
-		TargetInfo cdpTargetInfo `json:"targetInfo"`
-	}
+	var payload cdpTargetInfoPayload
 	if err := json.Unmarshal(evt.params, &payload); err != nil {
 		return
 	}
@@ -655,13 +667,14 @@ func (c *Client) handleTargetCreated(evt cdpEvent) {
 	}
 	c.upsertPageLocked(info, "")
 	c.mu.Unlock()
+	if c.proxy != nil {
+		c.proxy.RegisterUserPage(info.TargetID)
+	}
 	c.notifyState()
 }
 
 func (c *Client) handleTargetInfoChanged(evt cdpEvent) {
-	var payload struct {
-		TargetInfo cdpTargetInfo `json:"targetInfo"`
-	}
+	var payload cdpTargetInfoPayload
 	if err := json.Unmarshal(evt.params, &payload); err != nil {
 		return
 	}
@@ -693,6 +706,9 @@ func (c *Client) handleTargetDestroyed(evt cdpEvent) {
 	removed, replacementID := c.removePageWithReplacement(payload.TargetID)
 	if !removed {
 		return
+	}
+	if c.proxy != nil {
+		c.proxy.UnregisterPage(payload.TargetID)
 	}
 	if replacementID != "" {
 		go func() {
@@ -750,13 +766,7 @@ func (c *Client) refreshSessionMetadata(sessionID string) {
 		return
 	}
 
-	var hist struct {
-		CurrentIndex int `json:"currentIndex"`
-		Entries      []struct {
-			Title string `json:"title"`
-			URL   string `json:"url"`
-		} `json:"entries"`
-	}
+	var hist cdpNavHistory
 	if err := json.Unmarshal(raw, &hist); err != nil {
 		return
 	}
@@ -840,6 +850,12 @@ func (c *Client) attachInitialPage(ctx context.Context) error {
 	c.sessionID = sessionID
 	c.mu.Unlock()
 
+	if c.proxy != nil {
+		for _, info := range targets {
+			c.proxy.RegisterUserPage(info.TargetID)
+		}
+	}
+
 	if _, err := c.call(ctx, cdpRequest{
 		Method: "Target.activateTarget",
 		Params: map[string]any{"targetId": focused.TargetID},
@@ -850,19 +866,15 @@ func (c *Client) attachInitialPage(ctx context.Context) error {
 }
 
 func (c *Client) chooseInitialFocusTarget(targets []cdpTargetInfo) cdpTargetInfo {
-	c.mu.Lock()
-	preferred := c.preferredInitialFocus
-	c.mu.Unlock()
-
-	if preferred != "" {
+	if c.preferredFocus != "" {
 		for _, info := range targets {
-			if info.TargetID == preferred {
+			if info.TargetID == c.preferredFocus {
 				return info
 			}
 		}
 	}
 	for _, info := range targets {
-		if info.URL != "" && info.URL != "about:blank" {
+		if info.URL != "" && info.URL != aboutBlankURL {
 			return info
 		}
 	}
@@ -924,11 +936,11 @@ func (c *Client) discoverOrCreateUserPages(ctx context.Context) ([]cdpTargetInfo
 		return pages, nil
 	}
 
-	targetID, err := c.createPageTarget(ctx, "about:blank")
+	targetID, err := c.createPageTarget(ctx, aboutBlankURL)
 	if err != nil {
 		return nil, err
 	}
-	return []cdpTargetInfo{{TargetID: targetID, Type: "page", URL: "about:blank"}}, nil
+	return []cdpTargetInfo{{TargetID: targetID, Type: "page", URL: aboutBlankURL}}, nil
 }
 
 func (c *Client) createPageTarget(ctx context.Context, targetURL string) (string, error) {
@@ -956,7 +968,7 @@ func (c *Client) upsertPageLocked(info cdpTargetInfo, sessionID string) {
 	if !exists {
 		page = &managedPage{
 			pageID: info.TargetID,
-			space:  "user",
+			space:  protocol.UserSpace,
 			kind:   protocol.WorkspaceUser,
 		}
 		c.pages[info.TargetID] = page
@@ -978,11 +990,6 @@ func (c *Client) insertUserOrderLocked(pageID string) {
 		}
 	}
 	c.pageOrder = slices.Insert(c.pageOrder, insertAt, pageID)
-}
-
-func (c *Client) removePage(pageID string) bool {
-	removed, _ := c.removePageWithReplacement(pageID)
-	return removed
 }
 
 func (c *Client) removePageWithReplacement(pageID string) (bool, string) {
@@ -1095,13 +1102,11 @@ func (c *Client) upsertAgentPageLocked(ap protocol.PageSummary, res *syncAgentRe
 	}
 	c.pages[ap.PageID] = &managedPage{
 		pageID:      ap.PageID,
-		space:       cmp.Or(ap.Space, defaultAgentSpace),
+		space:       cmp.Or(ap.Space, protocol.DefaultAgentSpace),
 		kind:        protocol.WorkspaceAgent,
 		title:       ap.Title,
 		url:         ap.URL,
 		agentPaused: ap.AgentPaused,
-		width:       ap.Width,
-		height:      ap.Height,
 	}
 	res.changed = true
 	if ap.Title == "" || ap.URL == "" {
@@ -1131,7 +1136,7 @@ func (c *Client) pruneMissingAgentPagesLocked(seen map[string]struct{}, res *syn
 
 func mergeAgentSummary(dst *managedPage, src protocol.PageSummary) bool {
 	changed := false
-	space := cmp.Or(src.Space, defaultAgentSpace)
+	space := cmp.Or(src.Space, protocol.DefaultAgentSpace)
 	if dst.space != space {
 		dst.space = space
 		changed = true
@@ -1146,14 +1151,6 @@ func mergeAgentSummary(dst *managedPage, src protocol.PageSummary) bool {
 	}
 	if dst.url == "" && src.URL != "" {
 		dst.url = src.URL
-		changed = true
-	}
-	if dst.width == 0 && src.Width > 0 {
-		dst.width = src.Width
-		changed = true
-	}
-	if dst.height == 0 && src.Height > 0 {
-		dst.height = src.Height
 		changed = true
 	}
 	return changed
@@ -1176,13 +1173,12 @@ func (c *Client) rebuildOrderLocked(orderedAgents []string) []string {
 
 func (c *Client) isExcludedInitialTarget(targetID string) bool {
 	c.mu.Lock()
-	fn := c.excludeInitialTarget
 	pg := c.pages[targetID]
 	c.mu.Unlock()
 	if pg != nil && pg.kind == protocol.WorkspaceAgent {
 		return true
 	}
-	return fn != nil && fn(targetID)
+	return c.proxy != nil && c.proxy.IsAgentPage(targetID)
 }
 
 type pageMetrics struct {
@@ -1234,7 +1230,7 @@ func (c *Client) queryLayoutMetrics(ctx context.Context, sessionID string) (page
 	return pageMetrics{}, nil
 }
 
-func (c *Client) setPageMetrics(pageID string, width, height int) {
+func (c *Client) updatePageMetrics(pageID string, width, height int) {
 	if pageID == "" || width <= 0 || height <= 0 {
 		return
 	}
@@ -1252,21 +1248,13 @@ func (c *Client) setPageMetrics(pageID string, width, height int) {
 }
 
 func (c *Client) updateSessionMetrics(sessionID string, width, height int) {
-	if sessionID == "" || width <= 0 || height <= 0 {
+	if sessionID == "" {
 		return
 	}
 	c.mu.Lock()
 	pageID := c.sessionToPage[sessionID]
-	changed := false
-	if p, ok := c.pages[pageID]; ok && (p.width != width || p.height != height) {
-		p.width = width
-		p.height = height
-		changed = true
-	}
 	c.mu.Unlock()
-	if changed {
-		c.notifyState()
-	}
+	c.updatePageMetrics(pageID, width, height)
 }
 
 func (c *Client) refreshTargetInfo(targetID string) {
@@ -1280,9 +1268,7 @@ func (c *Client) refreshTargetInfo(targetID string) {
 	if err != nil {
 		return
 	}
-	var payload struct {
-		TargetInfo cdpTargetInfo `json:"targetInfo"`
-	}
+	var payload cdpTargetInfoPayload
 	if err := json.Unmarshal(raw, &payload); err != nil {
 		return
 	}
@@ -1426,12 +1412,11 @@ func (c *Client) removePending(id int64) {
 }
 
 func (c *Client) readLoop(conn *websocket.Conn) {
-	defer close(c.readDone)
 	defer func() {
 		c.closeOnce.Do(func() {
-			close(c.done)
-			c.failPending(ErrClientClosed)
+			_ = c.shutdownConnection()
 		})
+		close(c.readDone)
 	}()
 
 	for {
@@ -1476,7 +1461,6 @@ func (c *Client) dispatchMessage(msg cdpMessage) {
 	c.mu.Unlock()
 
 	evt := cdpEvent{
-		method:    msg.Method,
 		sessionID: msg.SessionID,
 		params:    msg.Params,
 	}

@@ -46,19 +46,9 @@ func serveFlags() []cli.Flag {
 			Usage: "Initial URL to open in User Space on startup",
 		},
 		&cli.StringFlag{
-			Name:  "quic-listen",
-			Usage: "Optional UDP bind address for Phase 2 QUIC fast-path",
-			Value: "0.0.0.0",
-		},
-		&cli.IntFlag{
-			Name:  "quic-port",
-			Usage: "Optional fixed UDP port for Phase 2 QUIC fast-path (0 disables QUIC)",
-			Value: serve.DefaultQUICPort,
-		},
-		&cli.StringFlag{
 			Name:  "codec",
 			Usage: "Video codec (h264 or vp8)",
-			Value: string(media.CodecH264),
+			Value: string(media.DefaultCodec),
 		},
 	}
 }
@@ -71,8 +61,6 @@ func runServe(c *cli.Context) error {
 		UserDataDir:    c.String("user-data-dir"),
 		ChromeBin:      c.String("chrome-bin"),
 		InitialURL:     c.String("initial-url"),
-		QUICListenAddr: c.String("quic-listen"),
-		QUICPort:       c.Int("quic-port"),
 		Codec:          media.Codec(c.String("codec")),
 	})
 }

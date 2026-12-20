@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -37,15 +36,14 @@ func TestIPCServerLifecycleAndStaleSocketCleanup(t *testing.T) {
 	srv := NewIPCServer(sockPath)
 	done := make(chan error, 1)
 	go func() {
-		done <- srv.Serve(ctx, func(_ context.Context, conn net.Conn) error {
+		done <- srv.Serve(ctx, func(_ context.Context, conn net.Conn) {
 			_, _ = conn.Write([]byte("ok"))
-			return nil
 		})
 	}()
 	waitReady(t, srv.Ready(), done)
 
 	dupSrv := NewIPCServer(sockPath)
-	if err := dupSrv.Serve(ctx, func(_ context.Context, _ net.Conn) error { return nil }); err == nil {
+	if err := dupSrv.Serve(ctx, func(_ context.Context, _ net.Conn) {}); err == nil {
 		t.Fatal("second IPCServer.Serve() on active socket succeeded, want error")
 	}
 
@@ -177,11 +175,20 @@ func TestDaemonCDPProxyExposesIsolatedAgentSpaceAndTracksBrowserRestart(t *testi
 		t.Fatalf("initial /json/list exposed User Space pages: %v", list)
 	}
 
-	chromePID := findProcessByArg(t, userDataDir)
+	chromePID := daemon.browser.PID()
+	if chromePID <= 0 {
+		t.Fatalf("daemon.browser.PID() = %d, want > 0", chromePID)
+	}
 	if err := syscall.Kill(chromePID, syscall.SIGKILL); err != nil {
 		t.Fatalf("SIGKILL chrome pid %d: %v", chromePID, err)
 	}
 	waitForProxyWSChange(t, proxyBase+"/json/version", ws1)
+}
+
+func TestNewDaemonRejectsUnsupportedCodec(t *testing.T) {
+	if _, err := NewDaemon(DaemonConfig{Codec: media.Codec("invalid")}); err == nil {
+		t.Fatal("NewDaemon(invalid codec) error = nil, want error")
+	}
 }
 
 func startRealBrowserDaemonWithProfile(t *testing.T, ctx context.Context, cfg DaemonConfig) *Daemon {
@@ -267,29 +274,6 @@ func countPageTargets(list []map[string]any) int {
 		}
 	}
 	return n
-}
-
-func findProcessByArg(t *testing.T, needle string) int {
-	t.Helper()
-	out, err := exec.Command("ps", "-eo", "pid=,args=").Output()
-	if err != nil {
-		t.Fatalf("ps error = %v", err)
-	}
-	for line := range strings.SplitSeq(string(out), "\n") {
-		if !strings.Contains(line, needle) || strings.Contains(line, "--type=") {
-			continue
-		}
-		trimmed := strings.TrimSpace(line)
-		pidStr, _, ok := strings.Cut(trimmed, " ")
-		if !ok {
-			continue
-		}
-		if pid, err := strconv.Atoi(pidStr); err == nil && pid > 0 {
-			return pid
-		}
-	}
-	t.Fatalf("could not find chrome browser process containing %q", needle)
-	return 0
 }
 
 func startSolidColorPage(t *testing.T, hexColor string) *httptest.Server {
@@ -451,7 +435,7 @@ func dialAndHandshake(t *testing.T, ctx context.Context, sockPath string) (*tran
 		_ = conn.Close()
 		t.Fatalf("ClientHandshake() error = %v", err)
 	}
-	return transport.NewStreamSession(conn, conn, conn), hello
+	return transport.NewStreamSession(conn), hello
 }
 
 func assertFocusedPage(t *testing.T, ctx context.Context, sess transport.Session, want string) {
@@ -579,7 +563,7 @@ func dialAndHandshakeWithViewport(
 		_ = conn.Close()
 		t.Fatalf("ClientHandshake() error = %v", err)
 	}
-	return transport.NewStreamSession(conn, conn, conn), hello
+	return transport.NewStreamSession(conn), hello
 }
 
 func waitForDecodedFrameSize(t *testing.T, ctx context.Context, stream decodedStream, want frameSize) {

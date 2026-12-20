@@ -14,28 +14,40 @@ import (
 )
 
 const (
-	closeWaitTimeout  = 500 * time.Millisecond
-	maxStderrCapture  = 16 << 10
-	defaultRemoteBin  = "termcast-browser"
-	defaultSSHBin     = "ssh"
+	closeWaitTimeout = 500 * time.Millisecond
+	maxStderrCapture = 16 << 10
+	DefaultRemoteBin = "termcast-browser"
+	DefaultSSHBin    = "ssh"
 )
-
-var ErrNotImplemented = errors.New("ssh: not implemented")
 
 type ConnectConfig struct {
 	Host       string
 	SSHBin     string
 	RemoteBin  string
 	SocketPath string
-	ExtraArgs  []string
 }
 
 type Pipe struct {
-	Stdout io.ReadCloser
-	Stdin  io.WriteCloser
-	Close  func() error
+	stdout io.ReadCloser
+	stdin  io.WriteCloser
 
-	stderr *lockedBuffer
+	closeFn func() error
+	stderr  *lockedBuffer
+}
+
+func (p *Pipe) Read(b []byte) (int, error) {
+	return p.stdout.Read(b)
+}
+
+func (p *Pipe) Write(b []byte) (int, error) {
+	return p.stdin.Write(b)
+}
+
+func (p *Pipe) Close() error {
+	if p == nil || p.closeFn == nil {
+		return nil
+	}
+	return p.closeFn()
 }
 
 func (p *Pipe) Stderr() string {
@@ -50,11 +62,9 @@ func BuildArgs(cfg ConnectConfig) ([]string, error) {
 		return nil, errors.New("ssh: host is required")
 	}
 
-	remoteBin := cmp.Or(cfg.RemoteBin, defaultRemoteBin)
-	args := make([]string, 0, 8+len(cfg.ExtraArgs))
-	args = append(args, "-T", "-e", "none")
-	args = append(args, cfg.ExtraArgs...)
-	args = append(args, "--", cfg.Host, quoteRemoteArg(remoteBin), "connect")
+	remoteBin := cmp.Or(cfg.RemoteBin, DefaultRemoteBin)
+	args := make([]string, 0, 8)
+	args = append(args, "-T", "-e", "none", "--", cfg.Host, quoteRemoteArg(remoteBin), "connect")
 	if cfg.SocketPath != "" {
 		args = append(args, "--socket", quoteRemoteArg(cfg.SocketPath))
 	}
@@ -67,7 +77,7 @@ func Connect(ctx context.Context, cfg ConnectConfig) (*Pipe, error) {
 		return nil, err
 	}
 
-	sshBin := cmp.Or(cfg.SSHBin, defaultSSHBin)
+	sshBin := cmp.Or(cfg.SSHBin, DefaultSSHBin)
 	cmd := exec.CommandContext(ctx, sshBin, args...)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -100,10 +110,10 @@ func Connect(ctx context.Context, cfg ConnectConfig) (*Pipe, error) {
 	}
 
 	return &Pipe{
-		Stdout: stdout,
-		Stdin:  stdin,
-		Close:  closeFn,
-		stderr: stderr,
+		stdout:  stdout,
+		stdin:   stdin,
+		closeFn: closeFn,
+		stderr:  stderr,
 	}, nil
 }
 

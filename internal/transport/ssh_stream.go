@@ -29,9 +29,7 @@ type controlWriteReq struct {
 }
 
 type StreamSession struct {
-	r io.Reader
-	w io.Writer
-	c io.Closer
+	conn io.ReadWriteCloser
 
 	ctrlIn   chan protocol.ControlMessage
 	videoIn  chan VideoPacket
@@ -44,11 +42,9 @@ type StreamSession struct {
 	err       error
 }
 
-func NewStreamSession(r io.Reader, w io.Writer, c io.Closer) *StreamSession {
+func NewStreamSession(conn io.ReadWriteCloser) *StreamSession {
 	s := &StreamSession{
-		r:        r,
-		w:        w,
-		c:        c,
+		conn:     conn,
 		ctrlIn:   make(chan protocol.ControlMessage, defaultControlQueueSize),
 		videoIn:  make(chan VideoPacket, defaultVideoQueueSize),
 		ctrlOut:  make(chan controlWriteReq, defaultControlQueueSize),
@@ -119,8 +115,8 @@ func (s *StreamSession) closeWithErr(err error) error {
 	s.closeOnce.Do(func() {
 		s.recordErr(err)
 		close(s.done)
-		if s.c != nil {
-			closeErr = s.c.Close()
+		if s.conn != nil {
+			closeErr = s.conn.Close()
 		}
 	})
 	return closeErr
@@ -211,7 +207,7 @@ func (s *StreamSession) sessionErr() error {
 }
 
 func (s *StreamSession) readerLoop() {
-	br := bufio.NewReader(s.r)
+	br := bufio.NewReader(s.conn)
 	for {
 		frame, err := readRawFrame(br)
 		if err != nil {
@@ -251,7 +247,7 @@ func (s *StreamSession) dispatchInbound(frame rawFrame) error {
 }
 
 func (s *StreamSession) writerLoop() {
-	bw := bufio.NewWriter(s.w)
+	bw := bufio.NewWriter(s.conn)
 	for {
 		if !s.flushPriorityControl(bw) {
 			return
@@ -298,11 +294,7 @@ func (s *StreamSession) writeControlReq(bw *bufio.Writer, req controlWriteReq) b
 }
 
 func (s *StreamSession) writeVideoPkt(bw *bufio.Writer, pkt VideoPacket) bool {
-	payload, err := encodeVideoPacket(pkt)
-	if err != nil {
-		_ = s.closeWithErr(err)
-		return false
-	}
+	payload := encodeVideoPacket(pkt)
 	if err := writeBufferedFrame(bw, rawFrame{kind: frameTypeVideo, payload: payload}); err != nil {
 		_ = s.closeWithErr(err)
 		return false
@@ -317,20 +309,16 @@ func writeBufferedFrame(bw *bufio.Writer, frame rawFrame) error {
 	return bw.Flush()
 }
 
-func encodeVideoPacket(pkt VideoPacket) ([]byte, error) {
-	if len(pkt.Codec) > 255 {
-		return nil, fmt.Errorf("video codec name too long: %d", len(pkt.Codec))
-	}
-
+func encodeVideoPacket(pkt VideoPacket) []byte {
 	buf := make([]byte, videoHeaderMinSize+len(pkt.Codec)+len(pkt.Data))
 	if pkt.KeyFrame {
 		buf[0] = videoFlagKeyFrame
 	}
 	binary.BigEndian.PutUint64(buf[1:9], uint64(pkt.Timestamp))
 	buf[9] = byte(len(pkt.Codec))
-	copy(buf[10:10+len(pkt.Codec)], pkt.Codec)
-	copy(buf[10+len(pkt.Codec):], pkt.Data)
-	return buf, nil
+	copy(buf[videoHeaderMinSize:videoHeaderMinSize+len(pkt.Codec)], pkt.Codec)
+	copy(buf[videoHeaderMinSize+len(pkt.Codec):], pkt.Data)
+	return buf
 }
 
 func decodeVideoPacket(payload []byte) (VideoPacket, error) {
@@ -345,7 +333,7 @@ func decodeVideoPacket(payload []byte) (VideoPacket, error) {
 
 	dataStart := videoHeaderMinSize + codecLen
 	return VideoPacket{
-		Codec:     string(payload[10:dataStart]),
+		Codec:     string(payload[videoHeaderMinSize:dataStart]),
 		Data:      bytes.Clone(payload[dataStart:]),
 		Timestamp: time.Duration(binary.BigEndian.Uint64(payload[1:9])),
 		KeyFrame:  payload[0]&videoFlagKeyFrame != 0,

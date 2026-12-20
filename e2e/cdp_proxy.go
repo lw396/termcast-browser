@@ -3,11 +3,9 @@
 package e2e
 
 import (
-	"bytes"
 	"context"
 	json "encoding/json/v2"
 	"encoding/json/jsontext"
-	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -21,12 +19,9 @@ import (
 )
 
 type CDPMessage struct {
-	ID        int64          `json:"id,omitzero"`
-	Method    string         `json:"method,omitempty"`
-	SessionID string         `json:"sessionId,omitempty"`
-	Params    jsontext.Value `json:"params,omitempty"`
-	Result    jsontext.Value `json:"result,omitempty"`
-	Error     *struct {
+	ID     int64          `json:"id,omitzero"`
+	Result jsontext.Value `json:"result,omitempty"`
+	Error  *struct {
 		Code    int    `json:"code"`
 		Message string `json:"message"`
 	} `json:"error,omitzero"`
@@ -251,22 +246,5 @@ func RunAgentBrowser(ctx context.Context, cfg AgentBrowserRun) (CommandResult, e
 		fullArgs = append(fullArgs, "--session", cfg.Session)
 	}
 	fullArgs = append(fullArgs, cfg.Args...)
-
-	cmd := exec.CommandContext(ctx, cfg.Binary, fullArgs...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	err := cmd.Run()
-	res := CommandResult{
-		Stdout: stdout.String(),
-		Stderr: stderr.String(),
-	}
-	if err == nil {
-		return res, nil
-	}
-	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
-		res.ExitCode = exitErr.ExitCode()
-	}
-	return res, err
+	return runCommand(exec.CommandContext(ctx, cfg.Binary, fullArgs...))
 }

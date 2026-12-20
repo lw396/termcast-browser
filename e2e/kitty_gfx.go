@@ -23,7 +23,6 @@ type VirtualKittyConfig struct {
 
 type CapturedKittyFrame struct {
 	Medium       string
-	ImageID      string
 	Width        int
 	Height       int
 	RGBA         []byte
@@ -38,7 +37,6 @@ type VirtualKittyTerminal struct {
 	inlineActive  bool
 	inlineWidth   int
 	inlineHeight  int
-	inlineImageID string
 	inlinePayload strings.Builder
 	Frames        []CapturedKittyFrame
 	QueriesSeen   []string
@@ -58,7 +56,7 @@ func (v *VirtualKittyTerminal) Step() error {
 	if len(raw) <= v.cursor {
 		return nil
 	}
-	if strings.Contains(raw, "\x1b[?2026h") && strings.Contains(raw, "\x1b[?2026l") {
+	if !v.HasSyncOutput && strings.Contains(raw, "\x1b[?2026h") && strings.Contains(raw, "\x1b[?2026l") {
 		v.HasSyncOutput = true
 	}
 
@@ -135,9 +133,8 @@ func (v *VirtualKittyTerminal) handleQuery(params map[string]string, payload str
 }
 
 type kittyTransmitMeta struct {
-	imageID string
-	width   int
-	height  int
+	width  int
+	height int
 }
 
 func (v *VirtualKittyTerminal) handleTransmitStart(params map[string]string, payload string) {
@@ -146,7 +143,7 @@ func (v *VirtualKittyTerminal) handleTransmitStart(params map[string]string, pay
 	if w <= 0 || h <= 0 {
 		return
 	}
-	meta := kittyTransmitMeta{imageID: params["i"], width: w, height: h}
+	meta := kittyTransmitMeta{width: w, height: h}
 
 	switch params["t"] {
 	case "s":
@@ -160,7 +157,6 @@ func (v *VirtualKittyTerminal) handleTransmitStart(params map[string]string, pay
 		v.inlineActive = true
 		v.inlineWidth = w
 		v.inlineHeight = h
-		v.inlineImageID = params["i"]
 		v.inlinePayload.Reset()
 		v.inlinePayload.WriteString(payload)
 		if params["m"] == "0" || params["m"] == "" {
@@ -181,7 +177,6 @@ func (v *VirtualKittyTerminal) captureSHMFrame(meta kittyTransmitMeta, payload s
 	}
 	v.Frames = append(v.Frames, CapturedKittyFrame{
 		Medium:       "s",
-		ImageID:      meta.imageID,
 		Width:        meta.width,
 		Height:       meta.height,
 		RGBA:         rgba,
@@ -201,7 +196,6 @@ func (v *VirtualKittyTerminal) captureFileFrame(meta kittyTransmitMeta, payload 
 	}
 	v.Frames = append(v.Frames, CapturedKittyFrame{
 		Medium:       "f",
-		ImageID:      meta.imageID,
 		Width:        meta.width,
 		Height:       meta.height,
 		RGBA:         rgba,
@@ -216,11 +210,10 @@ func (v *VirtualKittyTerminal) finishInlineFrame() {
 		return
 	}
 	v.Frames = append(v.Frames, CapturedKittyFrame{
-		Medium:  "d",
-		ImageID: v.inlineImageID,
-		Width:   v.inlineWidth,
-		Height:  v.inlineHeight,
-		RGBA:    rgba,
+		Medium: "d",
+		Width:  v.inlineWidth,
+		Height: v.inlineHeight,
+		RGBA:   rgba,
 	})
 }
 
@@ -240,19 +233,58 @@ func HasLeakedSHMForPID(pid int) ([]string, error) {
 }
 
 func (f CapturedKittyFrame) MatchesSplitRedBlue() bool {
-	left := f.samplePixel(image.Pt(f.Width/4, f.Height/2))
-	right := f.samplePixel(image.Pt((f.Width*3)/4, f.Height/2))
-	leftRed := left.R > 170 && left.G < 80 && left.B < 80
-	rightBlue := right.R < 80 && right.G < 110 && right.B > 170
-	return leftRed && rightBlue
+	left := f.SamplePixel(image.Pt(f.Width/4, f.Height/2))
+	right := f.SamplePixel(image.Pt((f.Width*3)/4, f.Height/2))
+	return isRedPixel(left) && isBluePixel(right)
 }
 
-func (f CapturedKittyFrame) samplePixel(pt image.Point) color.RGBA {
+func (f CapturedKittyFrame) SamplePixel(pt image.Point) color.RGBA {
 	idx := (pt.Y*f.Width + pt.X) * 4
 	if pt.X < 0 || pt.Y < 0 || pt.X >= f.Width || pt.Y >= f.Height || idx+3 >= len(f.RGBA) {
 		return color.RGBA{}
 	}
 	return color.RGBA{R: f.RGBA[idx], G: f.RGBA[idx+1], B: f.RGBA[idx+2], A: f.RGBA[idx+3]}
+}
+
+func ExtractInlineKittyFrames(stream string) []CapturedKittyFrame {
+	var frames []CapturedKittyFrame
+	rest := stream
+	var w, h int
+	var b64 strings.Builder
+	inFrame := false
+
+	for {
+		_, after, ok := strings.Cut(rest, "\x1b_G")
+		if !ok {
+			break
+		}
+		body, tail, ok := strings.Cut(after, "\x1b\\")
+		if !ok {
+			break
+		}
+		rest = tail
+
+		ctrl, payload, _ := strings.Cut(body, ";")
+		params := parseKittyParams(ctrl)
+		if params["a"] == "T" && params["f"] == "32" && params["t"] == "d" && params["o"] == "z" {
+			w, _ = strconv.Atoi(params["s"])
+			h, _ = strconv.Atoi(params["v"])
+			b64.Reset()
+			inFrame = true
+		}
+		if !inFrame {
+			continue
+		}
+		b64.WriteString(payload)
+		if params["m"] == "0" || params["m"] == "" {
+			inFrame = false
+			rgba, err := inflateZlibBase64(b64.String())
+			if err == nil && w > 0 && h > 0 && len(rgba) == w*h*4 {
+				frames = append(frames, CapturedKittyFrame{Medium: "d", Width: w, Height: h, RGBA: rgba})
+			}
+		}
+	}
+	return frames
 }
 
 func verifyProbeSHM(payload string) bool {

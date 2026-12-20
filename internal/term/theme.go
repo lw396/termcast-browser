@@ -48,7 +48,6 @@ type Theme struct {
 	SurfaceActive RGB
 	FieldBG       RGB
 	SelectionBG   RGB
-	Accent        RGB
 	Green         RGB
 	GreenBG       RGB
 	Red           RGB
@@ -113,7 +112,6 @@ func buildLightTheme(base resolvedColors) Theme {
 		SurfaceActive: bg.Mix(fg, 0.08),
 		FieldBG:       bg.Mix(fg, 0.06),
 		SelectionBG:   bg.Mix(lightAccent, 0.22),
-		Accent:        lightAccent,
 		Green:         lightGreen,
 		GreenBG:       bg.Mix(lightGreen, 0.14),
 		Red:           lightRed,
@@ -132,7 +130,6 @@ func buildDarkTheme(base resolvedColors) Theme {
 		SurfaceActive: bg.Mix(fg, 0.12),
 		FieldBG:       bg.Mix(fg, 0.09),
 		SelectionBG:   bg.Mix(darkAccent, 0.28),
-		Accent:        darkAccent,
 		Green:         darkGreen,
 		GreenBG:       bg.Mix(darkGreen, 0.18),
 		Red:           darkRed,
@@ -140,15 +137,11 @@ func buildDarkTheme(base resolvedColors) Theme {
 	}
 }
 
-func (t Theme) BarStyle(fg RGB, bold bool) string {
-	weight := "0"
-	if bold {
-		weight = "1"
-	}
+func (t Theme) BarStyle(fg RGB) string {
 	if t.HasTerminalBG {
-		return fmt.Sprintf("\x1b[%s;49;38;2;%d;%d;%dm", weight, fg.R, fg.G, fg.B)
+		return fmt.Sprintf("\x1b[0;49;38;2;%d;%d;%dm", fg.R, fg.G, fg.B)
 	}
-	return fmt.Sprintf("\x1b[%s;38;2;%d;%d;%d;48;2;%d;%d;%dm", weight, fg.R, fg.G, fg.B, t.BG.R, t.BG.G, t.BG.B)
+	return t.FillStyle(fg, t.BG, false)
 }
 
 func (t Theme) FillStyle(fg, bg RGB, bold bool) string {

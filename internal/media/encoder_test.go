@@ -73,10 +73,6 @@ func TestFFmpegEncoderReconfigureResolution(t *testing.T) {
 	}
 	assertFrameColor(t, out1, frameExpectation{size: small, color: red})
 
-	if err := enc.Reconfigure(large.X, large.Y); err != nil {
-		t.Fatalf("Reconfigure(128, 96) error = %v", err)
-	}
-
 	blue := color.RGBA{R: 30, G: 60, B: 220, A: 255}
 	pkt2, err := enc.Encode(makeSolidFrame(large, blue, 33*time.Millisecond))
 	if err != nil {

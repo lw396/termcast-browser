@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/base64"
 	json "encoding/json/v2"
-	"errors"
 	"fmt"
 	"image"
 	"image/draw"
@@ -22,36 +21,26 @@ const (
 	defaultScreencastQuality = 85
 	defaultEveryNthFrame     = 1
 	defaultFallbackDelay     = 150 * time.Millisecond
+	cdpShutdownGrace         = 1 * time.Second
 	viewportMatchTolerancePx = 2
 )
 
 type CapturedFrame struct {
 	Width     int
 	Height    int
-	Format    string
 	Data      []byte
 	Timestamp time.Duration
 }
 
 type CaptureOptions struct {
-	Format             string
-	Quality            int
-	MaxWidth           int
-	MaxHeight          int
-	EveryNthFrame      int
 	FirstFrameFallback time.Duration
-}
-
-type frameDims struct {
-	width  int
-	height int
 }
 
 type rawScreencastFrame struct {
 	sessionID  string
 	gen        uint64
 	dataBase64 string
-	meta       frameDims
+	meta       pageMetrics
 	timestamp  time.Duration
 }
 
@@ -112,12 +101,6 @@ func (r *captureRunner) currentSession() (string, uint64) {
 	return r.session, r.gen
 }
 
-func (r *captureRunner) currentSessionID() string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.session
-}
-
 func (r *captureRunner) swapSession(next string) (string, uint64) {
 	r.mu.Lock()
 	prev := r.session
@@ -162,6 +145,33 @@ func (r *captureRunner) isCurrentReceived() bool {
 	return r.receivedGen == r.gen
 }
 
+func (c *Client) CaptureScreenshot(ctx context.Context) (CapturedFrame, error) {
+	sessionID := c.focusedSessionID()
+	if sessionID == "" {
+		return CapturedFrame{}, errNoFocusedPage
+	}
+	return c.captureScreenshotForSession(ctx, sessionID)
+}
+
+func (c *Client) captureScreenshotForSession(ctx context.Context, sessionID string) (CapturedFrame, error) {
+	raw, err := c.call(ctx, cdpRequest{
+		Method:    "Page.captureScreenshot",
+		SessionID: sessionID,
+		Params:    map[string]any{"format": "png"},
+	})
+	if err != nil {
+		return CapturedFrame{}, err
+	}
+
+	var result struct {
+		Data string `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &result); err != nil {
+		return CapturedFrame{}, fmt.Errorf("chrome: decode screenshot response: %w", err)
+	}
+	return decodeBase64Frame(result.Data, time.Duration(time.Now().UnixNano()))
+}
+
 func (c *Client) StartCapture(ctx context.Context) (<-chan CapturedFrame, error) {
 	return c.StartCaptureWithOptions(ctx, CaptureOptions{})
 }
@@ -169,7 +179,7 @@ func (c *Client) StartCapture(ctx context.Context) (<-chan CapturedFrame, error)
 func (c *Client) StartCaptureWithOptions(ctx context.Context, opts CaptureOptions) (<-chan CapturedFrame, error) {
 	sessionID := c.focusedSessionID()
 	if sessionID == "" {
-		return nil, errors.New("chrome: no focused page attached")
+		return nil, errNoFocusedPage
 	}
 
 	runner := &captureRunner{
@@ -184,7 +194,7 @@ func (c *Client) StartCaptureWithOptions(ctx context.Context, opts CaptureOption
 	unsub := c.subscribe("Page.screencastFrame", runner.handleEvent)
 	focusCh, unsubFocus := c.watchFocus()
 	viewportCh, unsubViewport := c.watchViewport()
-	if err := c.startScreencastCommand(ctx, sessionID, runner.opts); err != nil {
+	if err := c.startScreencastCommand(ctx, sessionID); err != nil {
 		unsubViewport()
 		unsubFocus()
 		unsub()
@@ -210,7 +220,8 @@ func (c *Client) StartCaptureWithOptions(ctx context.Context, opts CaptureOption
 		unsubViewport()
 		unsubFocus()
 		unsub()
-		c.stopScreencastBestEffort(runner.currentSessionID())
+		lastSession, _ := runner.currentSession()
+		c.stopScreencastBestEffort(lastSession)
 		wg.Wait()
 		close(runner.out)
 	}()
@@ -246,7 +257,7 @@ func (r *captureRunner) handleEvent(evt cdpEvent) {
 	})
 	cancel()
 
-	meta := frameDims{
+	meta := pageMetrics{
 		width:  int(math.Round(payload.Metadata.DeviceWidth)),
 		height: int(math.Round(payload.Metadata.DeviceHeight)),
 	}
@@ -289,46 +300,29 @@ func (r *captureRunner) decodeLoop(ctx context.Context) {
 			if raw.meta.width > 0 && raw.meta.height > 0 {
 				r.client.updateSessionMetrics(raw.sessionID, raw.meta.width, raw.meta.height)
 			}
-			publishLatestFrame(r.out, frame)
+			publishLatest(r.out, frame)
 		}
 	}
 }
 
 func (r *captureRunner) isStaleFrame(raw rawScreencastFrame, frame CapturedFrame) bool {
-	got := frameDims{width: frame.Width, height: frame.Height}
+	got := pageMetrics{width: frame.Width, height: frame.Height}
 	if expW, expH := r.client.expectedUserViewport(raw.sessionID); expW > 0 && expH > 0 {
-		exp := frameDims{width: expW, height: expH}
+		exp := pageMetrics{width: expW, height: expH}
 		if raw.meta.width > 0 && raw.meta.height > 0 && !dimsNear(raw.meta, exp) {
 			return true
 		}
-		if r.opts.MaxWidth == 0 && r.opts.MaxHeight == 0 && !dimsNear(got, exp) {
+		if !dimsNear(got, exp) {
 			return true
 		}
 	}
 	if raw.meta.width <= 0 || raw.meta.height <= 0 {
 		return false
 	}
-	return !dimsNear(got, expectedScreencastDims(raw.meta, r.opts))
+	return !dimsNear(got, raw.meta)
 }
 
-func expectedScreencastDims(meta frameDims, opts CaptureOptions) frameDims {
-	if opts.MaxWidth <= 0 && opts.MaxHeight <= 0 {
-		return meta
-	}
-	scale := 1.0
-	if opts.MaxWidth > 0 && meta.width > opts.MaxWidth {
-		scale = min(scale, float64(opts.MaxWidth)/float64(meta.width))
-	}
-	if opts.MaxHeight > 0 && meta.height > opts.MaxHeight {
-		scale = min(scale, float64(opts.MaxHeight)/float64(meta.height))
-	}
-	return frameDims{
-		width:  max(1, int(math.Round(float64(meta.width)*scale))),
-		height: max(1, int(math.Round(float64(meta.height)*scale))),
-	}
-}
-
-func dimsNear(got, want frameDims) bool {
+func dimsNear(got, want pageMetrics) bool {
 	dw := got.width - want.width
 	if dw < 0 {
 		dw = -dw
@@ -351,12 +345,13 @@ func (r *captureRunner) focusAndFallbackLoop(ctx context.Context, sig captureSig
 		case <-r.client.done:
 			return
 		case nextSession := <-sig.focus:
-			if nextSession == "" || nextSession == r.currentSessionID() {
+			curSession, _ := r.currentSession()
+			if nextSession == "" || nextSession == curSession {
 				continue
 			}
 			prevSession, _ := r.swapSession(nextSession)
 			r.client.stopScreencastBestEffort(prevSession)
-			_ = r.client.startScreencastCommand(ctx, nextSession, r.opts)
+			_ = r.client.startScreencastCommand(ctx, nextSession)
 			timer.Reset(r.opts.FirstFrameFallback)
 		case <-sig.viewport:
 			r.bumpGeneration()
@@ -370,27 +365,20 @@ func (r *captureRunner) focusAndFallbackLoop(ctx context.Context, sig captureSig
 			if err != nil || !r.markFallbackReceived(sessionID, gen) {
 				continue
 			}
-			publishLatestFrame(r.out, frame)
+			publishLatest(r.out, frame)
 		}
 	}
 }
 
-func (c *Client) startScreencastCommand(ctx context.Context, sessionID string, opts CaptureOptions) error {
-	params := map[string]any{
-		"format":        opts.Format,
-		"quality":       opts.Quality,
-		"everyNthFrame": opts.EveryNthFrame,
-	}
-	if opts.MaxWidth > 0 {
-		params["maxWidth"] = opts.MaxWidth
-	}
-	if opts.MaxHeight > 0 {
-		params["maxHeight"] = opts.MaxHeight
-	}
+func (c *Client) startScreencastCommand(ctx context.Context, sessionID string) error {
 	_, err := c.call(ctx, cdpRequest{
 		Method:    "Page.startScreencast",
 		SessionID: sessionID,
-		Params:    params,
+		Params: map[string]any{
+			"format":        defaultScreencastFormat,
+			"quality":       defaultScreencastQuality,
+			"everyNthFrame": defaultEveryNthFrame,
+		},
 	})
 	if err != nil {
 		return fmt.Errorf("chrome: Page.startScreencast: %w", err)
@@ -407,24 +395,7 @@ func (c *Client) stopScreencastBestEffort(sessionID string) {
 	})
 }
 
-func publishLatestFrame(out chan CapturedFrame, frame CapturedFrame) {
-	for {
-		select {
-		case out <- frame:
-			return
-		default:
-			select {
-			case <-out:
-			default:
-			}
-		}
-	}
-}
-
 func normalizeCaptureOptions(opts CaptureOptions) CaptureOptions {
-	opts.Format = cmp.Or(opts.Format, defaultScreencastFormat)
-	opts.Quality = cmp.Or(opts.Quality, defaultScreencastQuality)
-	opts.EveryNthFrame = cmp.Or(opts.EveryNthFrame, defaultEveryNthFrame)
 	opts.FirstFrameFallback = cmp.Or(opts.FirstFrameFallback, defaultFallbackDelay)
 	return opts
 }
@@ -443,7 +414,6 @@ func decodeBase64Frame(encoded string, ts time.Duration) (CapturedFrame, error) 
 	return CapturedFrame{
 		Width:     bounds.Dx(),
 		Height:    bounds.Dy(),
-		Format:    "rgba",
 		Data:      rgba.Pix,
 		Timestamp: ts,
 	}, nil

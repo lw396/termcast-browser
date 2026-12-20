@@ -3,10 +3,32 @@ package media_test
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/lw396/termcast-browser/internal/media"
 )
+
+func TestCodecNegotiationAndPreferences(t *testing.T) {
+	if !media.IsSupportedCodec(media.CodecH264) || !media.IsSupportedCodec(media.CodecVP8) || media.IsSupportedCodec("av1") {
+		t.Fatal("unexpected IsSupportedCodec results")
+	}
+	if got := media.PreferredCodecs(media.CodecVP8); !slices.Equal(got, []string{"vp8", "h264"}) {
+		t.Fatalf("PreferredCodecs(vp8) = %v, want [vp8 h264]", got)
+	}
+	if got := media.PreferredCodecs(""); !slices.Equal(got, []string{"h264", "vp8"}) {
+		t.Fatalf("PreferredCodecs(\"\") = %v, want [h264 vp8]", got)
+	}
+	if got := media.NegotiateCodec([]string{"av1", "vp8"}, media.CodecH264); got != media.CodecVP8 {
+		t.Fatalf("NegotiateCodec([av1 vp8], h264) = %q, want vp8", got)
+	}
+	if got := media.NegotiateCodec([]string{"av1"}, media.CodecVP8); got != media.CodecVP8 {
+		t.Fatalf("NegotiateCodec([av1], vp8) = %q, want vp8 fallback", got)
+	}
+	if got := media.NegotiateCodec(nil, "invalid"); got != media.DefaultCodec {
+		t.Fatalf("NegotiateCodec(nil, invalid) = %q, want %q", got, media.DefaultCodec)
+	}
+}
 
 func TestDiscoverFFmpegInPriority(t *testing.T) {
 	t.Run("prefers PATH ffmpeg over playwright cache", func(t *testing.T) {

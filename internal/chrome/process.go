@@ -29,10 +29,11 @@ const (
 	defaultStartTimeout  = 15 * time.Second
 	defaultRestartDelay  = 200 * time.Millisecond
 	processStopGrace     = 2 * time.Second
+	cdpHTTPTimeout       = 10 * time.Second
 	devtoolsListeningKey = "DevTools listening on "
 )
 
-var ErrNotImplemented = errors.New("chrome: not implemented")
+var defaultCDPHTTPClient = &http.Client{Timeout: cdpHTTPTimeout}
 
 type DiscoveryOptions struct {
 	PathEnv        string
@@ -48,7 +49,6 @@ type ProcessConfig struct {
 	InitialURL     string
 	InitialWidth   int
 	InitialHeight  int
-	ExtraArgs      []string
 	RestartDelay   time.Duration
 	StartTimeout   time.Duration
 }
@@ -379,7 +379,7 @@ func (p *Process) launchInstance(ctx context.Context, bin string, noSandbox bool
 	if err != nil {
 		return nil, err
 	}
-	return finalizeChromeStart(ctx, spawned.inst, spawned.mon)
+	return p.finalizeChromeStart(ctx, spawned.inst, spawned.mon)
 }
 
 func (p *Process) spawnChrome(bin string, noSandbox bool) (spawnedChrome, error) {
@@ -408,8 +408,8 @@ func (p *Process) spawnChrome(bin string, noSandbox bool) (spawnedChrome, error)
 	return spawnedChrome{inst: inst, mon: mon}, nil
 }
 
-func finalizeChromeStart(ctx context.Context, inst *managedInstance, mon *stderrMonitor) (*managedInstance, error) {
-	wsURL, err := waitForDevToolsWS(ctx, inst, mon)
+func (p *Process) finalizeChromeStart(ctx context.Context, inst *managedInstance, mon *stderrMonitor) (*managedInstance, error) {
+	wsURL, err := waitForDevToolsWS(ctx, p.startTimeout(), inst, mon)
 	if err != nil {
 		terminateInstance(inst)
 		<-mon.done
@@ -465,8 +465,7 @@ func (p *Process) buildChromeArgs(bin string, noSandbox bool) []string {
 	if p.cfg.UserDataDir != "" {
 		args = append(args, "--user-data-dir="+p.cfg.UserDataDir)
 	}
-	args = append(args, p.cfg.ExtraArgs...)
-	args = append(args, cmp.Or(p.cfg.InitialURL, "about:blank"))
+	args = append(args, cmp.Or(p.cfg.InitialURL, aboutBlankURL))
 	return args
 }
 
@@ -493,8 +492,8 @@ func (p *Process) startTimeout() time.Duration {
 	return cmp.Or(p.cfg.StartTimeout, defaultStartTimeout)
 }
 
-func waitForDevToolsWS(ctx context.Context, inst *managedInstance, mon *stderrMonitor) (string, error) {
-	waitCtx, cancel := context.WithTimeout(ctx, defaultStartTimeout)
+func waitForDevToolsWS(ctx context.Context, timeout time.Duration, inst *managedInstance, mon *stderrMonitor) (string, error) {
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	select {
@@ -548,19 +547,22 @@ func resolveExternalCDP(ctx context.Context, raw string) (cdpEndpoint, error) {
 	}
 
 	versionURL := fmt.Sprintf("%s://%s/json/version", u.Scheme, u.Host)
-	wsURL, err := fetchBrowserWSURL(ctx, versionURL)
+	wsURL, err := fetchBrowserWSURL(ctx, defaultCDPHTTPClient, versionURL)
 	if err != nil {
 		return cdpEndpoint{}, fmt.Errorf("chrome: probe external cdp %s: %w", raw, err)
 	}
 	return cdpEndpoint{addr: u.Host, wsURL: wsURL}, nil
 }
 
-func fetchBrowserWSURL(ctx context.Context, versionURL string) (string, error) {
+func fetchBrowserWSURL(ctx context.Context, client *http.Client, versionURL string) (string, error) {
+	if client == nil {
+		client = defaultCDPHTTPClient
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, versionURL, nil)
 	if err != nil {
 		return "", err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return "", err
 	}

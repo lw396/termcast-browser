@@ -1,4 +1,4 @@
-//go:build linux
+//go:build unix
 
 package term
 
@@ -7,7 +7,49 @@ import (
 	"os"
 	"testing"
 	"time"
+
+	"github.com/creack/pty"
 )
+
+func TestEnterProbeTTYDisablesAndRestoresCanonicalMode(t *testing.T) {
+	ptmx, tty, err := pty.Open()
+	if err != nil {
+		t.Fatalf("pty.Open() error = %v", err)
+	}
+	t.Cleanup(func() {
+		_ = tty.Close()
+		_ = ptmx.Close()
+	})
+
+	restore := enterProbeTTY(tty)
+	t.Cleanup(restore)
+
+	if _, err := ptmx.Write([]byte("z")); err != nil {
+		t.Fatalf("ptmx.Write(z) error = %v", err)
+	}
+	pr, cleanup := openProbeReader(tty)
+	defer cleanup()
+
+	buf := make([]byte, 8)
+	n, err := pr.readUntil(t.Context(), time.Now().Add(time.Second), buf)
+	if err != nil || string(buf[:n]) != "z" {
+		t.Fatalf("readUntil(non-canonical byte) = (%q, %v), want (%q, nil)", string(buf[:n]), err, "z")
+	}
+	cleanup()
+
+	restore()
+	restore()
+
+	if _, err := ptmx.Write([]byte("line\n")); err != nil {
+		t.Fatalf("ptmx.Write(line) error = %v", err)
+	}
+	echoBuf := make([]byte, 16)
+	_ = ptmx.SetReadDeadline(time.Now().Add(time.Second))
+	en, err := ptmx.Read(echoBuf)
+	if err != nil || !bytes.Contains(echoBuf[:en], []byte("line")) {
+		t.Fatalf("restored PTY echo = (%q, %v), want echoed line", string(echoBuf[:en]), err)
+	}
+}
 
 func TestProbeReaderTimeoutOnSilentPipeLeavesNoLeakedRead(t *testing.T) {
 	r, w, err := os.Pipe()
@@ -27,7 +69,6 @@ func TestProbeReaderTimeoutOnSilentPipeLeavesNoLeakedRead(t *testing.T) {
 	}
 	cleanup()
 
-	// Ensure subsequent reads on the pipe receive all data without any leaked goroutine stealing bytes.
 	if _, err := w.Write([]byte("after-probe")); err != nil {
 		t.Fatalf("pipe Write() error = %v", err)
 	}

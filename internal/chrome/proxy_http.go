@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+
+	"github.com/lw396/termcast-browser/internal/protocol"
 )
 
 type proxyRoute struct {
@@ -112,7 +114,7 @@ func (p *Proxy) handleList(w http.ResponseWriter, r *http.Request, route proxyRo
 }
 
 func (p *Proxy) handleNew(w http.ResponseWriter, r *http.Request, route proxyRoute) {
-	if p.IsAgentPaused(route.space) {
+	if p.isAgentPaused(route.space) {
 		http.Error(w, takeoverErrorMessage(route.space, "/json/new"), http.StatusLocked)
 		return
 	}
@@ -154,10 +156,10 @@ func (p *Proxy) handleNew(w http.ResponseWriter, r *http.Request, route proxyRou
 func (p *Proxy) handleClose(w http.ResponseWriter, r *http.Request, route proxyRoute) {
 	targetID := strings.TrimPrefix(route.cdpPath, "/json/close/")
 	if !p.isPageOwnedBySpace(route.space, targetID) {
-		http.Error(w, "No such target id", http.StatusNotFound)
+		http.Error(w, errNoSuchTargetID, http.StatusNotFound)
 		return
 	}
-	if p.IsAgentPaused(route.space) {
+	if p.isAgentPaused(route.space) {
 		http.Error(w, takeoverErrorMessage(route.space, "/json/close"), http.StatusLocked)
 		return
 	}
@@ -176,7 +178,7 @@ func (p *Proxy) handleClose(w http.ResponseWriter, r *http.Request, route proxyR
 func (p *Proxy) handleActivate(w http.ResponseWriter, route proxyRoute) {
 	targetID := strings.TrimPrefix(route.cdpPath, "/json/activate/")
 	if !p.isPageOwnedBySpace(route.space, targetID) {
-		http.Error(w, "No such target id", http.StatusNotFound)
+		http.Error(w, errNoSuchTargetID, http.StatusNotFound)
 		return
 	}
 	w.WriteHeader(http.StatusOK)
@@ -234,7 +236,7 @@ func parseProxyRoute(rawPath, defaultSpace string) (proxyRoute, error) {
 	}
 
 	space, tail, hasTail := strings.Cut(rest, "/")
-	if space == "" || space == userSpaceName {
+	if space == "" || space == protocol.UserSpace {
 		return proxyRoute{}, fmt.Errorf("chrome: invalid agent space %q", space)
 	}
 	cdpPath := "/"

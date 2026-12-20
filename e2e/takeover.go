@@ -1,4 +1,4 @@
-//go:build linux
+//go:build unix
 
 package e2e
 
@@ -15,13 +15,12 @@ type AgentPageState struct {
 	TargetClicks int
 	InnerWidth   int
 	InnerHeight  int
-	LastClickX   int
-	LastClickY   int
 }
 
 type TakeoverTestSite struct {
 	BaseURL string
 	mu      sync.Mutex
+	lastSeq int
 	agent   AgentPageState
 }
 
@@ -42,14 +41,9 @@ func (s *TakeoverTestSite) AgentSnapshot() AgentPageState {
 
 func (s *TakeoverTestSite) WaitForAgent(t *testing.T, timeout time.Duration, pred func(AgentPageState) bool) {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if pred(s.AgentSnapshot()) {
-			return
-		}
-		time.Sleep(defaultPollInterval)
+	if !waitUntil(timeout, func() bool { return pred(s.AgentSnapshot()) }) {
+		t.Fatalf("timed out waiting for Agent Space DOM state, last = %+v", s.AgentSnapshot())
 	}
-	t.Fatalf("timed out waiting for Agent Space DOM state, last = %+v", s.AgentSnapshot())
 }
 
 func (s *TakeoverTestSite) serveHTTP(w http.ResponseWriter, r *http.Request) {
@@ -71,13 +65,16 @@ func (s *TakeoverTestSite) serveHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (s *TakeoverTestSite) recordAgentReport(r *http.Request) {
 	q := r.URL.Query()
+	seq, _ := strconv.Atoi(q.Get("seq"))
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if seq < s.lastSeq {
+		return
+	}
+	s.lastSeq = seq
 	s.agent.TargetClicks, _ = strconv.Atoi(q.Get("clicks"))
 	s.agent.InnerWidth, _ = strconv.Atoi(q.Get("w"))
 	s.agent.InnerHeight, _ = strconv.Atoi(q.Get("h"))
-	s.agent.LastClickX, _ = strconv.Atoi(q.Get("x"))
-	s.agent.LastClickY, _ = strconv.Atoi(q.Get("y"))
-	s.mu.Unlock()
 }
 
 const takeoverAgentPageHTML = `<!doctype html>
@@ -86,21 +83,19 @@ const takeoverAgentPageHTML = `<!doctype html>
 <body style="margin:0;background:#2040e0;">
 <button id="target" style="position:fixed;left:900px;top:40px;width:60px;height:60px;background:#f0d020;border:0;">Hit</button>
 <script>
-let clicks = 0, lastX = 0, lastY = 0;
+let seq = 0, clicks = 0;
 function report() {
+  seq++;
   const p = new URLSearchParams({
+    seq: String(seq),
     clicks: String(clicks),
     w: String(window.innerWidth),
     h: String(window.innerHeight),
-    x: String(Math.round(lastX)),
-    y: String(Math.round(lastY)),
   });
   fetch('/agent-report?' + p.toString());
 }
-document.getElementById('target').addEventListener('click', (e) => {
+document.getElementById('target').addEventListener('click', () => {
   clicks++;
-  lastX = e.clientX;
-  lastY = e.clientY;
   report();
 });
 window.addEventListener('resize', report);
