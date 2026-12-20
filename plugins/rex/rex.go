@@ -2,12 +2,16 @@ package rex
 
 import (
 	"context"
+	_ "embed"
 	json "encoding/json/v2"
 	"fmt"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 )
+
+//go:embed init.lua
+var EmbeddedInitLua []byte
 
 type ConfigCheckReport struct {
 	Exists      bool  `json:"exists"`

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -57,5 +58,61 @@ func TestCLISetupFFmpegAndNoAutoInstall(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "100%") {
 		t.Fatalf("setup stderr = %q, want progress output", stderr.String())
+	}
+}
+
+func TestCLISetupPluginAutoDetectDryRunAndUninstall(t *testing.T) {
+	root := t.TempDir()
+	xdgConfig := filepath.Join(root, "xdg-config")
+	binDir := filepath.Join(root, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir bin: %v", err)
+	}
+	for _, name := range []string{"rex", "herdr"} {
+		if err := os.WriteFile(filepath.Join(binDir, name), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatalf("write fake %s: %v", name, err)
+		}
+	}
+
+	t.Setenv("HOME", filepath.Join(root, "home"))
+	t.Setenv("XDG_CONFIG_HOME", xdgConfig)
+	t.Setenv("REX_CONFIG", "")
+	t.Setenv("HERDR_CONFIG_PATH", "")
+	t.Setenv("TERM_PROGRAM", "")
+	t.Setenv("HERDR_ENV", "")
+	t.Setenv("PATH", binDir)
+
+	// Dry-run previews both detected plugins without writing.
+	var stdout, stderr bytes.Buffer
+	streams := appIO{stdout: &stdout, stderr: &stderr}
+	if err := runWithIO(t.Context(), []string{"termcast-browser", "setup", "--plugin", "all", "--dry-run"}, streams); err != nil {
+		t.Fatalf("setup --plugin all --dry-run error = %v", err)
+	}
+	if !strings.Contains(stdout.String(), "rex") || !strings.Contains(stdout.String(), "herdr") {
+		t.Fatalf("dry-run stdout = %q, want rex and herdr preview", stdout.String())
+	}
+	if _, err := os.Stat(filepath.Join(xdgConfig, "rex", "init.lua")); !os.IsNotExist(err) {
+		t.Fatal("dry-run unexpectedly created rex init.lua")
+	}
+
+	// Real install configures both detected plugins.
+	stdout.Reset()
+	if err := runWithIO(t.Context(), []string{"termcast-browser", "setup", "--plugin", "all"}, streams); err != nil {
+		t.Fatalf("setup --plugin all error = %v", err)
+	}
+	if !strings.Contains(stdout.String(), "Plugin (rex):") || !strings.Contains(stdout.String(), "Plugin (herdr):") {
+		t.Fatalf("setup stdout = %q", stdout.String())
+	}
+
+	// Uninstall removes both cleanly.
+	stdout.Reset()
+	if err := runWithIO(t.Context(), []string{"termcast-browser", "setup", "--plugin", "all", "--uninstall"}, streams); err != nil {
+		t.Fatalf("setup --uninstall error = %v", err)
+	}
+	if !strings.Contains(stdout.String(), "uninstalled") {
+		t.Fatalf("uninstall stdout = %q, want uninstalled summary", stdout.String())
+	}
+	if _, err := os.Stat(filepath.Join(xdgConfig, "herdr", "config.toml")); !os.IsNotExist(err) {
+		t.Fatal("herdr config.toml still exists after uninstalling generated-only config")
 	}
 }
