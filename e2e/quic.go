@@ -31,11 +31,19 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 shift
-/bin/sh -c "exec $*"
-status=$?
-echo "$status" > %q
-exit "$status"
-`, exitMarker)
+case "$*" in
+  *" connect"*)
+    rm -f %q
+    /bin/sh -c "exec $*"
+    status=$?
+    echo "$status" > %q
+    exit "$status"
+    ;;
+  *)
+    exec /bin/sh -c "exec $*"
+    ;;
+esac
+`, exitMarker, exitMarker)
 	if err := os.WriteFile(binPath, []byte(script), 0o755); err != nil {
 		t.Fatalf("write tracking ssh shim: %v", err)
 	}
