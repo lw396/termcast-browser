@@ -40,8 +40,8 @@ func TestE2ETopBarMultiTabNavigationAndHistoryOverPTY(t *testing.T) {
 	defer viewer.Close()
 
 	waitForRawMode(t, viewer)
-	waitForPTYContains(t, viewer, "\x1b[1;1H", "\x1b[2;1H", "\x1b[3;1H", "Red Home")
-	waitForKittyDimensions(t, viewer, image.Pt(800, 440))
+	waitForPTYContains(t, viewer, "\x1b[1;1H", "\x1b[2;1H", "Red Home")
+	waitForKittyDimensions(t, viewer, image.Pt(800, 460))
 	waitForLatestKittyColor(t, viewer, colorMatcher{label: "red initial page", match: isRedPixel})
 
 	verifyTopBarClicksDoNotLeak(t, viewer, site)
@@ -56,9 +56,9 @@ func TestE2ETopBarMultiTabNavigationAndHistoryOverPTY(t *testing.T) {
 
 func verifyTopBarClicksDoNotLeak(t *testing.T, viewer *PTYProcess, site *TopBarTestSite) {
 	t.Helper()
-	// Click tab 1 on row 1, address bar on row 2, then cancel edit with Esc.
-	writeSGRClick(t, viewer, image.Pt(3, 1))
-	writeSGRClick(t, viewer, image.Pt(24, 2))
+	// Click Back button and centered title on row 1 to open address edit, then cancel with Esc.
+	writeSGRClick(t, viewer, image.Pt(2, 1))
+	writeSGRClick(t, viewer, image.Pt(40, 1))
 	if _, err := viewer.Write([]byte("discard\x1b[27u")); err != nil {
 		t.Fatalf("Write(cancel address edit) error = %v", err)
 	}
@@ -81,19 +81,19 @@ func verifyAddressBarNavigateAndHistory(t *testing.T, viewer *PTYProcess, site *
 		t.Fatalf("CJK query received by server = %q, want %q", got, "中文")
 	}
 
-	// Click Reload button (col 10, row 2) -> Green #2.
-	writeSGRClick(t, viewer, image.Pt(10, 2))
+	// Click Reload button (col 8, row 1) -> Green #2.
+	writeSGRClick(t, viewer, image.Pt(8, 1))
 	waitForPTYContains(t, viewer, "Green #2")
 	if site.GreenReloads() < 2 {
 		t.Fatalf("GreenReloads() = %d, want >= 2", site.GreenReloads())
 	}
 
-	// Click Back button (col 2, row 2) -> red page.
-	writeSGRClick(t, viewer, image.Pt(2, 2))
+	// Click Back button (col 2, row 1) -> red page.
+	writeSGRClick(t, viewer, image.Pt(2, 1))
 	waitForLatestKittyColor(t, viewer, colorMatcher{label: "red after Back", match: isRedPixel})
 
-	// Click Forward button (col 6, row 2) -> green page.
-	writeSGRClick(t, viewer, image.Pt(6, 2))
+	// Click Forward button (col 5, row 1) -> green page.
+	writeSGRClick(t, viewer, image.Pt(5, 1))
 	waitForLatestKittyColor(t, viewer, colorMatcher{label: "green after Forward", match: isGreenPixel})
 }
 
@@ -103,7 +103,7 @@ func verifyMultiTabShortcutsAndMouse(t *testing.T, viewer *PTYProcess, site *Top
 	if _, err := viewer.Write([]byte("\x1b[116;6u")); err != nil {
 		t.Fatalf("Write(Ctrl+Shift+T) error = %v", err)
 	}
-	waitForPTYContains(t, viewer, "about:blank")
+	waitForPTYContains(t, viewer, "New Tab")
 
 	// Navigate tab 2 to /blue via address bar.
 	if _, err := viewer.Write([]byte("\x1b[108;6u" + site.BaseURL + "/blue\r")); err != nil {
@@ -118,8 +118,8 @@ func verifyMultiTabShortcutsAndMouse(t *testing.T, viewer *PTYProcess, site *Top
 	}
 	waitForLatestKittyColor(t, viewer, colorMatcher{label: "green tab 1 after Ctrl+Tab", match: isGreenPixel})
 
-	// Click tab 2 on row 1 (per-tab width at 80 cols with 2 tabs is 28 cols; tab 2 starts at col 30).
-	writeSGRClick(t, viewer, image.Pt(34, 1))
+	// Click tab 2 on row 1 (nav cols 1..10, tab 1 cols 11..36, divider col 37, tab 2 cols 38..63).
+	writeSGRClick(t, viewer, image.Pt(42, 1))
 	waitForLatestKittyColor(t, viewer, colorMatcher{label: "blue tab 2 after mouse click", match: isBluePixel})
 
 	// Ctrl+Shift+W closes tab 2 and returns focus to tab 1 (green).

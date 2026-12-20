@@ -154,11 +154,14 @@ func (c *Client) Run(ctx context.Context) error {
 	parser.SetWinSize(initialWS)
 	parser.SetTopBarRows(term.TopBarRows)
 
+	topBar := term.NewTopBar(out)
+	topBar.SetTheme(term.NewTheme(probeRes.Colors))
+
 	rt := &viewerRuntime{
 		sess:       c.Session(),
 		dec:        dec,
 		renderer:   renderer,
-		topBar:     term.NewTopBar(out),
+		topBar:     topBar,
 		parser:     parser,
 		in:         probeRes.Input,
 		prefetched: probeRes.Prefetched,
@@ -618,6 +621,9 @@ func (v *viewerRuntime) handleTopBarMouse(ctx context.Context, m term.MouseCellE
 	case term.TopBarActionFocusAddress:
 		v.topBar.SetFocus(term.FocusAddressBar)
 		_ = v.topBar.Render(v.cols())
+		return nil
+	case term.TopBarActionCancelAddress:
+		v.exitAddressFocusIfNeeded()
 		return nil
 	case term.TopBarActionSelectTab:
 		v.exitAddressFocusIfNeeded()

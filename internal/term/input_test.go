@@ -73,8 +73,8 @@ func TestInputParserSGRMouseUsesFallbackCellSizeWhenPixelSizeOmitted(t *testing.
 	if len(msgs) != 1 || msgs[0].Mouse == nil {
 		t.Fatalf("msgs = %+v, want 1 mouse message", msgs)
 	}
-	if msgs[0].Mouse.X != 145 || msgs[0].Mouse.Y != 50 {
-		t.Fatalf("fallback pixel coords = (%v, %v), want (145, 50)", msgs[0].Mouse.X, msgs[0].Mouse.Y)
+	if msgs[0].Mouse.X != 145 || msgs[0].Mouse.Y != 70 {
+		t.Fatalf("fallback pixel coords = (%v, %v), want (145, 70)", msgs[0].Mouse.X, msgs[0].Mouse.Y)
 	}
 }
 
@@ -212,7 +212,7 @@ func TestInputParserTopBarMouseIsolationAndCanvasOffset(t *testing.T) {
 	p.SetWinSize(term.WinSize{Cols: 80, Rows: 24, WidthPx: 800, HeightPx: 480})
 	p.SetTopBarRows(term.TopBarRows)
 
-	events, err := p.FeedEvents([]byte("\x1b[<0;6;2M\x1b[<0;15;3M\x1b[<0;15;5M"))
+	events, err := p.FeedEvents([]byte("\x1b[<0;6;1M\x1b[<0;15;2M\x1b[<0;15;4M"))
 	if err != nil {
 		t.Fatalf("FeedEvents() error = %v", err)
 	}
@@ -221,24 +221,24 @@ func TestInputParserTopBarMouseIsolationAndCanvasOffset(t *testing.T) {
 	}
 
 	if events[0].Kind != term.InputEventTopBarMouse || events[0].Control != nil || events[0].Mouse == nil {
-		t.Fatalf("row 2 event = %+v, want InputEventTopBarMouse without Control", events[0])
+		t.Fatalf("row 1 event = %+v, want InputEventTopBarMouse without Control", events[0])
 	}
-	if events[0].Mouse.Col != 6 || events[0].Mouse.Row != 2 || events[0].Mouse.Action != protocol.MouseDown {
-		t.Fatalf("row 2 mouse = %+v, want col=6 row=2 down", events[0].Mouse)
+	if events[0].Mouse.Col != 6 || events[0].Mouse.Row != 1 || events[0].Mouse.Action != protocol.MouseDown {
+		t.Fatalf("row 1 mouse = %+v, want col=6 row=1 down", events[0].Mouse)
 	}
 
 	if events[1].Kind != term.InputEventControl || events[1].Control == nil || events[1].Control.Mouse == nil {
-		t.Fatalf("row 3 event = %+v, want canvas InputEventControl", events[1])
+		t.Fatalf("row 2 event = %+v, want canvas InputEventControl", events[1])
 	}
 	if got := *events[1].Control.Mouse; got.X != 145 || got.Y != 10 {
-		t.Fatalf("row 3 canvas coords = (%v, %v), want (145, 10)", got.X, got.Y)
+		t.Fatalf("row 2 canvas coords = (%v, %v), want (145, 10)", got.X, got.Y)
 	}
 
 	if events[2].Kind != term.InputEventControl || events[2].Control == nil || events[2].Control.Mouse == nil {
-		t.Fatalf("row 5 event = %+v, want canvas InputEventControl", events[2])
+		t.Fatalf("row 4 event = %+v, want canvas InputEventControl", events[2])
 	}
 	if got := *events[2].Control.Mouse; got.X != 145 || got.Y != 50 {
-		t.Fatalf("row 5 canvas coords = (%v, %v), want (145, 50)", got.X, got.Y)
+		t.Fatalf("row 4 canvas coords = (%v, %v), want (145, 50)", got.X, got.Y)
 	}
 }
 

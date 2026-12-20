@@ -678,8 +678,8 @@ func TestAttachInteractiveInputDynamicResizeAndCtrlBackslashExit(t *testing.T) {
 	startBrowserDaemonForAttach(t, ctx, env.sockPath, page.url)
 
 	rc := startRunningAttachClient(t, ctx, env, term.WinSize{Cols: 80, Rows: 24, WidthPx: 480, HeightPx: 320})
-	page.waitFor(t, 10*time.Second, func(s attachPageState) bool { return s.width == 480 && s.height == 294 })
-	waitForKittyFrameSize(t, rc.out, image.Pt(480, 294))
+	page.waitFor(t, 10*time.Second, func(s attachPageState) bool { return s.width == 480 && s.height == 306 })
+	waitForKittyFrameSize(t, rc.out, image.Pt(480, 306))
 
 	if _, err := io.WriteString(rc.inW, "\x1b[<0;10;4M\x1b[<0;10;4m\x1b[104u\x1b[105u\x1b[99;5u\x1b[27u"); err != nil {
 		t.Fatalf("write input error = %v", err)
@@ -689,8 +689,8 @@ func TestAttachInteractiveInputDynamicResizeAndCtrlBackslashExit(t *testing.T) {
 	})
 
 	rc.winSrc.push(term.WinSize{Cols: 60, Rows: 20, WidthPx: 600, HeightPx: 400})
-	page.waitFor(t, 5*time.Second, func(s attachPageState) bool { return s.width == 600 && s.height == 360 })
-	waitForKittyFrameSize(t, rc.out, image.Pt(600, 360))
+	page.waitFor(t, 5*time.Second, func(s attachPageState) bool { return s.width == 600 && s.height == 380 })
+	waitForKittyFrameSize(t, rc.out, image.Pt(600, 380))
 
 	if _, err := io.WriteString(rc.inW, "\x1b[92;5u"); err != nil {
 		t.Fatalf("write Ctrl+\\ error = %v", err)
@@ -986,10 +986,10 @@ func TestAttachTopBarAddressNavigationMultiTabAndHistory(t *testing.T) {
 	startBrowserDaemonForAttach(t, ctx, env.sockPath, srv.URL+"/red")
 	rc := startRunningAttachClient(t, ctx, env, term.WinSize{Cols: 80, Rows: 24, WidthPx: 480, HeightPx: 320})
 
-	waitForOutputContains(t, rc.out, "\x1b[1;1H", "\x1b[2;1H", "\x1b[3;1H", "Red Page")
+	waitForOutputContains(t, rc.out, "\x1b[1;1H", "\x1b[2;1H", "Red Page")
 	waitForKittyCenterColor(t, rc.out, isRedRGB)
 
-	_, _ = io.WriteString(rc.inW, "\x1b[<0;2;1M\x1b[<0;2;1m\x1b[<0;20;2M\x1b[<0;20;2m\x1b[27u")
+	_, _ = io.WriteString(rc.inW, "\x1b[<0;2;1M\x1b[<0;2;1m\x1b[<0;40;1M\x1b[<0;40;1m\x1b[27u")
 	time.Sleep(150 * time.Millisecond)
 	if leaked := getRedClicks(); leaked != 0 {
 		t.Fatalf("top bar clicks leaked to underlying webpage: clicks = %d", leaked)
@@ -1040,14 +1040,14 @@ func exerciseTopBarNavAndTabs(t *testing.T, rc runningAttachClient, baseURL stri
 	waitForOutputContains(t, rc.out, "Green Page")
 	waitForKittyCenterColor(t, rc.out, isGreenRGB)
 
-	_, _ = io.WriteString(rc.inW, "\x1b[<0;2;2M\x1b[<0;2;2m")
+	_, _ = io.WriteString(rc.inW, "\x1b[<0;2;1M\x1b[<0;2;1m")
 	waitForKittyCenterColor(t, rc.out, isRedRGB)
 
-	_, _ = io.WriteString(rc.inW, "\x1b[<0;6;2M\x1b[<0;6;2m")
+	_, _ = io.WriteString(rc.inW, "\x1b[<0;5;1M\x1b[<0;5;1m")
 	waitForKittyCenterColor(t, rc.out, isGreenRGB)
 
 	_, _ = io.WriteString(rc.inW, "\x1b[116;6u")
-	waitForOutputContains(t, rc.out, "about:blank")
+	waitForOutputContains(t, rc.out, "New Tab")
 	_, _ = io.WriteString(rc.inW, "\x1b[108;6u"+baseURL+"/blue\r")
 	waitForOutputContains(t, rc.out, "Blue Page")
 	waitForKittyCenterColor(t, rc.out, isBlueRGB)
@@ -1116,9 +1116,9 @@ func TestAttachAgentSpaceAspectFitLetterboxClickAndTakeoverPause(t *testing.T) {
 	startFakeAgentSpaceDaemon(t, ctx, env.sockPath, chans)
 
 	runCtx, runCancel := context.WithCancel(ctx)
-	rc := startRunningAttachClient(t, runCtx, env, term.WinSize{Cols: 60, Rows: 20, WidthPx: 600, HeightPx: 400})
+	rc := startRunningAttachClient(t, runCtx, env, term.WinSize{Cols: 60, Rows: 19, WidthPx: 600, HeightPx: 380})
 
-	waitForOutputContains(t, rc.out, "[agent]", "[agent:LIVE]")
+	waitForOutputContains(t, rc.out, "agent ·", "● LIVE")
 	waitForLetterboxedBlueFrame(t, rc.out, image.Pt(600, 360))
 	assertAgentLetterboxAndPillarboxClicks(t, rc, chans.mouse)
 	assertAgentTakeoverToggleAndResume(t, rc, chans.takeover)
@@ -1149,17 +1149,17 @@ func startFakeAgentSpaceDaemon(t *testing.T, ctx context.Context, sockPath strin
 
 func assertAgentLetterboxAndPillarboxClicks(t *testing.T, rc runningAttachClient, gotMouse <-chan protocol.MouseEvent) {
 	t.Helper()
-	_, _ = io.WriteString(rc.inW, "\x1b[<0;30;3M\x1b[<0;47;6M\x1b[<0;47;6m")
+	_, _ = io.WriteString(rc.inW, "\x1b[<0;30;2M\x1b[<0;47;5M\x1b[<0;47;5m")
 	assertNextMouseDownNear(t, gotMouse, image.Pt(930, 80))
 	select {
 	case <-gotMouse:
 	case <-time.After(2 * time.Second):
 	}
 
-	rc.winSrc.push(term.WinSize{Cols: 100, Rows: 17, WidthPx: 1000, HeightPx: 340})
+	rc.winSrc.push(term.WinSize{Cols: 100, Rows: 16, WidthPx: 1000, HeightPx: 320})
 	waitForPillarboxedBlueFrame(t, rc.out, image.Pt(1000, 300))
 
-	_, _ = io.WriteString(rc.inW, "\x1b[<0;5;10M\x1b[<0;51;10M\x1b[<0;51;10m")
+	_, _ = io.WriteString(rc.inW, "\x1b[<0;5;9M\x1b[<0;51;9M\x1b[<0;51;9m")
 	assertNextMouseDownNear(t, gotMouse, image.Pt(610, 300))
 }
 
@@ -1179,16 +1179,16 @@ func assertNextMouseDownNear(t *testing.T, gotMouse <-chan protocol.MouseEvent, 
 
 func assertAgentTakeoverToggleAndResume(t *testing.T, rc runningAttachClient, gotTakeover <-chan protocol.TakeoverEvent) {
 	t.Helper()
-	rc.winSrc.push(term.WinSize{Cols: 60, Rows: 20, WidthPx: 600, HeightPx: 400})
-	waitForOutputContains(t, rc.out, "[agent:LIVE]")
+	rc.winSrc.push(term.WinSize{Cols: 60, Rows: 19, WidthPx: 600, HeightPx: 380})
+	waitForOutputContains(t, rc.out, "● LIVE")
 
 	_, _ = io.WriteString(rc.inW, "\x1b[112;6u")
 	assertNextTakeover(t, gotTakeover, true)
-	waitForOutputContains(t, rc.out, "[agent:PAUSED]")
+	waitForOutputContains(t, rc.out, "‖ PAUSED")
 
-	_, _ = io.WriteString(rc.inW, "\x1b[<0;55;2M\x1b[<0;55;2m")
+	_, _ = io.WriteString(rc.inW, "\x1b[<0;53;1M\x1b[<0;53;1m")
 	assertNextTakeover(t, gotTakeover, false)
-	waitForOutputContains(t, rc.out, "[agent:LIVE]")
+	waitForOutputContains(t, rc.out, "● LIVE")
 }
 
 func assertNextTakeover(t *testing.T, ch <-chan protocol.TakeoverEvent, wantPaused bool) {

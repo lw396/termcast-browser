@@ -30,11 +30,11 @@ func TestE2EAgentSpaceMonitoringScalingClickAndTakeoverOverPTY(t *testing.T) {
 	defer viewer.Close()
 
 	waitForRawMode(t, viewer)
-	waitForPTYContains(t, viewer, "User Home", "[agent]")
+	waitForPTYContains(t, viewer, "User Home", "agent ·")
 	writePTYBytes(t, viewer, "\x1b[9;5u")
-	waitForPTYContains(t, viewer, "[agent:LIVE]")
+	waitForPTYContains(t, viewer, "● LIVE")
 
-	if err := viewer.Resize(pty.Winsize{Cols: 60, Rows: 20, X: 600, Y: 400}); err != nil {
+	if err := viewer.Resize(pty.Winsize{Cols: 60, Rows: 19, X: 600, Y: 380}); err != nil {
 		t.Fatalf("viewer.Resize() error = %v", err)
 	}
 	waitForLetterboxedKittyFrame(t, viewer, image.Pt(600, 360))
@@ -42,11 +42,11 @@ func TestE2EAgentSpaceMonitoringScalingClickAndTakeoverOverPTY(t *testing.T) {
 		t.Fatalf("Agent page viewport after PTY shrink = %q (ok=%v), want 1200x600", widthStr, ok)
 	}
 
-	writeSGRClick(t, viewer, image.Pt(47, 6))
+	writeSGRClick(t, viewer, image.Pt(47, 5))
 	site.WaitForAgent(t, 8*time.Second, func(s AgentPageState) bool { return s.TargetClicks >= 1 })
 
 	writePTYBytes(t, viewer, "\x1b[112;6u")
-	waitForPTYContains(t, viewer, "[agent:PAUSED]")
+	waitForPTYContains(t, viewer, "‖ PAUSED")
 	verifyAgentWritesBlockedWhilePaused(t, agentCDP, agentSess)
 	verifyBadgeClickResumesAgent(t, viewer, agentSession{cdp: agentCDP, id: agentSess})
 }
@@ -81,7 +81,7 @@ type agentSession struct {
 
 func verifyBadgeClickResumesAgent(t *testing.T, viewer *PTYProcess, agent agentSession) {
 	t.Helper()
-	writeSGRClick(t, viewer, image.Pt(52, 2))
+	writeSGRClick(t, viewer, image.Pt(53, 1))
 	waitForCondition(t, 8*time.Second, func() error {
 		resp := agent.cdp.CallSession(agent.id, "Runtime.evaluate", map[string]any{
 			"expression":    "'resumed-ok'",
@@ -136,11 +136,11 @@ func TestE2EAgentSpaceTakeoverWithAgentBrowser(t *testing.T) {
 	defer viewer.Close()
 
 	waitForRawMode(t, viewer)
-	waitForPTYContains(t, viewer, "User Home", "[agent]")
+	waitForPTYContains(t, viewer, "User Home", "agent ·")
 	writePTYBytes(t, viewer, "\x1b[9;5u")
-	waitForPTYContains(t, viewer, "[agent:LIVE]")
+	waitForPTYContains(t, viewer, "● LIVE")
 	writePTYBytes(t, viewer, "\x1b[112;6u")
-	waitForPTYContains(t, viewer, "[agent:PAUSED]")
+	waitForPTYContains(t, viewer, "‖ PAUSED")
 
 	verifyAgentBrowserPausedAndResumed(t, viewer, runAB)
 }

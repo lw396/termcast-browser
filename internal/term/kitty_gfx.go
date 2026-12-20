@@ -27,6 +27,7 @@ const (
 
 type ProbeResult struct {
 	Mode       GraphicsMode
+	Colors     TerminalColors
 	Prefetched []byte
 	Input      io.Reader
 }
@@ -36,6 +37,8 @@ const (
 	syncOutputEnd        = "\x1b[?2026l"
 	kittyAPCPrefix       = "\x1b_G"
 	kittyAPCSuffix       = "\x1b\\"
+	oscPrefix            = "\x1b]"
+	oscColorQuerySeq     = "\x1b]10;?\x1b\\\x1b]11;?\x1b\\"
 	kittyClearAll        = "\x1b_Ga=d,d=a,q=2\x1b\\"
 	kittyChunkLimit      = 4096
 	defaultProbeTimeout  = 150 * time.Millisecond
@@ -144,6 +147,7 @@ func (r *Renderer) Probe(ctx context.Context, in io.Reader) (ProbeResult, error)
 	r.mode = mode
 	return ProbeResult{
 		Mode:       mode,
+		Colors:     scanner.colors,
 		Prefetched: scanner.drain(),
 		Input:      pr.continuation(),
 	}, nil
@@ -263,6 +267,13 @@ func (r *Renderer) detectModeLocked(ctx context.Context, pr *probeReader, scanne
 	return GraphicsModeInline
 }
 
+type kittyProbeSpec struct {
+	queryID          int
+	medium           string
+	target           string
+	includeOSCColors bool
+}
+
 func (r *Renderer) probeSHMLocked(ctx context.Context, pr *probeReader, scanner *probeScanner) bool {
 	name := fmt.Sprintf("/tb-%d-q%d", os.Getpid(), globalSHMSeq.Add(1))
 	buf, err := NewSHMBuffer(name, 4)
@@ -271,7 +282,14 @@ func (r *Renderer) probeSHMLocked(ctx context.Context, pr *probeReader, scanner 
 	}
 	defer func() { _ = buf.Close() }()
 
-	if err := r.writeQueryLocked(probeQueryIDSHM, "s", buf.Name()); err != nil {
+	spec := kittyProbeSpec{
+		queryID:          probeQueryIDSHM,
+		medium:           "s",
+		target:           buf.Name(),
+		includeOSCColors: !scanner.colorsQueried,
+	}
+	scanner.colorsQueried = true
+	if err := r.writeQueryLocked(spec); err != nil {
 		return false
 	}
 	return scanner.awaitQuery(ctx, pr, probeQueryIDSHM, r.probeTimeout)
@@ -293,15 +311,26 @@ func (r *Renderer) probeFileLocked(ctx context.Context, pr *probeReader, scanner
 		return false
 	}
 
-	if err := r.writeQueryLocked(probeQueryIDFile, "f", path); err != nil {
+	spec := kittyProbeSpec{
+		queryID:          probeQueryIDFile,
+		medium:           "f",
+		target:           path,
+		includeOSCColors: !scanner.colorsQueried,
+	}
+	scanner.colorsQueried = true
+	if err := r.writeQueryLocked(spec); err != nil {
 		return false
 	}
 	return scanner.awaitQuery(ctx, pr, probeQueryIDFile, r.probeTimeout)
 }
 
-func (r *Renderer) writeQueryLocked(queryID int, medium, target string) error {
-	encoded := base64.StdEncoding.EncodeToString([]byte(target))
-	seq := fmt.Sprintf("%sa=q,i=%d,f=32,s=1,v=1,t=%s;%s%s", kittyAPCPrefix, queryID, medium, encoded, kittyAPCSuffix)
+func (r *Renderer) writeQueryLocked(spec kittyProbeSpec) error {
+	encoded := base64.StdEncoding.EncodeToString([]byte(spec.target))
+	prefix := ""
+	if spec.includeOSCColors {
+		prefix = oscColorQuerySeq
+	}
+	seq := fmt.Sprintf("%s%sa=q,i=%d,f=32,s=1,v=1,t=%s;%s%s", prefix, kittyAPCPrefix, spec.queryID, spec.medium, encoded, kittyAPCSuffix)
 	_, err := io.WriteString(r.out, seq)
 	return err
 }
@@ -436,8 +465,16 @@ func alternateImageID(current int) int {
 }
 
 type probeScanner struct {
-	pending    []byte
-	prefetched []byte
+	pending       []byte
+	prefetched    []byte
+	colors        TerminalColors
+	colorsQueried bool
+}
+
+type apcScanResult struct {
+	matched bool
+	ok      bool
+	more    bool
 }
 
 func (s *probeScanner) awaitQuery(ctx context.Context, pr *probeReader, queryID int, timeout time.Duration) bool {
@@ -462,11 +499,8 @@ func (s *probeScanner) awaitQuery(ctx context.Context, pr *probeReader, queryID 
 }
 
 func (s *probeScanner) consumeQuery(queryID int) (bool, bool) {
-	prefix := []byte(kittyAPCPrefix)
-	suffix := []byte(kittyAPCSuffix)
-
 	for len(s.pending) > 0 {
-		idx := bytes.Index(s.pending, prefix)
+		idx, isOSC := nextProbeSequence(s.pending)
 		if idx < 0 {
 			safe := safeNonPrefixLen(s.pending)
 			s.prefetched = append(s.prefetched, s.pending[:safe]...)
@@ -477,24 +511,113 @@ func (s *probeScanner) consumeQuery(queryID int) (bool, bool) {
 			s.prefetched = append(s.prefetched, s.pending[:idx]...)
 			s.pending = s.pending[idx:]
 		}
-		endIdx := bytes.Index(s.pending[len(prefix):], suffix)
-		if endIdx < 0 {
-			if len(s.pending) > maxProbeAPCLen {
-				s.prefetched = append(s.prefetched, s.pending...)
-				s.pending = nil
+		if isOSC {
+			if !s.consumeOSCColor() {
+				return false, false
 			}
-			return false, false
+			continue
 		}
-
-		body := string(s.pending[len(prefix) : len(prefix)+endIdx])
-		s.pending = s.pending[len(prefix)+endIdx+len(suffix):]
-
-		matched, ok := parseKittyQueryReply(body, queryID)
-		if matched {
-			return true, ok
+		res := s.consumeKittyAPC(queryID)
+		if res.matched {
+			return true, res.ok
+		}
+		if !res.more {
+			return false, false
 		}
 	}
 	return false, false
+}
+
+func nextProbeSequence(data []byte) (int, bool) {
+	apcIdx := bytes.Index(data, []byte(kittyAPCPrefix))
+	oscIdx := bytes.Index(data, []byte(oscPrefix))
+	if apcIdx < 0 && oscIdx < 0 {
+		return -1, false
+	}
+	if oscIdx >= 0 && (apcIdx < 0 || oscIdx < apcIdx) {
+		return oscIdx, true
+	}
+	return apcIdx, false
+}
+
+func (s *probeScanner) consumeOSCColor() bool {
+	if len(s.pending) < 5 {
+		cur := string(s.pending)
+		if strings.HasPrefix("\x1b]10;", cur) || strings.HasPrefix("\x1b]11;", cur) {
+			return false
+		}
+		s.prefetched = append(s.prefetched, s.pending[:2]...)
+		s.pending = s.pending[2:]
+		return true
+	}
+
+	code := 0
+	if bytes.HasPrefix(s.pending, []byte("\x1b]10;")) {
+		code = 10
+	} else if bytes.HasPrefix(s.pending, []byte("\x1b]11;")) {
+		code = 11
+	}
+	if code == 0 {
+		s.prefetched = append(s.prefetched, s.pending[:2]...)
+		s.pending = s.pending[2:]
+		return true
+	}
+
+	endIdx, termLen := findOSCTerminator(s.pending[5:])
+	if endIdx < 0 {
+		if len(s.pending) > maxProbeAPCLen {
+			s.prefetched = append(s.prefetched, s.pending...)
+			s.pending = nil
+		}
+		return false
+	}
+
+	payload := string(s.pending[5 : 5+endIdx])
+	s.pending = s.pending[5+endIdx+termLen:]
+	if rgb, ok := ParseOSCColor(payload); ok {
+		if code == 10 {
+			s.colors.FG = rgb
+			s.colors.HasFG = true
+		} else {
+			s.colors.BG = rgb
+			s.colors.HasBG = true
+		}
+	}
+	return true
+}
+
+func findOSCTerminator(data []byte) (int, int) {
+	belIdx := bytes.IndexByte(data, 0x07)
+	stIdx := bytes.Index(data, []byte(kittyAPCSuffix))
+	if belIdx < 0 && stIdx < 0 {
+		return -1, 0
+	}
+	if belIdx >= 0 && (stIdx < 0 || belIdx < stIdx) {
+		return belIdx, 1
+	}
+	return stIdx, len(kittyAPCSuffix)
+}
+
+func (s *probeScanner) consumeKittyAPC(queryID int) apcScanResult {
+	prefixLen := len(kittyAPCPrefix)
+	suffix := []byte(kittyAPCSuffix)
+	endIdx := bytes.Index(s.pending[prefixLen:], suffix)
+	if endIdx < 0 {
+		if len(s.pending) > maxProbeAPCLen {
+			s.prefetched = append(s.prefetched, s.pending...)
+			s.pending = nil
+		}
+		return apcScanResult{}
+	}
+
+	body := string(s.pending[prefixLen : prefixLen+endIdx])
+	s.pending = s.pending[prefixLen+endIdx+len(suffix):]
+
+	matched, ok := parseKittyQueryReply(body, queryID)
+	if matched {
+		return apcScanResult{matched: true, ok: ok}
+	}
+	return apcScanResult{more: true}
 }
 
 func (s *probeScanner) drain() []byte {
@@ -512,7 +635,7 @@ func (s *probeScanner) drain() []byte {
 
 func safeNonPrefixLen(data []byte) int {
 	n := len(data)
-	if n >= 2 && data[n-2] == 0x1b && data[n-1] == '_' {
+	if n >= 2 && data[n-2] == 0x1b && (data[n-1] == '_' || data[n-1] == ']') {
 		return n - 2
 	}
 	if n >= 1 && data[n-1] == 0x1b {

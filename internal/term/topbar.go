@@ -16,31 +16,16 @@ import (
 )
 
 const (
-	TopBarRows         = 2
+	TopBarRows         = 1
 	defaultTopBarWidth = 80
 	minTabDisplayWidth = 10
-	maxTabDisplayWidth = 28
+	maxTabDisplayWidth = 26
+	backBtnLabel       = " ‹ "
+	forwardBtnLabel    = " › "
+	reloadBtnLabel     = " ↻ "
 	newTabBtnLabel     = " + "
-	backBtnLabel       = " < "
-	forwardBtnLabel    = " > "
-	reloadBtnLabel     = " R "
-)
-
-const (
-	ansiReset         = "\x1b[0m"
-	ansiRow1BarBg     = "\x1b[0;38;5;252;48;5;236m"
-	ansiTabActive     = "\x1b[1;97;44m"
-	ansiTabInactive   = "\x1b[0;38;5;250;48;5;238m"
-	ansiTabAgent      = "\x1b[0;38;5;222;48;5;238m"
-	ansiTabAgentFocus = "\x1b[1;30;43m"
-	ansiNewTabBtn     = "\x1b[0;38;5;255;48;5;240m"
-	ansiRow2BarBg     = "\x1b[0;38;5;252;48;5;235m"
-	ansiNavBtn        = "\x1b[0;38;5;255;48;5;239m"
-	ansiAddrIdle      = "\x1b[0;38;5;252;48;5;238m"
-	ansiAddrFocused   = "\x1b[0;30;47m"
-	ansiAddrSelected  = "\x1b[0;97;44m"
-	ansiBadgeLive     = "\x1b[1;30;42m"
-	ansiBadgePaused   = "\x1b[1;97;41m"
+	cancelAddrLabel    = " Esc "
+	ansiReset          = "\x1b[0m"
 )
 
 type FocusMode uint8
@@ -61,6 +46,7 @@ const (
 	TopBarActionForward
 	TopBarActionReload
 	TopBarActionFocusAddress
+	TopBarActionCancelAddress
 	TopBarActionTogglePause
 )
 
@@ -87,11 +73,13 @@ type hitRegion struct {
 type TopBar struct {
 	mu              sync.Mutex
 	out             io.Writer
+	theme           Theme
 	focus           FocusMode
 	state           protocol.WorkspaceState
 	pendingPageID   string
 	pendingFromURL  string
 	pendingURL      string
+	lastWindowTitle string
 	editBuf         []rune
 	cursor          int
 	selectedAll     bool
@@ -103,8 +91,15 @@ type TopBar struct {
 func NewTopBar(out io.Writer) *TopBar {
 	return &TopBar{
 		out:   out,
+		theme: DefaultTheme(),
 		width: defaultTopBarWidth,
 	}
+}
+
+func (b *TopBar) SetTheme(theme Theme) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.theme = theme
 }
 
 func (b *TopBar) SetState(state protocol.WorkspaceState) {
@@ -286,26 +281,40 @@ func (b *TopBar) PlaceCursor() error {
 	if focus != FocusAddressBar || out == nil || col <= 0 {
 		return nil
 	}
-	_, err := fmt.Fprintf(out, "\x1b[2;%dH%s", col, showCursor)
+	_, err := fmt.Fprintf(out, "\x1b[1;%dH%s", col, showCursor)
 	return err
 }
 
 func (b *TopBar) renderIntoLocked(buf *bytes.Buffer, width int) {
 	b.hits = b.hits[:0]
+	b.cursorCol = 0
+
 	buf.WriteString(syncOutputBegin)
+	b.writeWindowTitleLocked(buf)
 	b.renderRow1Locked(buf, width)
-	b.renderRow2Locked(buf, width)
 	if b.focus == FocusAddressBar && b.cursorCol > 0 {
-		fmt.Fprintf(buf, "\x1b[2;%dH%s", b.cursorCol, showCursor)
+		fmt.Fprintf(buf, "\x1b[1;%dH%s", b.cursorCol, showCursor)
 	} else {
 		buf.WriteString(hideCursor)
 	}
 	buf.WriteString(syncOutputEnd)
 }
 
-type tabRenderSpan struct {
-	startCol int
-	width    int
+func (b *TopBar) writeWindowTitleLocked(buf *bytes.Buffer) {
+	title := b.windowTitleLocked()
+	if title == b.lastWindowTitle {
+		return
+	}
+	b.lastWindowTitle = title
+	fmt.Fprintf(buf, "\x1b]2;%s\x1b\\", title)
+}
+
+func (b *TopBar) windowTitleLocked() string {
+	if page, ok := b.focusedPageLocked(); ok {
+		raw := cmp.Or(strings.TrimSpace(page.Title), shortURLTitle(b.focusedPageURLLocked()), "termcast-browser")
+		return sanitizeWindowTitle(raw)
+	}
+	return "termcast-browser"
 }
 
 type navRowWriter struct {
@@ -319,132 +328,54 @@ type navButtonSpec struct {
 	kind  TopBarActionKind
 }
 
+type tabRenderSpan struct {
+	startCol int
+	width    int
+}
+
 type pauseBadge struct {
 	label string
 	style string
 	space string
 }
 
+type rowBounds struct {
+	startCol int
+	endCol   int
+	barWidth int
+}
+
+type rightClusterSpec struct {
+	startCol  int
+	badge     pauseBadge
+	showBadge bool
+	showNew   bool
+}
+
 func (b *TopBar) renderRow1Locked(buf *bytes.Buffer, width int) {
 	buf.WriteString("\x1b[1;1H")
-	buf.WriteString(ansiRow1BarBg)
-
-	col := 1
-	newBtnW := displayWidth(newTabBtnLabel)
-	tabsBudget := max(0, width-newBtnW)
-	perTabW := computePerTabWidth(len(b.state.Pages), tabsBudget)
-
-	for _, page := range b.state.Pages {
-		if col-1+minTabDisplayWidth > tabsBudget {
-			break
-		}
-		tabW := min(perTabW, tabsBudget-(col-1))
-		col = b.renderTabLocked(buf, page, tabRenderSpan{startCol: col, width: tabW})
-		if col <= tabsBudget {
-			buf.WriteString(ansiRow1BarBg)
-			buf.WriteByte(' ')
-			col++
-		}
-	}
-
-	if col-1+newBtnW <= width {
-		buf.WriteString(ansiNewTabBtn)
-		buf.WriteString(newTabBtnLabel)
-		b.addHitLocked(hitRegion{
-			row:      1,
-			startCol: col,
-			endCol:   col + newBtnW - 1,
-			action:   TopBarAction{Kind: TopBarActionNewTab},
-		})
-		col += newBtnW
-	}
-
-	if col <= width {
-		buf.WriteString(ansiRow1BarBg)
-		writeSpaces(buf, width-col+1)
-	}
-	buf.WriteString(ansiReset)
-}
-
-func (b *TopBar) renderTabLocked(buf *bytes.Buffer, page protocol.PageSummary, span tabRenderSpan) int {
-	active := page.PageID == b.state.FocusedPageID
-	buf.WriteString(tabStyle(page, active))
-
-	hasClose := page.Kind != protocol.WorkspaceAgent
-	closeW := 0
-	if hasClose {
-		closeW = 2
-	}
-
-	label := formatTabLabel(page)
-	innerMax := max(1, span.width-2-closeW)
-	truncated := truncateDisplay(label, innerMax)
-
-	buf.WriteByte(' ')
-	buf.WriteString(truncated)
-	used := 1 + displayWidth(truncated)
-
-	selectEnd := span.startCol + span.width - 1
-	if hasClose {
-		pad := max(1, span.width-used-closeW)
-		writeSpaces(buf, pad)
-		closeStart := span.startCol + used + pad
-		buf.WriteString("× ")
-		selectEnd = closeStart - 1
-		b.addHitLocked(hitRegion{
-			row:      1,
-			startCol: closeStart,
-			endCol:   span.startCol + span.width - 1,
-			action:   TopBarAction{Kind: TopBarActionCloseTab, PageID: page.PageID},
-		})
-	} else if used < span.width {
-		writeSpaces(buf, span.width-used)
-	}
-
-	b.addHitLocked(hitRegion{
-		row:      1,
-		startCol: span.startCol,
-		endCol:   max(span.startCol, selectEnd),
-		action:   TopBarAction{Kind: TopBarActionSelectTab, PageID: page.PageID},
-	})
-	return span.startCol + span.width
-}
-
-func (b *TopBar) renderRow2Locked(buf *bytes.Buffer, width int) {
-	buf.WriteString("\x1b[2;1H")
-	buf.WriteString(ansiRow2BarBg)
+	buf.WriteString(b.theme.BarStyle(b.theme.Muted, false))
 
 	row := &navRowWriter{buf: buf, col: 1, width: width}
-	b.renderNavButtonLocked(row, navButtonSpec{label: backBtnLabel, kind: TopBarActionBack})
-	b.renderNavSpacerLocked(row)
-	b.renderNavButtonLocked(row, navButtonSpec{label: forwardBtnLabel, kind: TopBarActionForward})
-	b.renderNavSpacerLocked(row)
-	b.renderNavButtonLocked(row, navButtonSpec{label: reloadBtnLabel, kind: TopBarActionReload})
-	b.renderNavSpacerLocked(row)
+	b.renderNavClusterLocked(row)
 
-	badge := b.agentPauseBadgeLocked()
-	badgeW := 0
-	if badge.label != "" && row.col+displayWidth(badge.label)+4 <= width {
-		badgeW = displayWidth(badge.label) + 1
-	}
-
-	addrEnd := width - badgeW
-	b.renderAddressFieldLocked(buf, row.col, addrEnd)
-
-	if badgeW > 0 {
-		buf.WriteString(ansiRow2BarBg)
-		buf.WriteByte(' ')
-		badgeCol := addrEnd + 2
-		buf.WriteString(badge.style)
-		buf.WriteString(badge.label)
-		b.addHitLocked(hitRegion{
-			row:      2,
-			startCol: badgeCol,
-			endCol:   width,
-			action:   TopBarAction{Kind: TopBarActionTogglePause, Space: badge.space},
-		})
+	if b.focus == FocusAddressBar {
+		b.renderAddressModeLocked(buf, row.col, width)
+	} else {
+		b.renderBrowseModeLocked(buf, row.col, width)
 	}
 	buf.WriteString(ansiReset)
+}
+
+func (b *TopBar) renderNavClusterLocked(row *navRowWriter) {
+	b.renderNavButtonLocked(row, navButtonSpec{label: backBtnLabel, kind: TopBarActionBack})
+	b.renderNavButtonLocked(row, navButtonSpec{label: forwardBtnLabel, kind: TopBarActionForward})
+	b.renderNavButtonLocked(row, navButtonSpec{label: reloadBtnLabel, kind: TopBarActionReload})
+	if row.col <= row.width {
+		row.buf.WriteString(b.theme.BarStyle(b.theme.Muted, false))
+		row.buf.WriteByte(' ')
+		row.col++
+	}
 }
 
 func (b *TopBar) renderNavButtonLocked(row *navRowWriter, spec navButtonSpec) {
@@ -452,10 +383,10 @@ func (b *TopBar) renderNavButtonLocked(row *navRowWriter, spec navButtonSpec) {
 	if row.col-1+w > row.width {
 		return
 	}
-	row.buf.WriteString(ansiNavBtn)
+	row.buf.WriteString(b.theme.BarStyle(b.theme.Muted, false))
 	row.buf.WriteString(spec.label)
 	b.addHitLocked(hitRegion{
-		row:      2,
+		row:      1,
 		startCol: row.col,
 		endCol:   row.col + w - 1,
 		action:   TopBarAction{Kind: spec.kind},
@@ -463,54 +394,319 @@ func (b *TopBar) renderNavButtonLocked(row *navRowWriter, spec navButtonSpec) {
 	row.col += w
 }
 
-func (b *TopBar) renderNavSpacerLocked(row *navRowWriter) {
-	if row.col > row.width {
+func (b *TopBar) renderAddressModeLocked(buf *bytes.Buffer, startCol, width int) {
+	cancelW := displayWidth(cancelAddrLabel)
+	showCancel := width-startCol >= cancelW+8
+	addrEnd := width
+	if showCancel {
+		addrEnd = width - cancelW - 1
+	}
+
+	b.renderAddressFieldLocked(buf, startCol, addrEnd)
+	if !showCancel {
 		return
 	}
-	row.buf.WriteString(ansiRow2BarBg)
-	row.buf.WriteByte(' ')
-	row.col++
+
+	buf.WriteString(b.theme.BarStyle(b.theme.Muted, false))
+	buf.WriteByte(' ')
+	cancelStart := addrEnd + 2
+	buf.WriteString(cancelAddrLabel)
+	b.addHitLocked(hitRegion{
+		row:      1,
+		startCol: cancelStart,
+		endCol:   width,
+		action:   TopBarAction{Kind: TopBarActionCancelAddress},
+	})
 }
 
 func (b *TopBar) renderAddressFieldLocked(buf *bytes.Buffer, startCol, endCol int) {
 	fieldW := endCol - startCol + 1
 	if fieldW <= 0 {
-		b.cursorCol = 0
 		return
 	}
 
 	b.addHitLocked(hitRegion{
-		row:      2,
+		row:      1,
 		startCol: startCol,
 		endCol:   endCol,
 		action:   TopBarAction{Kind: TopBarActionFocusAddress},
 	})
-	style := ansiAddrIdle
-	if b.focus == FocusAddressBar {
-		style = ansiAddrFocused
-		if b.selectedAll {
-			style = ansiAddrSelected
-		}
-	}
-	buf.WriteString(style)
 
-	textRunes := b.editBuf
-	cursor := b.cursor
-	if b.focus != FocusAddressBar {
-		textRunes = []rune(b.focusedPageURLLocked())
-		cursor = len(textRunes)
+	bg := b.theme.FieldBG
+	if b.selectedAll {
+		bg = b.theme.SelectionBG
 	}
+	buf.WriteString(b.theme.FillStyle(b.theme.FG, bg, false))
 
 	innerW := max(1, fieldW-2)
-	visible, cursorOffset := sliceAddressWindow(textRunes, cursor, innerW)
+	visible, cursorOffset := sliceAddressWindow(b.editBuf, b.cursor, innerW)
 	buf.WriteByte(' ')
 	buf.WriteString(visible)
 	pad := fieldW - 1 - displayWidth(visible)
 	if pad > 0 {
 		writeSpaces(buf, pad)
 	}
-
 	b.cursorCol = min(endCol, startCol+1+cursorOffset)
+}
+
+func (b *TopBar) renderBrowseModeLocked(buf *bytes.Buffer, startCol, width int) {
+	newBtnW := displayWidth(newTabBtnLabel)
+	showNew := width-startCol+1 >= newBtnW+6
+	rightW := 0
+	if showNew {
+		rightW += newBtnW
+	}
+
+	badge := b.agentPauseBadgeLocked()
+	showBadge := false
+	if badge.label != "" {
+		badgeW := displayWidth(badge.label)
+		gap := 1
+		if width-startCol+1-rightW >= badgeW+gap+6 {
+			showBadge = true
+			rightW += badgeW + gap
+		}
+	}
+
+	midEnd := width - rightW
+	bounds := rowBounds{startCol: startCol, endCol: midEnd, barWidth: width}
+	if len(b.state.Pages) <= 1 {
+		b.renderCenteredSingleTitleLocked(buf, bounds)
+	} else {
+		b.renderTabStripLocked(buf, bounds)
+	}
+	b.renderRightClusterLocked(buf, rightClusterSpec{
+		startCol:  midEnd + 1,
+		badge:     badge,
+		showBadge: showBadge,
+		showNew:   showNew,
+	})
+}
+
+func (b *TopBar) renderCenteredSingleTitleLocked(buf *bytes.Buffer, bounds rowBounds) {
+	avail := bounds.endCol - bounds.startCol + 1
+	if avail <= 0 {
+		return
+	}
+
+	page, hasPage := b.focusedPageLocked()
+	label := b.singleTitleTextLocked(page, hasPage)
+	dot, dotColor := b.agentDotLocked(page)
+
+	dotW := displayWidth(dot)
+	maxLabelW := max(1, avail-dotW-2)
+	truncated := truncateDisplay(label, maxLabelW)
+	contentW := dotW + displayWidth(truncated)
+
+	idealStart := max(bounds.startCol, (bounds.barWidth-contentW)/2+1)
+	if idealStart+contentW-1 > bounds.endCol {
+		idealStart = max(bounds.startCol, bounds.endCol-contentW+1)
+	}
+
+	buf.WriteString(b.theme.BarStyle(b.theme.FG, false))
+	writeSpaces(buf, idealStart-bounds.startCol)
+	if dot != "" {
+		buf.WriteString(b.theme.BarStyle(dotColor, false))
+		buf.WriteString(dot)
+	}
+	buf.WriteString(b.theme.BarStyle(b.theme.FG, false))
+	buf.WriteString(truncated)
+
+	written := (idealStart - bounds.startCol) + contentW
+	if written < avail {
+		writeSpaces(buf, avail-written)
+	}
+
+	b.addHitLocked(hitRegion{
+		row:      1,
+		startCol: bounds.startCol,
+		endCol:   bounds.endCol,
+		action:   TopBarAction{Kind: TopBarActionFocusAddress},
+	})
+}
+
+func (b *TopBar) singleTitleTextLocked(page protocol.PageSummary, hasPage bool) string {
+	if !hasPage {
+		return "New Tab"
+	}
+	if b.pendingURL != "" && page.PageID == b.pendingPageID {
+		return cmp.Or(shortURLTitle(b.pendingURL), b.pendingURL)
+	}
+	return b.pageLabelLocked(page)
+}
+
+func (b *TopBar) renderTabStripLocked(buf *bytes.Buffer, bounds rowBounds) {
+	avail := bounds.endCol - bounds.startCol + 1
+	if avail <= 0 {
+		return
+	}
+
+	col := bounds.startCol
+	perTabW := computePerTabWidth(len(b.state.Pages), avail)
+	for i, page := range b.state.Pages {
+		remaining := bounds.endCol - col + 1
+		if remaining < minTabDisplayWidth {
+			break
+		}
+		tabW := min(perTabW, remaining)
+		active := page.PageID == b.state.FocusedPageID
+		col = b.renderTabLocked(buf, page, tabRenderSpan{startCol: col, width: tabW})
+		if i < len(b.state.Pages)-1 && col <= bounds.endCol {
+			nextActive := b.state.Pages[i+1].PageID == b.state.FocusedPageID
+			b.writeTabDividerLocked(buf, active || nextActive)
+			col++
+		}
+	}
+
+	if col <= bounds.endCol {
+		buf.WriteString(b.theme.BarStyle(b.theme.Muted, false))
+		writeSpaces(buf, bounds.endCol-col+1)
+	}
+}
+
+func (b *TopBar) writeTabDividerLocked(buf *bytes.Buffer, adjacentActive bool) {
+	if adjacentActive {
+		buf.WriteString(b.theme.BarStyle(b.theme.Subtle, false))
+		buf.WriteByte(' ')
+		return
+	}
+	buf.WriteString(b.theme.BarStyle(b.theme.Subtle, false))
+	buf.WriteString("│")
+}
+
+func (b *TopBar) renderTabLocked(buf *bytes.Buffer, page protocol.PageSummary, span tabRenderSpan) int {
+	active := page.PageID == b.state.FocusedPageID
+	hasClose := page.Kind != protocol.WorkspaceAgent
+	closeW := 0
+	if hasClose {
+		closeW = 2
+	}
+
+	dot, dotColor := b.agentDotLocked(page)
+	dotW := displayWidth(dot)
+	truncated := truncateDisplay(b.pageLabelLocked(page), max(1, span.width-2-dotW-closeW))
+
+	textStyle := b.tabTextStyle(active)
+	buf.WriteString(textStyle)
+	buf.WriteByte(' ')
+	if dot != "" {
+		buf.WriteString(b.tabDotStyle(dotColor, active))
+		buf.WriteString(dot)
+		buf.WriteString(textStyle)
+	}
+	buf.WriteString(truncated)
+	used := 1 + dotW + displayWidth(truncated)
+
+	selectEnd := b.finishTabTailLocked(buf, tabTailSpec{
+		page: page, span: span, used: used, active: active, hasClose: hasClose,
+	})
+	action := TopBarAction{Kind: TopBarActionSelectTab, PageID: page.PageID}
+	if active {
+		action = TopBarAction{Kind: TopBarActionFocusAddress}
+	}
+	b.addHitLocked(hitRegion{
+		row:      1,
+		startCol: span.startCol,
+		endCol:   max(span.startCol, selectEnd),
+		action:   action,
+	})
+	return span.startCol + span.width
+}
+
+type tabTailSpec struct {
+	page     protocol.PageSummary
+	span     tabRenderSpan
+	used     int
+	active   bool
+	hasClose bool
+}
+
+func (b *TopBar) finishTabTailLocked(buf *bytes.Buffer, spec tabTailSpec) int {
+	if !spec.hasClose {
+		if spec.used < spec.span.width {
+			writeSpaces(buf, spec.span.width-spec.used)
+		}
+		return spec.span.startCol + spec.span.width - 1
+	}
+	pad := max(1, spec.span.width-spec.used-2)
+	writeSpaces(buf, pad)
+	closeStart := spec.span.startCol + spec.used + pad
+	buf.WriteString(b.tabCloseStyle(spec.active))
+	buf.WriteString("× ")
+	b.addHitLocked(hitRegion{
+		row:      1,
+		startCol: closeStart,
+		endCol:   spec.span.startCol + spec.span.width - 1,
+		action:   TopBarAction{Kind: TopBarActionCloseTab, PageID: spec.page.PageID},
+	})
+	return closeStart - 1
+}
+
+func (b *TopBar) renderRightClusterLocked(buf *bytes.Buffer, spec rightClusterSpec) {
+	col := spec.startCol
+	if spec.showBadge {
+		buf.WriteString(b.theme.BarStyle(b.theme.Muted, false))
+		buf.WriteByte(' ')
+		col++
+		w := displayWidth(spec.badge.label)
+		buf.WriteString(spec.badge.style)
+		buf.WriteString(spec.badge.label)
+		b.addHitLocked(hitRegion{
+			row:      1,
+			startCol: col,
+			endCol:   col + w - 1,
+			action:   TopBarAction{Kind: TopBarActionTogglePause, Space: spec.badge.space},
+		})
+		col += w
+	}
+	if spec.showNew {
+		w := displayWidth(newTabBtnLabel)
+		buf.WriteString(b.theme.BarStyle(b.theme.Muted, false))
+		buf.WriteString(newTabBtnLabel)
+		b.addHitLocked(hitRegion{
+			row:      1,
+			startCol: col,
+			endCol:   col + w - 1,
+			action:   TopBarAction{Kind: TopBarActionNewTab},
+		})
+	}
+}
+
+func (b *TopBar) tabTextStyle(active bool) string {
+	if active {
+		return b.theme.FillStyle(b.theme.FG, b.theme.SurfaceActive, true)
+	}
+	return b.theme.BarStyle(b.theme.Muted, false)
+}
+
+func (b *TopBar) tabDotStyle(color RGB, active bool) string {
+	if active {
+		return b.theme.FillStyle(color, b.theme.SurfaceActive, false)
+	}
+	return b.theme.BarStyle(color, false)
+}
+
+func (b *TopBar) tabCloseStyle(active bool) string {
+	if active {
+		return b.theme.FillStyle(b.theme.Muted, b.theme.SurfaceActive, false)
+	}
+	return b.theme.BarStyle(b.theme.Subtle, false)
+}
+
+func (b *TopBar) pageLabelLocked(page protocol.PageSummary) string {
+	title := strings.TrimSpace(page.Title)
+	if b.pendingURL != "" && page.PageID == b.pendingPageID {
+		title = cmp.Or(shortURLTitle(b.pendingURL), b.pendingURL)
+	}
+	if title == "" {
+		title = shortURLTitle(page.URL)
+	}
+	title = cmp.Or(title, "New Tab")
+	if page.Kind != protocol.WorkspaceAgent {
+		return title
+	}
+	space := cmp.Or(page.Space, "agent")
+	return fmt.Sprintf("%s · %s", space, title)
 }
 
 func (b *TopBar) handleAddressEditControlLocked(evt protocol.KeyEvent) bool {
@@ -526,7 +722,6 @@ func (b *TopBar) handleAddressEditControlLocked(evt protocol.KeyEvent) bool {
 		b.selectedAll = false
 		if b.cursor > 0 {
 			b.cursor--
-			return true
 		}
 		return true
 	case "ArrowRight":
@@ -692,14 +887,14 @@ func (b *TopBar) agentPauseBadgeLocked() pauseBadge {
 	space := cmp.Or(page.Space, "agent")
 	if page.AgentPaused {
 		return pauseBadge{
-			label: fmt.Sprintf(" [%s:PAUSED] ", space),
-			style: ansiBadgePaused,
+			label: " ‖ PAUSED ",
+			style: b.theme.FillStyle(b.theme.Red, b.theme.RedBG, true),
 			space: space,
 		}
 	}
 	return pauseBadge{
-		label: fmt.Sprintf(" [%s:LIVE] ", space),
-		style: ansiBadgeLive,
+		label: " ● LIVE ",
+		style: b.theme.FillStyle(b.theme.Green, b.theme.GreenBG, true),
 		space: space,
 	}
 }
@@ -711,33 +906,25 @@ func (b *TopBar) addHitLocked(h hitRegion) {
 	b.hits = append(b.hits, h)
 }
 
-func tabStyle(page protocol.PageSummary, active bool) string {
-	if page.Kind == protocol.WorkspaceAgent {
-		if active {
-			return ansiTabAgentFocus
-		}
-		return ansiTabAgent
+func (b *TopBar) agentDotLocked(page protocol.PageSummary) (string, RGB) {
+	if page.Kind != protocol.WorkspaceAgent {
+		return "", RGB{}
 	}
-	if active {
-		return ansiTabActive
+	if page.AgentPaused {
+		return "‖ ", b.theme.Red
 	}
-	return ansiTabInactive
+	return "● ", b.theme.Green
 }
 
-func formatTabLabel(page protocol.PageSummary) string {
-	title := strings.TrimSpace(page.Title)
-	if title == "" {
-		title = shortURLTitle(page.URL)
+func sanitizeWindowTitle(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
 	}
-	title = cmp.Or(title, "New Tab")
-	if page.Kind != protocol.WorkspaceAgent {
-		return title
-	}
-	space := cmp.Or(page.Space, "agent")
-	if page.AgentPaused {
-		return fmt.Sprintf("[%s] [P] %s", space, title)
-	}
-	return fmt.Sprintf("[%s] %s", space, title)
+	return cmp.Or(strings.TrimSpace(b.String()), "termcast-browser")
 }
 
 func shortURLTitle(raw string) string {

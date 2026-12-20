@@ -30,8 +30,8 @@ func TestE2EInteractionResizeAndSafeExitOverPTY(t *testing.T) {
 	defer viewer.Close()
 
 	waitForRawMode(t, viewer)
-	page.WaitFor(t, 10*time.Second, func(s InteractionState) bool { return s.InnerWidth == 800 && s.InnerHeight == 440 })
-	waitForKittyDimensions(t, viewer, image.Pt(800, 440))
+	page.WaitFor(t, 10*time.Second, func(s InteractionState) bool { return s.InnerWidth == 800 && s.InnerHeight == 460 })
+	waitForKittyDimensions(t, viewer, image.Pt(800, 460))
 
 	if _, err := viewer.Write([]byte("\x1b[<0;12;5M\x1b[<0;12;5m\x1b[104u\x1b[105u\x1b[99;5u\x1b[27u")); err != nil {
 		t.Fatalf("Write(input) error = %v", err)
@@ -43,8 +43,8 @@ func TestE2EInteractionResizeAndSafeExitOverPTY(t *testing.T) {
 	if err := viewer.Resize(pty.Winsize{Cols: 60, Rows: 20, X: 600, Y: 400}); err != nil {
 		t.Fatalf("Resize() error = %v", err)
 	}
-	page.WaitFor(t, 5*time.Second, func(s InteractionState) bool { return s.InnerWidth == 600 && s.InnerHeight == 360 })
-	waitForKittyDimensions(t, viewer, image.Pt(600, 360))
+	page.WaitFor(t, 5*time.Second, func(s InteractionState) bool { return s.InnerWidth == 600 && s.InnerHeight == 380 })
+	waitForKittyDimensions(t, viewer, image.Pt(600, 380))
 
 	verifyCtrlBackslashExitAndDaemonSurvival(t, ctx, safeExitCheck{
 		h: h, viewer: viewer, page: page, daemonPID: daemonPID,

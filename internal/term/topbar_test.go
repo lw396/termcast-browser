@@ -9,7 +9,7 @@ import (
 	"github.com/lw396/termcast-browser/internal/term"
 )
 
-func TestTopBarRendersTwoRowsWithTabsNavAndAddressBar(t *testing.T) {
+func TestTopBarSingleRowMultiTabAndWindowTitleSync(t *testing.T) {
 	var out bytes.Buffer
 	bar := term.NewTopBar(&out)
 	bar.SetState(protocol.WorkspaceState{
@@ -29,14 +29,56 @@ func TestTopBarRendersTwoRowsWithTabsNavAndAddressBar(t *testing.T) {
 	if !strings.HasPrefix(raw, "\x1b[?2026h") || !strings.HasSuffix(raw, "\x1b[?2026l") {
 		t.Fatalf("Render() output missing synchronized output wrapper: %q", raw)
 	}
-	for _, want := range []string{"\x1b[1;1H", "\x1b[2;1H", "Alpha", "Beta 页", "[coder]", "https://beta.test/path", "\x1b[?25l"} {
+	if strings.Contains(raw, "\x1b[2;1H") {
+		t.Fatalf("single-row top bar should not write row 2: %q", raw)
+	}
+	for _, want := range []string{"\x1b[1;1H", "\x1b]2;Beta 页\x1b\\", "‹", "›", "↻", "Alpha", "Beta 页", "coder ·", "\x1b[?25l"} {
 		if !strings.Contains(raw, want) {
 			t.Fatalf("Render() output missing %q in %q", want, raw)
 		}
 	}
+
+	out.Reset()
+	if err := bar.Render(100); err != nil {
+		t.Fatalf("second Render() error = %v", err)
+	}
+	if strings.Contains(out.String(), "\x1b]2;") {
+		t.Fatalf("unchanged title should not re-emit OSC 2: %q", out.String())
+	}
 }
 
-func TestTopBarHitTestingRow1AndRow2(t *testing.T) {
+func TestTopBarSingleTabCentersTitleAndOpensAddressOnClick(t *testing.T) {
+	var out bytes.Buffer
+	bar := term.NewTopBar(&out)
+	bar.SetTheme(term.NewTheme(term.TerminalColors{
+		BG:    term.RGB{R: 247, G: 248, B: 250},
+		HasBG: true,
+		FG:    term.RGB{R: 32, G: 33, B: 36},
+		HasFG: true,
+	}))
+	bar.SetState(protocol.WorkspaceState{
+		FocusedPageID: "p1",
+		Pages: []protocol.PageSummary{
+			{PageID: "p1", Space: "user", Kind: protocol.WorkspaceUser, Title: "Google", URL: "https://www.google.com"},
+		},
+	})
+
+	if err := bar.Render(80); err != nil {
+		t.Fatalf("Render() error = %v", err)
+	}
+	raw := out.String()
+	if !strings.Contains(raw, "Google") || !strings.Contains(raw, ";49;") {
+		t.Fatalf("expected adaptive light theme bar with centered title Google, got %q", raw)
+	}
+	if got := bar.HitTest(40, 1); got.Kind != term.TopBarActionFocusAddress {
+		t.Fatalf("HitTest(40, 1) = %+v, want TopBarActionFocusAddress", got)
+	}
+	if got := bar.HitTest(40, 2); got.Kind != term.TopBarActionNone {
+		t.Fatalf("HitTest(40, 2) = %+v, want TopBarActionNone", got)
+	}
+}
+
+func TestTopBarHitTestingRow1ControlsAndTabs(t *testing.T) {
 	var out bytes.Buffer
 	bar := term.NewTopBar(&out)
 	bar.SetState(protocol.WorkspaceState{
@@ -50,32 +92,33 @@ func TestTopBarHitTestingRow1AndRow2(t *testing.T) {
 		t.Fatalf("Render() error = %v", err)
 	}
 
-	assertRow1HitRegions(t, bar, 80)
-	row2Checks := []struct {
+	navChecks := []struct {
 		col, row int
 		want     term.TopBarActionKind
 	}{
-		{2, 2, term.TopBarActionBack},
-		{6, 2, term.TopBarActionForward},
-		{10, 2, term.TopBarActionReload},
-		{25, 2, term.TopBarActionFocusAddress},
-		{25, 3, term.TopBarActionNone},
+		{2, 1, term.TopBarActionBack},
+		{5, 1, term.TopBarActionForward},
+		{8, 1, term.TopBarActionReload},
+		{25, 2, term.TopBarActionNone},
 	}
-	for _, tc := range row2Checks {
+	for _, tc := range navChecks {
 		if got := bar.HitTest(tc.col, tc.row); got.Kind != tc.want {
 			t.Fatalf("HitTest(%d, %d) = %+v, want %v", tc.col, tc.row, got, tc.want)
 		}
 	}
+
+	assertRow1MultiTabHitRegions(t, bar, 80)
 }
 
-func assertRow1HitRegions(t *testing.T, bar *term.TopBar, cols int) {
+func assertRow1MultiTabHitRegions(t *testing.T, bar *term.TopBar, cols int) {
 	t.Helper()
-	var sel1, close1, sel2, close2, newTab bool
+	var focusAddr, close1, sel2, close2, newTab bool
 	for col := 1; col <= cols; col++ {
 		act := bar.HitTest(col, 1)
 		switch act.Kind {
+		case term.TopBarActionFocusAddress:
+			focusAddr = true
 		case term.TopBarActionSelectTab:
-			sel1 = sel1 || act.PageID == "p1"
 			sel2 = sel2 || act.PageID == "p2"
 		case term.TopBarActionCloseTab:
 			close1 = close1 || act.PageID == "p1"
@@ -84,9 +127,9 @@ func assertRow1HitRegions(t *testing.T, bar *term.TopBar, cols int) {
 			newTab = true
 		}
 	}
-	if !sel1 || !close1 || !sel2 || !close2 || !newTab {
-		t.Fatalf("row 1 hit regions incomplete: sel1=%v close1=%v sel2=%v close2=%v new=%v",
-			sel1, close1, sel2, close2, newTab)
+	if !focusAddr || !close1 || !sel2 || !close2 || !newTab {
+		t.Fatalf("row 1 hit regions incomplete: focusAddr=%v close1=%v sel2=%v close2=%v new=%v",
+			focusAddr, close1, sel2, close2, newTab)
 	}
 }
 
@@ -105,14 +148,14 @@ func TestTopBarAgentSpacePauseBadgeHitTest(t *testing.T) {
 
 	var foundPause bool
 	for col := 1; col <= 80; col++ {
-		act := bar.HitTest(col, 2)
+		act := bar.HitTest(col, 1)
 		if act.Kind == term.TopBarActionTogglePause && act.Space == "research" {
 			foundPause = true
 			break
 		}
 	}
 	if !foundPause {
-		t.Fatalf("expected row 2 TogglePause hit region for agent space, rendered=%q", out.String())
+		t.Fatalf("expected row 1 TogglePause hit region for agent space, rendered=%q", out.String())
 	}
 }
 
@@ -136,8 +179,12 @@ func TestTopBarAddressBarEditingCJKAndSubmitCancel(t *testing.T) {
 	if err := bar.Render(80); err != nil {
 		t.Fatalf("Render(FocusAddressBar) error = %v", err)
 	}
-	if !strings.Contains(out.String(), "\x1b[?25h") {
-		t.Fatalf("expected visible cursor in FocusAddressBar, got %q", out.String())
+	rendered := out.String()
+	if !strings.Contains(rendered, "\x1b[?25h") || !strings.Contains(rendered, "\x1b[1;") {
+		t.Fatalf("expected visible row-1 cursor in FocusAddressBar, got %q", rendered)
+	}
+	if got := bar.HitTest(78, 1); got.Kind != term.TopBarActionCancelAddress {
+		t.Fatalf("HitTest(78, 1) = %+v, want TopBarActionCancelAddress", got)
 	}
 
 	submit := bar.HandleAddressKey(protocol.KeyEvent{Action: protocol.KeyDown, Key: "Enter", Text: "\r"})
@@ -251,7 +298,7 @@ func TestTopBarMultiAgentSpaceFocusedAndPauseState(t *testing.T) {
 		t.Fatalf("Render() error = %v", err)
 	}
 	rendered := out.String()
-	for _, want := range []string{"Docs", "[agent] Task 1", "[research] [P]", "[agent:LIVE]"} {
+	for _, want := range []string{"Docs", "agent · Task 1", "research · Task 2", "● LIVE"} {
 		if !strings.Contains(rendered, want) {
 			t.Fatalf("rendered topbar missing %q: %q", want, rendered)
 		}
@@ -259,14 +306,14 @@ func TestTopBarMultiAgentSpaceFocusedAndPauseState(t *testing.T) {
 
 	var foundLiveToggle bool
 	for col := 1; col <= 100; col++ {
-		act := bar.HitTest(col, 2)
+		act := bar.HitTest(col, 1)
 		if act.Kind == term.TopBarActionTogglePause && act.Space == "agent" {
 			foundLiveToggle = true
 			break
 		}
 	}
 	if !foundLiveToggle {
-		t.Fatal("expected clickable TogglePause badge for live Agent Space on row 2")
+		t.Fatal("expected clickable TogglePause badge for live Agent Space on row 1")
 	}
 }
 
@@ -286,21 +333,21 @@ func TestTopBarPendingURLPersistsUntilNavigationConfirms(t *testing.T) {
 	if err := bar.Render(80); err != nil {
 		t.Fatalf("Render() error = %v", err)
 	}
-	if !strings.Contains(out.String(), "https://google.com") {
-		t.Fatalf("expected pending URL in top bar after submit, got %q", out.String())
+	if !strings.Contains(out.String(), "google.com") {
+		t.Fatalf("expected pending host in top bar after submit, got %q", out.String())
 	}
 
 	bar.SetState(protocol.WorkspaceState{
 		FocusedPageID: "u1",
 		Pages: []protocol.PageSummary{
-			{PageID: "u1", Space: "user", Kind: protocol.WorkspaceUser, URL: "https://www.google.com/"},
+			{PageID: "u1", Space: "user", Kind: protocol.WorkspaceUser, Title: "Google", URL: "https://www.google.com/"},
 		},
 	})
 	out.Reset()
 	if err := bar.Render(80); err != nil {
 		t.Fatalf("Render() error = %v", err)
 	}
-	if !strings.Contains(out.String(), "https://www.google.com/") {
-		t.Fatalf("expected confirmed server URL in top bar, got %q", out.String())
+	if !strings.Contains(out.String(), "Google") {
+		t.Fatalf("expected confirmed server title in top bar, got %q", out.String())
 	}
 }

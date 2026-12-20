@@ -617,3 +617,44 @@ func parseKittyGraphicsFrame(t *testing.T, stream string) (map[string]string, []
 	}
 	return chunks[0].params, raw
 }
+
+func TestRendererProbeParsesOSC10AndOSC11Colors(t *testing.T) {
+	p := newProbePipes(t)
+
+	doneResponder := make(chan error, 1)
+	go func() {
+		defer close(doneResponder)
+		chunk, err := readSingleKittyAPC(p.outR)
+		if err != nil {
+			doneResponder <- err
+			return
+		}
+		_, _ = p.inW.Write([]byte("a\x1b]10;rgb:2020/2121/"))
+		time.Sleep(5 * time.Millisecond)
+		_, _ = p.inW.Write([]byte("2424\x1b\\\x1b]11;rgb:f7f7/f8f8/fafa\x07\x1b_Gi=" + chunk.params["i"] + ";OK\x1b\\b"))
+		doneResponder <- nil
+	}()
+
+	r := term.NewRenderer(p.outW)
+	r.SetProbeTimeout(200 * time.Millisecond)
+	t.Cleanup(func() { _ = r.Close() })
+
+	res, err := r.Probe(t.Context(), p.inR)
+	if err != nil {
+		t.Fatalf("Probe() error = %v", err)
+	}
+	if respErr := <-doneResponder; respErr != nil {
+		t.Fatalf("responder error = %v", respErr)
+	}
+	wantFG := term.RGB{R: 0x20, G: 0x21, B: 0x24}
+	wantBG := term.RGB{R: 0xf7, G: 0xf8, B: 0xfa}
+	if !res.Colors.HasFG || res.Colors.FG != wantFG {
+		t.Fatalf("Colors.FG = (%+v, %v), want (%+v, true)", res.Colors.FG, res.Colors.HasFG, wantFG)
+	}
+	if !res.Colors.HasBG || res.Colors.BG != wantBG {
+		t.Fatalf("Colors.BG = (%+v, %v), want (%+v, true)", res.Colors.BG, res.Colors.HasBG, wantBG)
+	}
+	if string(res.Prefetched) != "ab" {
+		t.Fatalf("Prefetched = %q, want %q", string(res.Prefetched), "ab")
+	}
+}
