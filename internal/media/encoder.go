@@ -42,6 +42,10 @@ type Encoder interface {
 	Close() error
 }
 
+type KeyFrameRequester interface {
+	RequestKeyFrame()
+}
+
 type ffmpegProc struct {
 	role   string
 	cmd    *exec.Cmd
@@ -92,15 +96,16 @@ func (b *limitedBuffer) String() string {
 }
 
 type FFmpegEncoder struct {
-	mu           sync.Mutex
-	cfg          EncoderConfig
-	spec         codecSpec
-	bin          string
-	width        int
-	height       int
-	proc         *ffmpegProc
-	streamHeader []byte
-	closed       bool
+	mu            sync.Mutex
+	cfg           EncoderConfig
+	spec          codecSpec
+	bin           string
+	width         int
+	height        int
+	proc          *ffmpegProc
+	streamHeader  []byte
+	forceKeyFrame bool
+	closed        bool
 }
 
 func NewFFmpegEncoder(cfg EncoderConfig) (*FFmpegEncoder, error) {
@@ -144,10 +149,11 @@ func (e *FFmpegEncoder) Encode(frame *Frame) (*EncodedPacket, error) {
 	}
 
 	wantW, wantH := normalizeEvenDims(frame.Width, frame.Height)
-	if e.proc == nil || e.width != wantW || e.height != wantH {
+	if e.proc == nil || e.width != wantW || e.height != wantH || e.forceKeyFrame {
 		if err := e.startLocked(wantW, wantH); err != nil {
 			return nil, err
 		}
+		e.forceKeyFrame = false
 	}
 
 	rawRGBA, err := packEvenRGBA(frame, e.width, e.height)
@@ -168,6 +174,12 @@ func (e *FFmpegEncoder) Encode(frame *Frame) (*EncodedPacket, error) {
 		Timestamp: frame.Timestamp,
 		KeyFrame:  coded.keyFrame,
 	}, nil
+}
+
+func (e *FFmpegEncoder) RequestKeyFrame() {
+	e.mu.Lock()
+	e.forceKeyFrame = true
+	e.mu.Unlock()
 }
 
 func (e *FFmpegEncoder) Close() error {

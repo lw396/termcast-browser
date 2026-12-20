@@ -17,6 +17,7 @@ import (
 
 const (
 	defaultToastDuration = 2500 * time.Millisecond
+	minViewerPLIInterval = 200 * time.Millisecond
 	quitHintToastText    = "Ctrl+Q to quit"
 )
 
@@ -28,6 +29,7 @@ type viewerRuntime struct {
 	parser        *term.InputParser
 	in            io.Reader
 	winSrc        WinSizeSource
+	quicUpgrade   func(context.Context)
 	exitRequested atomic.Bool
 
 	stateMu     sync.Mutex
@@ -37,6 +39,9 @@ type viewerRuntime struct {
 	focusedPage protocol.PageSummary
 	lastFrame   *media.Frame
 	renderMu    sync.Mutex
+
+	pliMu   sync.Mutex
+	lastPLI time.Time
 
 	toastMu      sync.Mutex
 	toastTimer   *time.Timer
@@ -72,6 +77,12 @@ func (v *viewerRuntime) run(ctx context.Context) error {
 	}
 	if v.in != nil {
 		wg.Go(func() { v.pumpInput(loopCtx, cancel) })
+	}
+	if v.quicUpgrade != nil {
+		wg.Go(func() { v.quicUpgrade(loopCtx) })
+	}
+	if notifier, ok := v.sess.(transport.VideoDropNotifier); ok {
+		wg.Go(func() { v.watchVideoDrops(loopCtx, notifier.VideoDrops()) })
 	}
 
 	ctrlErr := v.pumpControlFromServer(loopCtx)
@@ -234,6 +245,35 @@ func (v *viewerRuntime) stopToast() {
 	v.toastMu.Unlock()
 }
 
+func (v *viewerRuntime) watchVideoDrops(ctx context.Context, drops <-chan struct{}) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case _, ok := <-drops:
+			if !ok {
+				return
+			}
+			v.maybeSendPLI(ctx, "stream_drop")
+		}
+	}
+}
+
+func (v *viewerRuntime) maybeSendPLI(ctx context.Context, reason string) {
+	v.pliMu.Lock()
+	if time.Since(v.lastPLI) < minViewerPLIInterval {
+		v.pliMu.Unlock()
+		return
+	}
+	v.lastPLI = time.Now()
+	v.pliMu.Unlock()
+
+	_ = v.sess.SendControl(ctx, protocol.ControlMessage{
+		Type:            protocol.MessageTypeRequestKeyFrame,
+		RequestKeyFrame: &protocol.KeyFrameRequest{Reason: reason},
+	})
+}
+
 func (v *viewerRuntime) renderVideoStream(ctx context.Context) error {
 	for {
 		pkt, err := v.sess.RecvVideo(ctx)
@@ -247,9 +287,14 @@ func (v *viewerRuntime) renderVideoStream(ctx context.Context) error {
 			KeyFrame:  pkt.KeyFrame,
 		})
 		if errors.Is(err, media.ErrAwaitingKeyFrame) {
+			v.maybeSendPLI(ctx, "awaiting_keyframe")
 			continue
 		}
 		if err != nil {
+			if media.Codec(pkt.Codec) != media.CodecRaw && ctx.Err() == nil {
+				v.maybeSendPLI(ctx, "decode_error")
+				continue
+			}
 			return err
 		}
 		if err := v.renderDecodedFrame(frame); err != nil {

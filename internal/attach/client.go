@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/lw396/termcast-browser/internal/media"
 	"github.com/lw396/termcast-browser/internal/protocol"
@@ -44,17 +45,19 @@ type stderrProvider interface {
 }
 
 type Config struct {
-	Host       string
-	SSHBin     string
-	RemoteBin  string
-	SocketPath string
-	Codec      media.Codec
-	Viewport   protocol.Viewport
-	FFmpegBin  string
-	Stdin      io.Reader
-	Stdout     io.Writer
-	WinSize    WinSizeSource
-	DialLocal  func(ctx context.Context) (io.ReadWriteCloser, error)
+	Host            string
+	SSHBin          string
+	RemoteBin       string
+	SocketPath      string
+	Codec           media.Codec
+	Viewport        protocol.Viewport
+	FFmpegBin       string
+	QUICDialTimeout time.Duration
+	DisableQUIC     bool
+	Stdin           io.Reader
+	Stdout          io.Writer
+	WinSize         WinSizeSource
+	DialLocal       func(ctx context.Context) (io.ReadWriteCloser, error)
 }
 
 type Client struct {
@@ -63,6 +66,7 @@ type Client struct {
 
 	mu          sync.Mutex
 	conn        io.ReadWriteCloser
+	switchable  *transport.SwitchableSession
 	session     transport.Session
 	serverHello protocol.ServerHello
 }
@@ -97,11 +101,12 @@ func (c *Client) Connect(ctx context.Context) (protocol.ServerHello, error) {
 		return protocol.ServerHello{}, err
 	}
 
-	sess := transport.NewStreamSession(conn)
+	sw := transport.NewSwitchableSession(transport.NewStreamSession(conn))
 
 	c.mu.Lock()
 	c.conn = conn
-	c.session = sess
+	c.switchable = sw
+	c.session = sw
 	c.serverHello = hello
 	c.mu.Unlock()
 	return hello, nil
@@ -163,15 +168,16 @@ func (c *Client) Run(ctx context.Context) error {
 	renderer.SetCursorRestore(topBar.CursorSequence)
 
 	rt := &viewerRuntime{
-		sess:     c.Session(),
-		dec:      dec,
-		renderer: renderer,
-		topBar:   topBar,
-		parser:   parser,
-		in:       probeRes.Input,
-		winSrc:   winSrc,
-		canvasW:  c.cfg.Viewport.Width,
-		canvasH:  c.cfg.Viewport.Height,
+		sess:        c.Session(),
+		dec:         dec,
+		renderer:    renderer,
+		topBar:      topBar,
+		parser:      parser,
+		in:          probeRes.Input,
+		winSrc:      winSrc,
+		canvasW:     c.cfg.Viewport.Width,
+		canvasH:     c.cfg.Viewport.Height,
+		quicUpgrade: c.quicUpgradeFunc(),
 	}
 	return rt.run(ctx)
 }
@@ -202,6 +208,7 @@ func (c *Client) Close() error {
 	c.mu.Lock()
 	sess := c.session
 	conn := c.conn
+	c.switchable = nil
 	c.session = nil
 	c.conn = nil
 	c.mu.Unlock()
@@ -213,6 +220,28 @@ func (c *Client) Close() error {
 		return conn.Close()
 	}
 	return nil
+}
+
+func (c *Client) quicUpgradeFunc() func(context.Context) {
+	if c.isLocal() || c.cfg.DisableQUIC {
+		return nil
+	}
+	c.mu.Lock()
+	sw := c.switchable
+	offer := c.serverHello.QUIC
+	c.mu.Unlock()
+	if sw == nil || offer == nil {
+		return nil
+	}
+	params := quicUpgradeParams{
+		sw:      sw,
+		offer:   offer,
+		host:    c.cfg.Host,
+		timeout: c.cfg.QUICDialTimeout,
+	}
+	return func(ctx context.Context) {
+		runQUICHotUpgrade(ctx, params)
+	}
 }
 
 func (c *Client) newDecoder() (media.Decoder, error) {
@@ -279,6 +308,7 @@ func (c *Client) performHandshake(ctx context.Context, conn io.ReadWriteCloser) 
 		Version:  protocol.Version,
 		Viewport: c.cfg.Viewport,
 		Codecs:   c.preferredCodecs(),
+		QUIC:     !c.isLocal() && !c.cfg.DisableQUIC,
 	}
 	hello, err := transport.ClientHandshake(ctx, conn, req)
 	if err != nil {

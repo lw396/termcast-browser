@@ -101,3 +101,33 @@ func TestWorkspaceStateQueries(t *testing.T) {
 		t.Fatalf("AgentPages() = %+v, want [a1 a2]", agents)
 	}
 }
+
+func TestRequestKeyFrameControlMessageRoundTrip(t *testing.T) {
+	orig := ControlMessage{
+		Type:            MessageTypeRequestKeyFrame,
+		RequestKeyFrame: &KeyFrameRequest{Reason: "stream_reset"},
+	}
+	raw, err := orig.Marshal()
+	if err != nil {
+		t.Fatalf("Marshal() error = %v", err)
+	}
+	wire := string(raw)
+	if !strings.Contains(wire, `"type":"request_keyframe"`) || !strings.Contains(wire, `"reason":"stream_reset"`) {
+		t.Fatalf("unexpected wire JSON: %s", wire)
+	}
+	got, err := UnmarshalControlMessage(raw)
+	if err != nil {
+		t.Fatalf("UnmarshalControlMessage() error = %v", err)
+	}
+	if got.Type != MessageTypeRequestKeyFrame || got.RequestKeyFrame == nil || got.RequestKeyFrame.Reason != "stream_reset" {
+		t.Fatalf("got = %+v, want %+v", got, orig)
+	}
+
+	minimal, err := UnmarshalControlMessage([]byte(`{"type":"request_keyframe"}`))
+	if err != nil {
+		t.Fatalf("UnmarshalControlMessage(minimal) error = %v", err)
+	}
+	if minimal.Type != MessageTypeRequestKeyFrame || minimal.RequestKeyFrame != nil {
+		t.Fatalf("minimal = %+v, want type=request_keyframe and nil payload", minimal)
+	}
+}

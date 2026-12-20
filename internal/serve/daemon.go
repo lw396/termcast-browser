@@ -24,9 +24,10 @@ const (
 var errBrowserDisconnected = errors.New("serve: browser disconnected")
 
 type ViewingSession struct {
-	ClientHello protocol.ClientHello
-	ServerHello protocol.ServerHello
-	Session     transport.Session
+	ClientHello      protocol.ClientHello
+	ServerHello      protocol.ServerHello
+	Session          transport.Session
+	KeyFrameRequests <-chan struct{}
 }
 
 type ViewingSessionHandler func(ctx context.Context, vs *ViewingSession) error
@@ -34,6 +35,8 @@ type ViewingSessionHandler func(ctx context.Context, vs *ViewingSession) error
 type DaemonConfig struct {
 	SocketPath     string
 	CDPProxyAddr   string
+	QUICAddr       string
+	QUICTokenTTL   time.Duration
 	ExternalCDPURL string
 	UserDataDir    string
 	ChromeBin      string
@@ -46,15 +49,29 @@ type DaemonConfig struct {
 }
 
 type activeSession struct {
-	session transport.Session
-	cancel  context.CancelFunc
-	done    chan struct{}
+	session    transport.Session
+	switchable *transport.SwitchableSession
+	keyFrameCh chan struct{}
+	cancel     context.CancelFunc
+	ready      chan struct{}
+	done       chan struct{}
 }
 
 func (a *activeSession) stop() {
-	a.cancel()
-	_ = a.session.Close()
+	if a.cancel != nil {
+		a.cancel()
+	}
+	if a.session != nil {
+		_ = a.session.Close()
+	}
 	<-a.done
+}
+
+func (a *activeSession) triggerKeyFrame() {
+	select {
+	case a.keyFrameCh <- struct{}{}:
+	default:
+	}
 }
 
 type Daemon struct {
@@ -64,6 +81,7 @@ type Daemon struct {
 	ipc     *IPCServer
 
 	mu                sync.Mutex
+	quicSrv           *quicServer
 	active            *activeSession
 	lastFocusedPageID string
 }
@@ -111,7 +129,21 @@ func (d *Daemon) CDPProxyAddr() string {
 	return d.proxy.Addr()
 }
 
+func (d *Daemon) QUICAddr() string {
+	d.mu.Lock()
+	srv := d.quicSrv
+	d.mu.Unlock()
+	return srv.Addr()
+}
+
 func (d *Daemon) Run(ctx context.Context) error {
+	quicSrv, err := startQUICServer(d.cfg.QUICAddr, d.cfg.QUICTokenTTL)
+	if err != nil {
+		return err
+	}
+	d.setQUICServer(quicSrv)
+	defer d.closeQUICServer()
+
 	if d.browser != nil {
 		if err := d.browser.Start(ctx); err != nil {
 			return fmt.Errorf("start personal browser: %w", err)
@@ -124,12 +156,28 @@ func (d *Daemon) Run(ctx context.Context) error {
 		}
 		defer stopProxy()
 	}
+
+	if quicSrv != nil {
+		quicCtx, cancelQUIC := context.WithCancel(ctx)
+		quicDone := make(chan struct{})
+		go func() {
+			defer close(quicDone)
+			quicSrv.Serve(quicCtx, d.waitActiveReady, d.upgradeActiveSession)
+		}()
+		defer func() {
+			cancelQUIC()
+			_ = quicSrv.Close()
+			<-quicDone
+		}()
+	}
+
 	defer d.closeActiveSession()
 	return d.ipc.Serve(ctx, d.handleConnection)
 }
 
 func (d *Daemon) Close() error {
 	d.closeActiveSession()
+	d.closeQUICServer()
 	if d.proxy != nil {
 		_ = d.proxy.Close()
 	}
@@ -193,18 +241,30 @@ func (d *Daemon) watchProxyUpstream(ctx context.Context) {
 }
 
 func (d *Daemon) handleConnection(ctx context.Context, conn net.Conn) {
+	current := &activeSession{
+		keyFrameCh: make(chan struct{}, 1),
+		ready:      make(chan struct{}),
+		done:       make(chan struct{}),
+	}
+
 	handshakeCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
-	res, err := transport.ServerHandshake(handshakeCtx, conn, d.negotiateHello)
+	res, err := transport.ServerHandshake(handshakeCtx, conn, func(ch protocol.ClientHello) protocol.ServerHello {
+		return d.negotiateHello(ch, current)
+	})
 	cancel()
 	if err != nil {
+		d.revokeQUICTokens(current)
+		close(current.done)
 		return
 	}
 
-	sess := transport.NewStreamSession(conn)
-	d.runViewingSession(ctx, res, sess)
+	sw := transport.NewSwitchableSession(transport.NewStreamSession(conn))
+	current.switchable = sw
+	current.session = sw
+	d.runViewingSession(ctx, res, current)
 }
 
-func (d *Daemon) negotiateHello(ch protocol.ClientHello) protocol.ServerHello {
+func (d *Daemon) negotiateHello(ch protocol.ClientHello, target *activeSession) protocol.ServerHello {
 	if ch.Version != protocol.Version {
 		return protocol.ServerHello{
 			Version: protocol.Version,
@@ -212,45 +272,111 @@ func (d *Daemon) negotiateHello(ch protocol.ClientHello) protocol.ServerHello {
 		}
 	}
 
-	return protocol.ServerHello{
+	hello := protocol.ServerHello{
 		Version: protocol.Version,
 		Codec:   string(media.NegotiateCodec(ch.Codecs, d.cfg.Codec)),
 	}
+	if ch.QUIC {
+		hello.QUIC = d.issueQUICBootstrap(target)
+	}
+	return hello
 }
 
-func (d *Daemon) runViewingSession(ctx context.Context, res transport.HandshakeResult, sess transport.Session) {
+func (d *Daemon) runViewingSession(ctx context.Context, res transport.HandshakeResult, current *activeSession) {
 	sessCtx, cancel := context.WithCancel(ctx)
-	current := &activeSession{
-		session: sess,
-		cancel:  cancel,
-		done:    make(chan struct{}),
-	}
+	current.cancel = cancel
 
 	prev := d.swapActive(current)
 	defer func() {
 		cancel()
-		_ = sess.Close()
+		d.revokeQUICTokens(current)
+		_ = current.session.Close()
 		d.clearActive(current)
 		close(current.done)
 	}()
 
 	if prev != nil {
+		d.revokeQUICTokens(prev)
 		prev.stop()
 	}
+	close(current.ready)
 	if sessCtx.Err() != nil {
 		return
 	}
 
 	vs := &ViewingSession{
-		ClientHello: res.Client,
-		ServerHello: res.Server,
-		Session:     sess,
+		ClientHello:      res.Client,
+		ServerHello:      res.Server,
+		Session:          current.session,
+		KeyFrameRequests: current.keyFrameCh,
 	}
 	handler := d.cfg.OnSession
 	if handler == nil {
 		handler = d.serveBrowserSession
 	}
 	_ = handler(sessCtx, vs)
+}
+
+func (d *Daemon) setQUICServer(srv *quicServer) {
+	d.mu.Lock()
+	d.quicSrv = srv
+	d.mu.Unlock()
+}
+
+func (d *Daemon) closeQUICServer() {
+	d.mu.Lock()
+	srv := d.quicSrv
+	d.quicSrv = nil
+	d.mu.Unlock()
+	if srv != nil {
+		_ = srv.Close()
+	}
+}
+
+func (d *Daemon) issueQUICBootstrap(target *activeSession) *protocol.QUICBootstrap {
+	d.mu.Lock()
+	srv := d.quicSrv
+	d.mu.Unlock()
+	return srv.IssueBootstrap(target)
+}
+
+func (d *Daemon) revokeQUICTokens(target *activeSession) {
+	d.mu.Lock()
+	srv := d.quicSrv
+	d.mu.Unlock()
+	srv.RevokeSession(target)
+}
+
+func (d *Daemon) waitActiveReady(ctx context.Context, target *activeSession) error {
+	select {
+	case <-target.ready:
+	case <-target.done:
+		return errors.New("viewing session closed")
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	d.mu.Lock()
+	isCurrent := d.active == target
+	d.mu.Unlock()
+	if !isCurrent {
+		return errors.New("viewing session is no longer active")
+	}
+	return nil
+}
+
+func (d *Daemon) upgradeActiveSession(target *activeSession, next *transport.QUICSession) error {
+	d.mu.Lock()
+	isCurrent := d.active == target
+	d.mu.Unlock()
+	if !isCurrent {
+		return errors.New("viewing session is no longer active")
+	}
+	if err := target.switchable.Upgrade(next); err != nil {
+		return err
+	}
+	target.triggerKeyFrame()
+	return nil
 }
 
 func (d *Daemon) lastFocusedPage() string {

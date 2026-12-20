@@ -14,8 +14,9 @@ const (
 	MessageTypeResize         MessageType = "resize"
 	MessageTypeNavigate       MessageType = "navigate"
 	MessageTypeTab            MessageType = "tab"
-	MessageTypeTakeover       MessageType = "takeover"
-	MessageTypeWorkspaceState MessageType = "workspace_state"
+	MessageTypeTakeover        MessageType = "takeover"
+	MessageTypeWorkspaceState  MessageType = "workspace_state"
+	MessageTypeRequestKeyFrame MessageType = "request_keyframe"
 )
 
 type Modifiers uint8
@@ -104,6 +105,10 @@ type TabEvent struct {
 type TakeoverEvent struct {
 	Space  string `json:"space"`
 	Paused bool   `json:"paused"`
+}
+
+type KeyFrameRequest struct {
+	Reason string `json:"reason,omitempty"`
 }
 
 type WorkspaceKind string
@@ -197,8 +202,9 @@ type ControlMessage struct {
 	Resize         *ResizeEvent    `json:"resize,omitzero"`
 	Navigate       *NavigateEvent  `json:"navigate,omitzero"`
 	Tab            *TabEvent       `json:"tab,omitzero"`
-	Takeover       *TakeoverEvent  `json:"takeover,omitzero"`
-	WorkspaceState *WorkspaceState `json:"workspace_state,omitzero"`
+	Takeover        *TakeoverEvent   `json:"takeover,omitzero"`
+	WorkspaceState  *WorkspaceState  `json:"workspace_state,omitzero"`
+	RequestKeyFrame *KeyFrameRequest `json:"request_keyframe,omitzero"`
 }
 
 func (m ControlMessage) Marshal() ([]byte, error) {
