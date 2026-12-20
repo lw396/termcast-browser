@@ -1,11 +1,11 @@
 # termcast-browser
 
-A remote personal browser shared by a human user and AI coding agents, rendered and controlled from a local terminal.
+A personal browser (local or remote) shared by a human user and AI coding agents, rendered and controlled from a terminal.
 
 ## Language
 
 **Personal Browser**:
-The long-lived remote browser instance that holds the user's persistent logins, cookies, and browsing state, shared across all **Workspaces**.
+The long-lived browser instance on the target host (local or remote) that holds the user's persistent logins, cookies, and browsing state, shared across all **Workspaces**.
 _Avoid_: Headless chrome, browser instance, profile
 
 **Workspace**:
@@ -25,7 +25,7 @@ The single page currently displayed to the **Viewer** and receiving human input,
 _Avoid_: Active tab, current window, target
 
 **Host Daemon**:
-The long-lived remote service that supervises the **Personal Browser**, coordinates **Workspaces**, and streams the **Focused Page**.
+The long-lived service on the target host (local or remote) that supervises the **Personal Browser**, coordinates **Workspaces**, and streams the **Focused Page**.
 _Avoid_: Remote server, backend
 
 **Viewer**:
