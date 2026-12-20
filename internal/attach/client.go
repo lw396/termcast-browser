@@ -170,7 +170,7 @@ func (c *Client) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer terminal.Close()
+	defer func() { _ = terminal.Close() }()
 	c.disableLiveStderr()
 
 	dec, err := c.newDecoder()
@@ -184,7 +184,7 @@ func (c *Client) Run(ctx context.Context) error {
 	if cols, rows := initialWS.CanvasCells(term.TopBarRows); cols > 0 && rows > 0 {
 		renderer.SetCanvasCells(cols, rows)
 	}
-	defer renderer.Close()
+	defer func() { _ = renderer.Close() }()
 
 	uiCtx, cancelUI := context.WithCancel(ctx)
 	defer cancelUI()
@@ -433,6 +433,6 @@ func (c *Client) performHandshake(ctx context.Context, conn io.ReadWriteCloser) 
 
 func Run(ctx context.Context, cfg Config) error {
 	client := NewClient(cfg)
-	defer client.Close()
+	defer func() { _ = client.Close() }()
 	return client.Run(ctx)
 }

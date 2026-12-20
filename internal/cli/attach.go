@@ -113,7 +113,7 @@ func runAttach(c *cli.Context) error {
 		Progress:      progressOut,
 	})
 	if err != nil {
-		if c.Context.Err() != nil {
+		if c.Err() != nil {
 			return nil
 		}
 		return err

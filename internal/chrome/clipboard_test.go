@@ -394,11 +394,6 @@ func newClipboardTestPage(t *testing.T) *clipboardTestPage {
 	return page
 }
 
-func (p *clipboardTestPage) waitReady(t *testing.T, timeout time.Duration) {
-	t.Helper()
-	p.waitFor(t, timeout, func(s clipboardPageSnapshot) bool { return s.ready })
-}
-
 func (p *clipboardTestPage) waitFor(t *testing.T, timeout time.Duration, pred func(clipboardPageSnapshot) bool) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)

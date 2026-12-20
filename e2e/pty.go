@@ -130,13 +130,15 @@ func (p *PTYProcess) Close() error {
 	defer timer.Stop()
 
 	select {
-	case <-p.done:
+	case err := <-p.done:
+		_ = err
 		return closeErr
 	case <-timer.C:
 		if p.cmd.Process != nil {
 			_ = p.cmd.Process.Kill()
 		}
-		<-p.done
+		err := <-p.done
+		_ = err
 		return closeErr
 	}
 }

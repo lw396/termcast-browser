@@ -4,6 +4,7 @@ package term
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"testing"
 	"time"
@@ -64,7 +65,7 @@ func TestProbeReaderTimeoutOnSilentPipeLeavesNoLeakedRead(t *testing.T) {
 
 	buf := make([]byte, 32)
 	n, err := pr.readUntil(t.Context(), time.Now().Add(30*time.Millisecond), buf)
-	if n != 0 || err != errProbeTimeout {
+	if n != 0 || !errors.Is(err, errProbeTimeout) {
 		t.Fatalf("readUntil(silent pipe) = (%d, %v), want (0, errProbeTimeout)", n, err)
 	}
 	cleanup()

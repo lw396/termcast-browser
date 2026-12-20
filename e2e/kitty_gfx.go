@@ -132,7 +132,7 @@ func (v *VirtualKittyTerminal) handleQuery(params map[string]string, payload str
 		}
 	}
 
-	_, err := v.viewer.Write([]byte(fmt.Sprintf("\x1b_Gi=%s;%s\x1b\\", id, reply)))
+	_, err := fmt.Fprintf(v.viewer, "\x1b_Gi=%s;%s\x1b\\", id, reply)
 	return err
 }
 

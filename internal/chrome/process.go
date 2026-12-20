@@ -373,7 +373,7 @@ func (p *Process) finalizeChromeStart(ctx context.Context, inst *managedInstance
 		terminateInstance(inst)
 		<-mon.done
 		if mon.failedSandbox() {
-			return nil, fmt.Errorf("%w: %v", errSandboxUnavailable, err)
+			return nil, fmt.Errorf("%w: %w", errSandboxUnavailable, err)
 		}
 		if summary := mon.summary(); summary != "" {
 			return nil, fmt.Errorf("chrome: startup failed: %w (stderr: %s)", err, summary)

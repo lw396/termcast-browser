@@ -152,7 +152,8 @@ func waitOrKill(cmd *exec.Cmd, timeout time.Duration) error {
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
 		}
-		<-done
+		err := <-done
+		_ = err
 		return nil
 	}
 }

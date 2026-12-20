@@ -50,12 +50,12 @@ func (d *Daemon) attachAndStream(ctx context.Context, vs *ViewingSession, cdpAdd
 		PreferredFocus: d.lastFocusedPage(),
 	})
 	if err := client.Connect(ctx); err != nil {
-		return fmt.Errorf("%w: %v", errBrowserDisconnected, err)
+		return fmt.Errorf("%w: %w", errBrowserDisconnected, err)
 	}
-	defer client.Close()
+	defer func() { _ = client.Close() }()
 
 	if err := applyInitialViewport(ctx, client, vs.ClientHello.Viewport); err != nil {
-		return fmt.Errorf("%w: %v", errBrowserDisconnected, err)
+		return fmt.Errorf("%w: %w", errBrowserDisconnected, err)
 	}
 	state := client.WorkspaceState()
 	d.setLastFocusedPage(state.FocusedPageID)
@@ -67,7 +67,7 @@ func (d *Daemon) attachAndStream(ctx context.Context, vs *ViewingSession, cdpAdd
 	if err != nil {
 		return err
 	}
-	defer enc.Close()
+	defer func() { _ = enc.Close() }()
 
 	var captureFormat chrome.ScreencastFormat
 	if d.negotiatedCodec(vs) == media.CodecRaw {
@@ -117,12 +117,12 @@ func (d *Daemon) streamSession(ctx context.Context, stream sessionStream) error 
 		Format: stream.captureFormat,
 	})
 	if err != nil {
-		return fmt.Errorf("%w: %v", errBrowserDisconnected, err)
+		return fmt.Errorf("%w: %w", errBrowserDisconnected, err)
 	}
 
 	clipboardCh, err := stream.client.StartClipboard(streamCtx)
 	if err != nil {
-		return fmt.Errorf("%w: %v", errBrowserDisconnected, err)
+		return fmt.Errorf("%w: %w", errBrowserDisconnected, err)
 	}
 
 	stateCh, unsubState := stream.client.WatchState()
@@ -321,7 +321,7 @@ func (d *Daemon) pumpControlMessages(ctx context.Context, sess transport.Session
 		}
 		if err := d.handleControlMessage(ctx, msg, client, pliCh); err != nil {
 			if errors.Is(err, chrome.ErrClientClosed) {
-				return fmt.Errorf("%w: %v", errBrowserDisconnected, err)
+				return fmt.Errorf("%w: %w", errBrowserDisconnected, err)
 			}
 			if ctx.Err() != nil {
 				return ctx.Err()

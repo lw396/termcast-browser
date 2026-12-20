@@ -100,7 +100,7 @@ func (b *TopBar) renderTabRowLocked(buf *bytes.Buffer, width int) {
 
 	newBtnW := displayWidth(newTabBtnLabel)
 	safeEnd := row1ContentLimit(width)
-	col := 1
+	var col int
 
 	pages := b.state.Pages
 	if len(pages) == 0 {

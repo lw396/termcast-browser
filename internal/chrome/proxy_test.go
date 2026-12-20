@@ -396,21 +396,6 @@ func (f *fakeUpstreamCDP) broadcastTargetCreated(ctx context.Context, tgt *fakeT
 	}
 }
 
-func (f *fakeUpstreamCDP) emitTargetInfoChanged(ctx context.Context, tgt fakeTarget) {
-	f.mu.Lock()
-	copyTgt := tgt
-	f.targets[tgt.ID] = &copyTgt
-	conns := make([]*fakeConnState, 0, len(f.conns))
-	for _, st := range f.conns {
-		conns = append(conns, st)
-	}
-	f.mu.Unlock()
-
-	for _, st := range conns {
-		f.sendEvent(ctx, st, "Target.targetInfoChanged", map[string]any{"targetInfo": targetInfoMap(&copyTgt)})
-	}
-}
-
 func (f *fakeUpstreamCDP) emitTargetDestroyed(ctx context.Context, targetID string) {
 	f.mu.Lock()
 	delete(f.targets, targetID)

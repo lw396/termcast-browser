@@ -182,7 +182,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		if err := d.browser.Start(ctx); err != nil {
 			return fmt.Errorf("start personal browser: %w", err)
 		}
-		defer d.browser.Close()
+		defer func() { _ = d.browser.Close() }()
 
 		stopProxy, err := d.startCDPProxy(ctx)
 		if err != nil {
@@ -241,7 +241,8 @@ func (d *Daemon) startCDPProxy(ctx context.Context) (func(), error) {
 		return nil, fmt.Errorf("start cdp proxy: %w", err)
 	case <-ctx.Done():
 		cancel()
-		<-serveDone
+		err := <-serveDone
+		_ = err
 		return nil, ctx.Err()
 	}
 
@@ -255,7 +256,8 @@ func (d *Daemon) startCDPProxy(ctx context.Context) (func(), error) {
 		cancel()
 		_ = d.proxy.Close()
 		<-watchDone
-		<-serveDone
+		err := <-serveDone
+		_ = err
 	}, nil
 }
 
@@ -476,6 +478,6 @@ func RunDaemon(ctx context.Context, cfg DaemonConfig) error {
 	if err != nil {
 		return err
 	}
-	defer daemon.Close()
+	defer func() { _ = daemon.Close() }()
 	return daemon.Run(ctx)
 }

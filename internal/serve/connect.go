@@ -167,7 +167,8 @@ func awaitBridgeCompletion(ctx context.Context, st bridgeState) error {
 			st.onDownEOF()
 			timer := time.NewTimer(bridgeHalfCloseDrainTimeout)
 			select {
-			case <-st.upErr:
+			case upErr := <-st.upErr:
+				_ = upErr
 				timer.Stop()
 			case <-ctx.Done():
 				timer.Stop()
@@ -179,7 +180,8 @@ func awaitBridgeCompletion(ctx context.Context, st bridgeState) error {
 	case err := <-st.upErr:
 		if err != nil {
 			_ = st.conn.Close()
-			<-st.downErr
+			downErr := <-st.downErr
+			_ = downErr
 			return normalizeBridgeErr(ctx, err)
 		}
 		if _, ok := st.conn.(interface{ CloseWrite() error }); !ok {
@@ -191,12 +193,14 @@ func awaitBridgeCompletion(ctx context.Context, st bridgeState) error {
 			return normalizeBridgeErr(ctx, down)
 		case <-ctx.Done():
 			_ = st.conn.Close()
-			<-st.downErr
+			downErr := <-st.downErr
+			_ = downErr
 			return nil
 		}
 	case <-ctx.Done():
 		_ = st.conn.Close()
-		<-st.downErr
+		downErr := <-st.downErr
+		_ = downErr
 		return nil
 	}
 }

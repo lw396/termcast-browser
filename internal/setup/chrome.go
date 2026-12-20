@@ -245,7 +245,7 @@ func unzipArchive(ctx context.Context, zipPath, destDir string) error {
 	if err != nil {
 		return fmt.Errorf("setup: open zip archive %s: %w", zipPath, err)
 	}
-	defer zr.Close()
+	defer func() { _ = zr.Close() }()
 
 	cleanDest := filepath.Clean(destDir)
 	for _, f := range zr.File {

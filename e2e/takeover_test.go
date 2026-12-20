@@ -160,7 +160,7 @@ func verifyAgentBrowserPausedAndResumed(t *testing.T, viewer *PTYProcess, runAB 
 	waitForCondition(t, 10*time.Second, func() error {
 		clickRes, clickErr := runAB("click", "#inc")
 		if clickErr != nil {
-			return fmt.Errorf("click failed: %v (%s %s)", clickErr, clickRes.Stdout, clickRes.Stderr)
+			return fmt.Errorf("click failed: %w (%s %s)", clickErr, clickRes.Stdout, clickRes.Stderr)
 		}
 		return nil
 	})
