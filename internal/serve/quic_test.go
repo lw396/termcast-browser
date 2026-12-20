@@ -449,3 +449,41 @@ func TestDaemonPreemptionOverQUICSendsSessionPreempted(t *testing.T) {
 	assertSessionPreempted(t, ctx, quicSess1)
 	assertResizeEcho(t, ctx, sess2, protocol.ResizeEvent{Width: 1024, Height: 768})
 }
+
+func TestDaemonQUICBootstrapPrefersClientHelloSSHConnectionOverStaleDaemonEnv(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	// Simulate a detached daemon started with a stale SSH_CONNECTION.
+	t.Setenv("SSH_CONNECTION", "192.0.2.1 50000 192.0.2.99 22")
+
+	sockPath := filepath.Join(t.TempDir(), "ssh-override.sock")
+	startQUICTestDaemon(t, ctx, DaemonConfig{
+		SocketPath: sockPath,
+		QUICAddr:   ":0",
+		OnSession:  echoControlSession,
+	})
+
+	conn, err := DialSocket(ctx, sockPath)
+	if err != nil {
+		t.Fatalf("DialSocket() error = %v", err)
+	}
+	defer conn.Close()
+
+	hello, err := transport.ClientHandshake(ctx, conn, protocol.ClientHello{
+		Version:       protocol.Version,
+		Codecs:        []string{"h264"},
+		QUIC:          true,
+		SSHConnection: "198.51.100.1 60000 198.51.100.42 22",
+	})
+	if err != nil {
+		t.Fatalf("ClientHandshake() error = %v", err)
+	}
+	if hello.QUIC == nil || len(hello.QUIC.Addrs) == 0 {
+		t.Fatalf("ServerHello.QUIC = %+v, want candidate addrs", hello.QUIC)
+	}
+	host, _, err := net.SplitHostPort(hello.QUIC.Addrs[0])
+	if err != nil || host != "198.51.100.42" {
+		t.Fatalf("ServerHello.QUIC.Addrs = %v, want active SSH server IP 198.51.100.42 first (overriding stale 192.0.2.99)", hello.QUIC.Addrs)
+	}
+}

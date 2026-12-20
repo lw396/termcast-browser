@@ -238,40 +238,15 @@ func buildVideoEncoderArgs(spec videoArgsSpec) []string {
 
 func buildCodecSpecificArgs(spec videoArgsSpec, bitrate string) []string {
 	gop := strconv.Itoa(spec.fps)
+	h264RateArgs := []string{"-b:v", bitrate, "-maxrate", bitrate, "-bufsize", bitrate, "-bf", "0", "-g", gop}
+
 	switch spec.encoder {
 	case hwEncoderVideoToolbox:
-		return []string{
-			"-c:v", hwEncoderVideoToolbox,
-			"-realtime", "1",
-			"-pix_fmt", "yuv420p",
-			"-b:v", bitrate,
-			"-maxrate", bitrate,
-			"-bufsize", bitrate,
-			"-bf", "0",
-			"-g", gop,
-		}
+		return slices.Concat([]string{"-c:v", hwEncoderVideoToolbox, "-realtime", "1", "-pix_fmt", "yuv420p"}, h264RateArgs)
 	case hwEncoderNVENC:
-		return []string{
-			"-c:v", hwEncoderNVENC,
-			"-preset", "p1",
-			"-tune", "ll",
-			"-pix_fmt", "yuv420p",
-			"-b:v", bitrate,
-			"-maxrate", bitrate,
-			"-bufsize", bitrate,
-			"-bf", "0",
-			"-g", gop,
-		}
+		return slices.Concat([]string{"-c:v", hwEncoderNVENC, "-preset", "p1", "-tune", "ll", "-pix_fmt", "yuv420p"}, h264RateArgs)
 	case hwEncoderVAAPI:
-		return []string{
-			"-vf", "format=nv12,hwupload",
-			"-c:v", hwEncoderVAAPI,
-			"-b:v", bitrate,
-			"-maxrate", bitrate,
-			"-bufsize", bitrate,
-			"-bf", "0",
-			"-g", gop,
-		}
+		return slices.Concat([]string{"-vf", "format=nv12,hwupload", "-c:v", hwEncoderVAAPI}, h264RateArgs)
 	case swEncoderVP8:
 		return []string{
 			"-c:v", swEncoderVP8,
@@ -284,17 +259,7 @@ func buildCodecSpecificArgs(spec videoArgsSpec, bitrate string) []string {
 			"-g", gop,
 		}
 	default:
-		return []string{
-			"-c:v", swEncoderH264,
-			"-preset", "ultrafast",
-			"-tune", "zerolatency",
-			"-pix_fmt", "yuv420p",
-			"-b:v", bitrate,
-			"-maxrate", bitrate,
-			"-bufsize", bitrate,
-			"-bf", "0",
-			"-g", gop,
-		}
+		return slices.Concat([]string{"-c:v", swEncoderH264, "-preset", "ultrafast", "-tune", "zerolatency", "-pix_fmt", "yuv420p"}, h264RateArgs)
 	}
 }
 

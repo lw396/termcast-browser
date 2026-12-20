@@ -8,12 +8,17 @@ import (
 	"io"
 	"net"
 	"os"
+	"strings"
 	"time"
+
+	"github.com/lw396/termcast-browser/internal/protocol"
+	"github.com/lw396/termcast-browser/internal/transport"
 )
 
 const (
-	defaultStartTimeout = 15 * time.Second
-	daemonPollInterval  = 15 * time.Millisecond
+	defaultStartTimeout         = 15 * time.Second
+	daemonPollInterval          = 15 * time.Millisecond
+	bridgeHalfCloseDrainTimeout = 2 * time.Second
 )
 
 type ConnectConfig struct {
@@ -22,8 +27,10 @@ type ConnectConfig struct {
 	DaemonBin       string
 	DaemonArgs      []string
 	StartTimeout    time.Duration
+	SSHConnection   string
 	Stdin           io.Reader
 	Stdout          io.Writer
+	OnDownEOF       func()
 	BeforeAutostart func(ctx context.Context) error
 }
 
@@ -108,23 +115,88 @@ func bridgeStdio(ctx context.Context, conn net.Conn, cfg ConnectConfig) error {
 		downErr <- err
 	}()
 
+	sshConn := strings.TrimSpace(cmp.Or(cfg.SSHConnection, os.Getenv("SSH_CONNECTION")))
 	upErr := make(chan error, 1)
 	go func() {
-		_, err := io.Copy(conn, cfg.Stdin)
+		err := copyUpstream(conn, cfg.Stdin, sshConn)
+		if err == nil {
+			if wc, ok := conn.(interface{ CloseWrite() error }); ok {
+				_ = wc.CloseWrite()
+			}
+		}
 		upErr <- err
 	}()
 
+	return awaitBridgeCompletion(ctx, bridgeState{
+		conn:      conn,
+		onDownEOF: cfg.OnDownEOF,
+		upErr:     upErr,
+		downErr:   downErr,
+	})
+}
+
+func copyUpstream(conn io.Writer, stdin io.Reader, sshConnection string) error {
+	if sshConnection != "" {
+		err := transport.ForwardClientHello(stdin, conn, func(h *protocol.ClientHello) {
+			if strings.TrimSpace(h.SSHConnection) == "" {
+				h.SSHConnection = sshConnection
+			}
+		})
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
+	}
+	_, err := io.Copy(conn, stdin)
+	return err
+}
+
+type bridgeState struct {
+	conn      net.Conn
+	onDownEOF func()
+	upErr     <-chan error
+	downErr   <-chan error
+}
+
+func awaitBridgeCompletion(ctx context.Context, st bridgeState) error {
 	select {
-	case err := <-downErr:
-		_ = conn.Close()
+	case err := <-st.downErr:
+		if err == nil && st.onDownEOF != nil {
+			st.onDownEOF()
+			timer := time.NewTimer(bridgeHalfCloseDrainTimeout)
+			select {
+			case <-st.upErr:
+				timer.Stop()
+			case <-ctx.Done():
+				timer.Stop()
+			case <-timer.C:
+			}
+		}
+		_ = st.conn.Close()
 		return normalizeBridgeErr(ctx, err)
-	case err := <-upErr:
-		_ = conn.Close()
-		<-downErr
-		return normalizeBridgeErr(ctx, err)
+	case err := <-st.upErr:
+		if err != nil {
+			_ = st.conn.Close()
+			<-st.downErr
+			return normalizeBridgeErr(ctx, err)
+		}
+		if _, ok := st.conn.(interface{ CloseWrite() error }); !ok {
+			_ = st.conn.Close()
+		}
+		select {
+		case down := <-st.downErr:
+			_ = st.conn.Close()
+			return normalizeBridgeErr(ctx, down)
+		case <-ctx.Done():
+			_ = st.conn.Close()
+			<-st.downErr
+			return nil
+		}
 	case <-ctx.Done():
-		_ = conn.Close()
-		<-downErr
+		_ = st.conn.Close()
+		<-st.downErr
 		return nil
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -81,7 +82,7 @@ func EnsureBrowser(ctx context.Context, opts ChromeOptions) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	expectedSHA, err := resolveChromeSHA256(ctx, opts.Client, rel.download)
+	expectedSHA, err := resolveChromeSHA256(ctx, opts, rel.download)
 	if err != nil {
 		return "", err
 	}
@@ -196,14 +197,20 @@ func resolveChromeManifestURL(baseURL string) string {
 	return baseURL + "/" + cftManifestFilename
 }
 
-func resolveChromeSHA256(ctx context.Context, client *http.Client, entry cftDownload) (string, error) {
-	if strings.TrimSpace(entry.SHA256) != "" {
-		return strings.TrimSpace(entry.SHA256), nil
+func resolveChromeSHA256(ctx context.Context, opts ChromeOptions, entry cftDownload) (string, error) {
+	if sum := strings.TrimSpace(entry.SHA256); sum != "" {
+		return sum, nil
 	}
 	shaURL := entry.URL + ".sha256"
-	res, err := httpGetOptional(ctx, client, shaURL, maxChecksumBytes)
-	if err != nil || res.status == http.StatusNotFound {
-		return "", nil
+	res, err := httpGetOptional(ctx, opts.Client, shaURL, maxChecksumBytes)
+	if err != nil {
+		return "", fmt.Errorf("setup: fetch %s: %w", shaURL, err)
+	}
+	if res.status == http.StatusNotFound {
+		if allowAbsentChromeSHA256(entry.URL, strings.TrimSpace(opts.BaseURL)) {
+			return "", nil
+		}
+		return "", fmt.Errorf("setup: refusing unverified non-HTTPS download %s without SHA256 checksum", entry.URL)
 	}
 	if res.status != http.StatusOK {
 		return "", fmt.Errorf("setup: fetch %s returned HTTP %d", shaURL, res.status)
@@ -213,6 +220,24 @@ func resolveChromeSHA256(ctx context.Context, client *http.Client, entry cftDown
 		return "", fmt.Errorf("setup: invalid sha256 file at %s", shaURL)
 	}
 	return sum, nil
+}
+
+func allowAbsentChromeSHA256(downloadURL, explicitBaseURL string) bool {
+	dl, err := url.Parse(downloadURL)
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(dl.Scheme, "https") {
+		return true
+	}
+	if explicitBaseURL == "" {
+		return false
+	}
+	base, err := url.Parse(explicitBaseURL)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(dl.Scheme, base.Scheme) && strings.EqualFold(dl.Host, base.Host)
 }
 
 func unzipArchive(ctx context.Context, zipPath, destDir string) error {

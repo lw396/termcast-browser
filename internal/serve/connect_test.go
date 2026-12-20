@@ -314,3 +314,86 @@ type nopCloseRWC struct {
 }
 
 func (nopCloseRWC) Close() error { return nil }
+
+func TestRunConnectForwardsSSHConnectionIntoClientHello(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	gotHelloCh := make(chan protocol.ClientHello, 1)
+	sockPath := filepath.Join(t.TempDir(), "ssh-env.sock")
+	daemon, err := NewDaemon(DaemonConfig{
+		SocketPath: sockPath,
+		QUICAddr:   ":0",
+		OnSession: func(sessCtx context.Context, vs *ViewingSession) error {
+			gotHelloCh <- vs.ClientHello
+			return echoControlSession(sessCtx, vs)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewDaemon() error = %v", err)
+	}
+	dCtx, dCancel := context.WithCancel(ctx)
+	dDone := make(chan error, 1)
+	go func() { dDone <- daemon.Run(dCtx) }()
+	t.Cleanup(func() { dCancel(); <-dDone })
+	waitReady(t, daemon.Ready(), dDone)
+
+	// Daemon runs with stale/empty SSH_CONNECTION; connect forwards active SSH_CONNECTION.
+	t.Setenv("SSH_CONNECTION", "203.0.113.10 49152 198.51.100.77 22")
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	t.Cleanup(func() {
+		_ = inW.Close()
+		_ = inR.Close()
+		_ = outW.Close()
+		_ = outR.Close()
+	})
+
+	connectDone := make(chan error, 1)
+	go func() {
+		connectDone <- RunConnect(ctx, ConnectConfig{
+			SocketPath: sockPath,
+			AutoStart:  false,
+			Stdin:      inR,
+			Stdout:     outW,
+		})
+	}()
+
+	rw := nopCloseRWC{Reader: outR, Writer: inW}
+	serverHello, err := transport.ClientHandshake(ctx, rw, protocol.ClientHello{
+		Version: protocol.Version,
+		Codecs:  []string{"h264"},
+		QUIC:    true,
+	})
+	if err != nil {
+		t.Fatalf("ClientHandshake() error = %v", err)
+	}
+
+	select {
+	case got := <-gotHelloCh:
+		if got.SSHConnection != "203.0.113.10 49152 198.51.100.77 22" {
+			t.Fatalf("ClientHello.SSHConnection = %q, want forwarded SSH_CONNECTION", got.SSHConnection)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for ClientHello on daemon")
+	}
+
+	if serverHello.QUIC == nil || len(serverHello.QUIC.Addrs) == 0 {
+		t.Fatalf("ServerHello.QUIC = %+v, want candidate addrs", serverHello.QUIC)
+	}
+	host, _, err := net.SplitHostPort(serverHello.QUIC.Addrs[0])
+	if err != nil || host != "198.51.100.77" {
+		t.Fatalf("ServerHello.QUIC.Addrs = %v, want forwarded SSH server IP 198.51.100.77 first", serverHello.QUIC.Addrs)
+	}
+
+	_ = inW.Close()
+	select {
+	case err := <-connectDone:
+		if err != nil {
+			t.Fatalf("RunConnect() error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for RunConnect() to exit")
+	}
+}

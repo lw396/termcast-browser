@@ -79,9 +79,15 @@ func (e *isolatedPluginEnv) runBinary(ctx context.Context, binaryPath string, ar
 	return runCommand(cmd)
 }
 
-func writeFakeHerdrOpenShim(t *testing.T, env *isolatedPluginEnv, processJSON, splitJSON string) (string, string) {
+type herdrOpenShimSpec struct {
+	env         *isolatedPluginEnv
+	processJSON string
+	splitJSON   string
+}
+
+func writeFakeHerdrOpenShim(t *testing.T, spec herdrOpenShimSpec) (string, string) {
 	t.Helper()
-	logPath := filepath.Join(env.root, fmt.Sprintf("herdr-%s.log", sanitizeTestName(t.Name())))
+	logPath := filepath.Join(spec.env.root, fmt.Sprintf("herdr-%s.log", sanitizeTestName(t.Name())))
 	script := fmt.Sprintf(`#!/bin/sh
 set -eu
 printf '%%s\n' "$*" >> %q
@@ -102,8 +108,8 @@ if [ "${1:-}" = "pane" ]; then
 fi
 printf 'unexpected herdr args: %%s\n' "$*" >&2
 exit 1
-`, logPath, processJSON, splitJSON)
-	return env.writeShim(t, "herdr", script), logPath
+`, logPath, spec.processJSON, spec.splitJSON)
+	return spec.env.writeShim(t, "herdr", script), logPath
 }
 
 func readLogLines(t *testing.T, logPath string) []string {

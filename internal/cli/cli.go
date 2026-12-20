@@ -11,6 +11,7 @@ import (
 )
 
 type appIO struct {
+	stdin  io.Reader
 	stdout io.Writer
 	stderr io.Writer
 }
@@ -28,6 +29,7 @@ func runWithIO(ctx context.Context, args []string, streams appIO) error {
 		Name:      "termcast-browser",
 		Usage:     "Personal browser shared by human and AI agents inside your terminal",
 		Version:   version.String(),
+		Reader:    cmp.Or[io.Reader](streams.stdin, os.Stdin),
 		Writer:    cmp.Or[io.Writer](streams.stdout, os.Stdout),
 		ErrWriter: cmp.Or[io.Writer](streams.stderr, os.Stderr),
 		Flags:     localAttachFlags(),

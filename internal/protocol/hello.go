@@ -18,10 +18,11 @@ type QUICBootstrap struct {
 }
 
 type ClientHello struct {
-	Version  int      `json:"version"`
-	Viewport Viewport `json:"viewport,omitzero"`
-	Codecs   []string `json:"codecs,omitempty"`
-	QUIC     bool     `json:"quic,omitzero"`
+	Version       int      `json:"version"`
+	Viewport      Viewport `json:"viewport,omitzero"`
+	Codecs        []string `json:"codecs,omitempty"`
+	QUIC          bool     `json:"quic,omitzero"`
+	SSHConnection string   `json:"ssh_connection,omitempty"`
 }
 
 type ServerHello struct {

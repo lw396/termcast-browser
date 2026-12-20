@@ -125,11 +125,11 @@ func TestE2EPluginSetupIdempotencyBackupDryRunUninstallAndDoctor(t *testing.T) {
 func TestE2EPluginOpenHerdrSplitAndPopupSSHAndLocal(t *testing.T) {
 	t.Run("split mode with SSH host", func(t *testing.T) {
 		env := newIsolatedPluginEnv(t)
-		_, logPath := writeFakeHerdrOpenShim(
-			t, env,
-			`{"id":"1","result":{"type":"pane_process_info","process_info":{"pane_id":"w1:p1","foreground_processes":[{"pid":401,"name":"ssh","argv":["ssh","-p","2222","alice@devbox"]}]}}}`,
-			`{"id":"2","result":{"type":"pane_info","pane":{"pane_id":"w1:p2"}}}`,
-		)
+		_, logPath := writeFakeHerdrOpenShim(t, herdrOpenShimSpec{
+			env:         env,
+			processJSON: `{"id":"1","result":{"type":"pane_process_info","process_info":{"pane_id":"w1:p1","foreground_processes":[{"pid":401,"name":"ssh","argv":["ssh","-p","2222","alice@devbox"]}]}}}`,
+			splitJSON:   `{"id":"2","result":{"type":"pane_info","pane":{"pane_id":"w1:p2"}}}`,
+		})
 		res, err := env.runBinary(t.Context(), testBinaryPath, "plugin", "open", "herdr")
 		if err != nil {
 			t.Fatalf("plugin open herdr (ssh split) error = %v\nstderr=%s", err, res.Stderr)
@@ -143,11 +143,11 @@ func TestE2EPluginOpenHerdrSplitAndPopupSSHAndLocal(t *testing.T) {
 
 	t.Run("split mode falls back to local without SSH", func(t *testing.T) {
 		env := newIsolatedPluginEnv(t)
-		_, logPath := writeFakeHerdrOpenShim(
-			t, env,
-			`{"id":"1","result":{"type":"pane_process_info","process_info":{"pane_id":"w1:p3","foreground_processes":[{"pid":402,"name":"bash","argv":["bash"]}]}}}`,
-			`{"id":"2","result":{"type":"pane_info","pane":{"pane_id":"w1:p4"}}}`,
-		)
+		_, logPath := writeFakeHerdrOpenShim(t, herdrOpenShimSpec{
+			env:         env,
+			processJSON: `{"id":"1","result":{"type":"pane_process_info","process_info":{"pane_id":"w1:p3","foreground_processes":[{"pid":402,"name":"bash","argv":["bash"]}]}}}`,
+			splitJSON:   `{"id":"2","result":{"type":"pane_info","pane":{"pane_id":"w1:p4"}}}`,
+		})
 		res, err := env.runBinary(t.Context(), testBinaryPath, "plugin", "open", "herdr")
 		if err != nil {
 			t.Fatalf("plugin open herdr (local split) error = %v\nstderr=%s", err, res.Stderr)
@@ -164,11 +164,11 @@ func TestE2EPluginOpenHerdrSplitAndPopupSSHAndLocal(t *testing.T) {
 		fakeAttach := env.writeShim(t, "fake-attach", "#!/bin/sh\nprintf 'POPUP:%s\n' \"$*\"\n")
 
 		// SSH scenario
-		writeFakeHerdrOpenShim(
-			t, env,
-			`{"result":{"process_info":{"pane_id":"w1:p5","foreground_processes":[{"pid":501,"name":"ssh","cmdline":"ssh bob@prod-1"}]}}}`,
-			`{}`,
-		)
+		writeFakeHerdrOpenShim(t, herdrOpenShimSpec{
+			env:         env,
+			processJSON: `{"result":{"process_info":{"pane_id":"w1:p5","foreground_processes":[{"pid":501,"name":"ssh","cmdline":"ssh bob@prod-1"}]}}}`,
+			splitJSON:   `{}`,
+		})
 		resSSH, err := env.runBinary(t.Context(), testBinaryPath, "plugin", "open", "herdr", "--mode", "popup", "--bin", fakeAttach)
 		if err != nil {
 			t.Fatalf("plugin open herdr (ssh popup) error = %v\nstderr=%s", err, resSSH.Stderr)
@@ -178,11 +178,11 @@ func TestE2EPluginOpenHerdrSplitAndPopupSSHAndLocal(t *testing.T) {
 		}
 
 		// Local fallback scenario
-		writeFakeHerdrOpenShim(
-			t, env,
-			`{"result":{"process_info":{"pane_id":"w1:p6","foreground_processes":[{"pid":502,"name":"zsh","argv":["zsh"]}]}}}`,
-			`{}`,
-		)
+		writeFakeHerdrOpenShim(t, herdrOpenShimSpec{
+			env:         env,
+			processJSON: `{"result":{"process_info":{"pane_id":"w1:p6","foreground_processes":[{"pid":502,"name":"zsh","argv":["zsh"]}]}}}`,
+			splitJSON:   `{}`,
+		})
 		resLocal, err := env.runBinary(t.Context(), testBinaryPath, "plugin", "open", "herdr", "--mode", "popup", "--bin", fakeAttach)
 		if err != nil {
 			t.Fatalf("plugin open herdr (local popup) error = %v\nstderr=%s", err, resLocal.Stderr)

@@ -110,23 +110,6 @@ func writeTrapSSH(path, markerPath string) error {
 	return os.WriteFile(path, []byte(script), 0o755)
 }
 
-func replaceEnvVars(base []string, overrides map[string]string) []string {
-	out := make([]string, 0, len(base)+len(overrides))
-	for _, kv := range base {
-		k, _, ok := strings.Cut(kv, "=")
-		if ok {
-			if _, replaced := overrides[k]; replaced {
-				continue
-			}
-		}
-		out = append(out, kv)
-	}
-	for k, v := range overrides {
-		out = append(out, k+"="+v)
-	}
-	return out
-}
-
 func startSplitColorServer(t *testing.T) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

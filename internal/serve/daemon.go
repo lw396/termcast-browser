@@ -196,7 +196,11 @@ func (d *Daemon) Run(ctx context.Context) error {
 		quicDone := make(chan struct{})
 		go func() {
 			defer close(quicDone)
-			quicSrv.Serve(quicCtx, d.waitActiveReady, d.upgradeActiveSession)
+			quicSrv.Serve(quicCtx, quicUpgradeCallbacks{
+				prepare: d.waitActiveReady,
+				begin:   d.beginUpgradeActiveSession,
+				commit:  d.commitUpgradeActiveSession,
+			})
 		}()
 		defer func() {
 			cancelQUIC()
@@ -311,7 +315,7 @@ func (d *Daemon) negotiateHello(ch protocol.ClientHello, target *activeSession) 
 		Codec:   string(media.NegotiateCodec(ch.Codecs, d.cfg.Codec)),
 	}
 	if ch.QUIC {
-		hello.QUIC = d.issueQUICBootstrap(target)
+		hello.QUIC = d.issueQUICBootstrap(target, ch.SSHConnection)
 	}
 	return hello
 }
@@ -367,11 +371,11 @@ func (d *Daemon) closeQUICServer() {
 	}
 }
 
-func (d *Daemon) issueQUICBootstrap(target *activeSession) *protocol.QUICBootstrap {
+func (d *Daemon) issueQUICBootstrap(target *activeSession, sshConnection string) *protocol.QUICBootstrap {
 	d.mu.Lock()
 	srv := d.quicSrv
 	d.mu.Unlock()
-	return srv.IssueBootstrap(target)
+	return srv.IssueBootstrap(target, sshConnection)
 }
 
 func (d *Daemon) revokeQUICTokens(target *activeSession) {
@@ -399,14 +403,29 @@ func (d *Daemon) waitActiveReady(ctx context.Context, target *activeSession) err
 	return nil
 }
 
-func (d *Daemon) upgradeActiveSession(target *activeSession, next *transport.QUICSession) error {
+func (d *Daemon) beginUpgradeActiveSession(target *activeSession) (*transport.PendingUpgrade, error) {
 	d.mu.Lock()
 	isCurrent := d.active == target
 	d.mu.Unlock()
 	if !isCurrent {
+		return nil, errors.New("viewing session is no longer active")
+	}
+	return target.switchable.BeginUpgrade()
+}
+
+func (d *Daemon) commitUpgradeActiveSession(
+	target *activeSession,
+	pending *transport.PendingUpgrade,
+	next *transport.QUICSession,
+) error {
+	d.mu.Lock()
+	isCurrent := d.active == target
+	d.mu.Unlock()
+	if !isCurrent {
+		pending.Abort()
 		return errors.New("viewing session is no longer active")
 	}
-	if err := target.switchable.Upgrade(next); err != nil {
+	if err := pending.Commit(next); err != nil {
 		return err
 	}
 	target.triggerKeyFrame()

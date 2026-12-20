@@ -5,6 +5,7 @@ package e2e
 import (
 	"archive/zip"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -55,14 +56,19 @@ func newSetupFixture(t *testing.T, opts setupFixtureOptions) *setupFixture {
 		t.Fatalf("FFmpegAssetName() error = %v", err)
 	}
 
-	chromeScript := opts.chromeScript
-	if chromeScript == "" {
-		chromeScript = "#!/bin/sh\necho fake-chrome\n"
-	}
-	ffmpegScript := opts.ffmpegScript
-	if ffmpegScript == "" {
-		ffmpegScript = "#!/bin/sh\necho fake-ffmpeg\n"
-	}
+	fix := buildSetupFixtureArtifacts(t, platform, opts)
+	startSetupFixtureServer(t, fix, setupServerSpec{
+		platform:    platform,
+		ffmpegAsset: ffmpegAsset,
+		opts:        opts,
+	})
+	return fix
+}
+
+func buildSetupFixtureArtifacts(t *testing.T, platform string, opts setupFixtureOptions) *setupFixture {
+	t.Helper()
+	chromeScript := cmp.Or(opts.chromeScript, "#!/bin/sh\necho fake-chrome\n")
+	ffmpegScript := cmp.Or(opts.ffmpegScript, "#!/bin/sh\necho fake-ffmpeg\n")
 
 	chromeZip := buildE2EZip(t, map[string]string{
 		fmt.Sprintf("chrome-%s/chrome", platform): chromeScript,
@@ -78,26 +84,35 @@ func newSetupFixture(t *testing.T, opts setupFixtureOptions) *setupFixture {
 		ffmpegSum = strings.Repeat("b", 64)
 	}
 
-	fix := &setupFixture{
+	return &setupFixture{
 		chromeZip:   chromeZip,
 		chromeSum:   chromeSum,
 		ffmpegBytes: ffmpegBytes,
 		ffmpegSum:   ffmpegSum,
 	}
+}
 
+type setupServerSpec struct {
+	platform    string
+	ffmpegAsset string
+	opts        setupFixtureOptions
+}
+
+func startSetupFixtureServer(t *testing.T, fix *setupFixture, spec setupServerSpec) {
+	t.Helper()
 	var baseURL string
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fix.hits.Add(1)
 		switch r.URL.Path {
 		case "/cft/last-known-good-versions-with-downloads.json":
 			_, _ = fmt.Fprintf(w, `{"channels":{"Stable":{"version":"131.0.6778.204","downloads":{"chrome":[{"platform":%q,"url":"%s/cft/chrome.zip","sha256":%q}]}}}}`,
-				platform, baseURL, fix.chromeSum)
+				spec.platform, baseURL, fix.chromeSum)
 		case "/cft/chrome.zip":
-			serveFixturePayload(w, r, fix.chromeZip, opts)
+			serveHTTPPayload(w, r, payloadOptsForSetup(fix.chromeZip, spec.opts))
 		case "/ffmpeg/checksums.txt":
-			_, _ = fmt.Fprintf(w, "%s  %s\n", fix.ffmpegSum, ffmpegAsset)
-		case "/ffmpeg/" + ffmpegAsset:
-			serveFixturePayload(w, r, fix.ffmpegBytes, opts)
+			_, _ = fmt.Fprintf(w, "%s  %s\n", fix.ffmpegSum, spec.ffmpegAsset)
+		case "/ffmpeg/" + spec.ffmpegAsset:
+			serveHTTPPayload(w, r, payloadOptsForSetup(fix.ffmpegBytes, spec.opts))
 		default:
 			http.NotFound(w, r)
 		}
@@ -106,46 +121,16 @@ func newSetupFixture(t *testing.T, opts setupFixtureOptions) *setupFixture {
 	srv.Start()
 	fix.server = srv
 	t.Cleanup(fix.server.Close)
-	return fix
 }
 
-func serveFixturePayload(w http.ResponseWriter, r *http.Request, payload []byte, opts setupFixtureOptions) {
-	if opts.stallOnAsset {
-		w.Header().Set("Content-Length", "1048576")
-		_, _ = w.Write(bytes.Repeat([]byte("x"), 4096))
-		if f, ok := w.(http.Flusher); ok {
-			f.Flush()
-		}
-		if opts.startedCh != nil {
-			select {
-			case <-opts.startedCh:
-			default:
-				close(opts.startedCh)
-			}
-		}
-		select {
-		case <-r.Context().Done():
-		case <-opts.releaseCh:
-		}
-		return
+func payloadOptsForSetup(payload []byte, opts setupFixtureOptions) httpPayloadOptions {
+	return httpPayloadOptions{
+		payload:      payload,
+		chunkDelay:   opts.chunkDelay,
+		stallOnAsset: opts.stallOnAsset,
+		startedCh:    opts.startedCh,
+		releaseCh:    opts.releaseCh,
 	}
-
-	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(payload)))
-	if opts.chunkDelay <= 0 {
-		_, _ = w.Write(payload)
-		return
-	}
-	mid := max(len(payload)/2, 1)
-	_, _ = w.Write(payload[:mid])
-	if f, ok := w.(http.Flusher); ok {
-		f.Flush()
-	}
-	select {
-	case <-time.After(opts.chunkDelay):
-	case <-r.Context().Done():
-		return
-	}
-	_, _ = w.Write(payload[mid:])
 }
 
 func buildE2EZip(t *testing.T, files map[string]string) []byte {

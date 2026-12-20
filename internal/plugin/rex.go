@@ -67,9 +67,7 @@ func (a *RexAdapter) Detect(_ context.Context) DetectResult {
 }
 
 func (a *RexAdapter) Install(_ context.Context, opts InstallOptions) (InstallResult, error) {
-	cfgPath := a.ConfigPath()
-	scriptPath := a.ScriptPath()
-
+	cfgPath, scriptPath := a.ConfigPath(), a.ScriptPath()
 	existingCfg, err := readOptionalFile(cfgPath)
 	if err != nil {
 		return InstallResult{}, err
@@ -78,20 +76,17 @@ func (a *RexAdapter) Install(_ context.Context, opts InstallOptions) (InstallRes
 	if err != nil {
 		return InstallResult{}, err
 	}
-
-	body := formatRexBlock(scriptPath, opts)
-	edit, err := UpsertMarkerBlock(existingCfg, rexCommentPrefix, body)
+	edit, err := UpsertMarkerBlock(existingCfg, rexCommentPrefix, formatRexBlock(scriptPath, opts))
 	if err != nil {
 		return InstallResult{}, err
 	}
 	scriptChanged := !bytes.Equal([]byte(existingScript), rexplugin.EmbeddedInitLua)
-	changed := edit.Changed || scriptChanged
 
 	res := InstallResult{
 		Name:       rexAdapterName,
 		ConfigPath: cfgPath,
 		ScriptPath: scriptPath,
-		Changed:    changed,
+		Changed:    edit.Changed || scriptChanged,
 		DryRun:     opts.DryRun,
 	}
 	if opts.DryRun {
@@ -102,26 +97,41 @@ func (a *RexAdapter) Install(_ context.Context, opts InstallOptions) (InstallRes
 		})
 		return res, nil
 	}
-	if !changed {
+	if !res.Changed {
 		return res, nil
 	}
-
-	if scriptChanged {
-		if err := os.MkdirAll(filepath.Dir(scriptPath), 0o755); err != nil {
-			return InstallResult{}, fmt.Errorf("plugin/rex: create script dir: %w", err)
-		}
-		if err := writeFileAtomic(scriptPath, rexplugin.EmbeddedInitLua, 0o644); err != nil {
-			return InstallResult{}, err
-		}
+	backupPath, err := applyRexInstall(rexInstallSpec{
+		cfgPath: cfgPath, scriptPath: scriptPath, nextCfg: edit.Content,
+		cfgChanged: edit.Changed, scriptChanged: scriptChanged,
+	})
+	if err != nil {
+		return InstallResult{}, err
 	}
-	if edit.Changed {
-		backupPath, err := ApplyConfigEdit(cfgPath, edit.Content, false)
-		if err != nil {
-			return InstallResult{}, err
-		}
-		res.BackupPath = backupPath
-	}
+	res.BackupPath = backupPath
 	return res, nil
+}
+
+type rexInstallSpec struct {
+	cfgPath       string
+	scriptPath    string
+	nextCfg       string
+	cfgChanged    bool
+	scriptChanged bool
+}
+
+func applyRexInstall(spec rexInstallSpec) (string, error) {
+	if spec.scriptChanged {
+		if err := os.MkdirAll(filepath.Dir(spec.scriptPath), 0o755); err != nil {
+			return "", fmt.Errorf("plugin/rex: create script dir: %w", err)
+		}
+		if err := writeFileAtomic(spec.scriptPath, rexplugin.EmbeddedInitLua, 0o644); err != nil {
+			return "", err
+		}
+	}
+	if !spec.cfgChanged {
+		return "", nil
+	}
+	return ApplyConfigEdit(spec.cfgPath, spec.nextCfg, false)
 }
 
 func (a *RexAdapter) Uninstall(_ context.Context, opts UninstallOptions) (UninstallResult, error) {

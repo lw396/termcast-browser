@@ -1,7 +1,9 @@
 package cli
 
 import (
+	"cmp"
 	"context"
+	"io"
 	"os"
 
 	"github.com/lw396/termcast-browser/internal/serve"
@@ -52,11 +54,19 @@ func runConnect(c *cli.Context) error {
 		}
 	}
 
+	stdin := cmp.Or[io.Reader](c.App.Reader, os.Stdin)
+	stdout := cmp.Or[io.Writer](c.App.Writer, os.Stdout)
+	var onDownEOF func()
+	if stdout == os.Stdout {
+		onDownEOF = func() { _ = os.Stdout.Close() }
+	}
+
 	return serve.RunConnect(c.Context, serve.ConnectConfig{
 		SocketPath: sockPath,
 		AutoStart:  autoStart,
-		Stdin:      os.Stdin,
-		Stdout:     os.Stdout,
+		Stdin:      stdin,
+		Stdout:     stdout,
+		OnDownEOF:  onDownEOF,
 		BeforeAutostart: func(ctx context.Context) error {
 			_, err := setup.EnsureDependencies(ctx, setup.EnsureOptions{
 				NeedBrowser:   true,

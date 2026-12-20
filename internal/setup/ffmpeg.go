@@ -16,6 +16,8 @@ import (
 var defaultFFmpegChecksums = map[string]string{
 	"ffmpeg-linux-x64":   "9eac5b2b5076db5ff853a6fa0dcd6b8de7d0cac8481eadda6c47cd935825f1ee",
 	"ffmpeg-linux-arm64": "6e7b1d7d1aa8c35e3fedd78a140aa0968717aeb7386ecfb0ee00773d9f0a4503",
+	"ffmpeg-osx-x64":     "62c87854d851f202fc4a29bdda0fe7b6ebcddd37b863482ce1bdc81151b03fe4",
+	"ffmpeg-osx-arm64":   "e7b9fcd97f95f333512d6e8b8ac24d9dbc08f189f36047695499bd7b57214b22",
 }
 
 type FFmpegOptions struct {

@@ -119,7 +119,7 @@ func (q *quicServer) Close() error {
 	return err
 }
 
-func (q *quicServer) IssueBootstrap(target *activeSession) *protocol.QUICBootstrap {
+func (q *quicServer) IssueBootstrap(target *activeSession, sshConnection string) *protocol.QUICBootstrap {
 	if q == nil || target == nil {
 		return nil
 	}
@@ -137,7 +137,8 @@ func (q *quicServer) IssueBootstrap(target *activeSession) *protocol.QUICBootstr
 	}
 	q.mu.Unlock()
 
-	addrs, port := collectQUICCandidateAddrs(q.boundAddr, os.Getenv("SSH_CONNECTION"))
+	effectiveSSH := cmp.Or(strings.TrimSpace(sshConnection), os.Getenv("SSH_CONNECTION"))
+	addrs, port := collectQUICCandidateAddrs(q.boundAddr, effectiveSSH)
 	return &protocol.QUICBootstrap{
 		Addrs:      addrs,
 		Port:       port,
@@ -196,11 +197,13 @@ func (q *quicServer) pruneExpiredLocked(now time.Time) {
 	}
 }
 
-func (q *quicServer) Serve(
-	ctx context.Context,
-	prepare func(context.Context, *activeSession) error,
-	upgrade func(*activeSession, *transport.QUICSession) error,
-) {
+type quicUpgradeCallbacks struct {
+	prepare func(context.Context, *activeSession) error
+	begin   func(*activeSession) (*transport.PendingUpgrade, error)
+	commit  func(*activeSession, *transport.PendingUpgrade, *transport.QUICSession) error
+}
+
+func (q *quicServer) Serve(ctx context.Context, callbacks quicUpgradeCallbacks) {
 	if q == nil {
 		return
 	}
@@ -209,29 +212,38 @@ func (q *quicServer) Serve(
 		if err != nil {
 			return
 		}
-		go q.handleConn(ctx, conn, prepare, upgrade)
+		go q.handleConn(ctx, conn, callbacks)
 	}
 }
 
-func (q *quicServer) handleConn(
-	ctx context.Context,
-	conn *quic.Conn,
-	prepare func(context.Context, *activeSession) error,
-	upgrade func(*activeSession, *transport.QUICSession) error,
-) {
+func (q *quicServer) handleConn(ctx context.Context, conn *quic.Conn, callbacks quicUpgradeCallbacks) {
 	authCtx, cancel := context.WithTimeout(ctx, quicAuthTimeout)
 	defer cancel()
 
-	_ = transport.AcceptQUICAuth(authCtx, conn, func(token string) (func(*transport.QUICSession) error, error) {
+	_ = transport.AcceptQUICAuth(authCtx, conn, func(token string) (transport.QUICUpgradeHooks, error) {
 		target, err := q.ClaimToken(token)
 		if err != nil {
-			return nil, err
+			return transport.QUICUpgradeHooks{}, err
 		}
-		if err := prepare(authCtx, target); err != nil {
-			return nil, err
+		if err := callbacks.prepare(authCtx, target); err != nil {
+			return transport.QUICUpgradeHooks{}, err
 		}
-		return func(sess *transport.QUICSession) error {
-			return upgrade(target, sess)
+
+		var pending *transport.PendingUpgrade
+		return transport.QUICUpgradeHooks{
+			BeforeCommit: func() error {
+				var beginErr error
+				pending, beginErr = callbacks.begin(target)
+				return beginErr
+			},
+			Commit: func(sess *transport.QUICSession) error {
+				return callbacks.commit(target, pending, sess)
+			},
+			Abort: func() {
+				if pending != nil {
+					pending.Abort()
+				}
+			},
 		}, nil
 	})
 }

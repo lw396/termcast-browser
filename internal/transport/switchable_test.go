@@ -3,6 +3,7 @@ package transport
 import (
 	"context"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -157,4 +158,202 @@ func TestSwitchableSessionForwardsVideoSendStats(t *testing.T) {
 	if stats.QueueCapacity != defaultVideoQueueSize {
 		t.Fatalf("SwitchableSession.VideoSendStats().QueueCapacity = %d, want %d", stats.QueueCapacity, defaultVideoQueueSize)
 	}
+}
+
+func TestSwitchableSessionZeroDroppedControlFramesAcrossConcurrentQUICUpgrade(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	// Use TCP loopback connections so both sides support half-close (CloseWrite)
+	// and kernel buffering, matching real SSH -> Unix socket -> Daemon behavior.
+	sshClientConn, sshServerConn := newTCPConnPair(t)
+	clientSW := NewSwitchableSession(NewStreamSession(sshClientConn))
+	defer clientSW.Close()
+	serverSW := NewSwitchableSession(NewStreamSession(sshServerConn))
+	defer serverSW.Close()
+
+	cert, err := GenerateQUICCertificate()
+	if err != nil {
+		t.Fatalf("GenerateQUICCertificate() error = %v", err)
+	}
+	listener, quicAddr := listenTestQUIC(t, cert)
+
+	const totalMessages = 200
+	clientGot := make(chan int, totalMessages)
+	serverGot := make(chan int, totalMessages)
+	recvErr := make(chan error, 2)
+
+	var recvWG sync.WaitGroup
+	recvWG.Go(func() {
+		for range totalMessages {
+			msg, err := serverSW.RecvControl(ctx)
+			if err != nil {
+				recvErr <- err
+				return
+			}
+			if msg.Resize == nil {
+				recvErr <- context.Canceled
+				return
+			}
+			serverGot <- msg.Resize.Width
+		}
+	})
+	recvWG.Go(func() {
+		for range totalMessages {
+			msg, err := clientSW.RecvControl(ctx)
+			if err != nil {
+				recvErr <- err
+				return
+			}
+			if msg.Resize == nil {
+				recvErr <- context.Canceled
+				return
+			}
+			clientGot <- msg.Resize.Width
+		}
+	})
+
+	// Server accepts QUIC upgrade using BeforeCommit/Commit hooks exactly like Host Daemon.
+	upgradeErr := make(chan error, 2)
+	go func() {
+		conn, err := listener.Accept(ctx)
+		if err != nil {
+			upgradeErr <- err
+			return
+		}
+		upgradeErr <- AcceptQUICAuth(ctx, conn, func(token string) (QUICUpgradeHooks, error) {
+			var pending *PendingUpgrade
+			return QUICUpgradeHooks{
+				BeforeCommit: func() error {
+					var beginErr error
+					pending, beginErr = serverSW.BeginUpgrade()
+					return beginErr
+				},
+				Commit: func(sess *QUICSession) error {
+					return pending.Commit(sess)
+				},
+				Abort: func() {
+					if pending != nil {
+						pending.Abort()
+					}
+				},
+			}, nil
+		})
+	}()
+
+	// Trigger client QUIC upgrade concurrently while both sides flood control frames.
+	upgradeStarted := make(chan struct{})
+	go func() {
+		<-upgradeStarted
+		pendingDial, err := DialQUIC(ctx, QUICDialConfig{
+			Addr:       quicAddr,
+			SPKISHA256: cert.SPKISHA256,
+			Token:      "hot-upgrade",
+		})
+		if err != nil {
+			upgradeErr <- err
+			return
+		}
+		pendingSw, err := clientSW.BeginUpgrade()
+		if err != nil {
+			pendingDial.Abort()
+			upgradeErr <- err
+			return
+		}
+		quicSess, err := pendingDial.Commit(ctx)
+		if err != nil {
+			pendingSw.Abort()
+			upgradeErr <- err
+			return
+		}
+		upgradeErr <- pendingSw.Commit(quicSess)
+	}()
+
+	var sendWG sync.WaitGroup
+	sendErr := make(chan error, 2)
+	sendWG.Go(func() {
+		for i := range totalMessages {
+			if i == 25 {
+				close(upgradeStarted)
+			}
+			err := clientSW.SendControl(ctx, protocol.ControlMessage{
+				Type:   protocol.MessageTypeResize,
+				Resize: &protocol.ResizeEvent{Width: i + 1, Height: 600},
+			})
+			if err != nil {
+				sendErr <- err
+				return
+			}
+		}
+	})
+	sendWG.Go(func() {
+		for i := range totalMessages {
+			err := serverSW.SendControl(ctx, protocol.ControlMessage{
+				Type:   protocol.MessageTypeResize,
+				Resize: &protocol.ResizeEvent{Width: 1000 + i + 1, Height: 600},
+			})
+			if err != nil {
+				sendErr <- err
+				return
+			}
+		}
+	})
+
+	sendWG.Wait()
+	recvWG.Wait()
+
+	close(sendErr)
+	for err := range sendErr {
+		if err != nil {
+			t.Fatalf("concurrent SendControl() error across SSH->QUIC upgrade: %v", err)
+		}
+	}
+	close(recvErr)
+	for err := range recvErr {
+		if err != nil {
+			t.Fatalf("concurrent RecvControl() error across SSH->QUIC upgrade: %v", err)
+		}
+	}
+	for range 2 {
+		if err := <-upgradeErr; err != nil {
+			t.Fatalf("QUIC hot-upgrade error: %v", err)
+		}
+	}
+
+	for i := range totalMessages {
+		if got := <-serverGot; got != i+1 {
+			t.Fatalf("server control[%d] = %d, want %d (dropped or reordered across upgrade)", i, got, i+1)
+		}
+		if got := <-clientGot; got != 1000+i+1 {
+			t.Fatalf("client control[%d] = %d, want %d (dropped or reordered across upgrade)", i, got, 1000+i+1)
+		}
+	}
+}
+
+func newTCPConnPair(t *testing.T) (net.Conn, net.Conn) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen() error = %v", err)
+	}
+	defer ln.Close()
+
+	acceptCh := make(chan net.Conn, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err == nil {
+			acceptCh <- c
+		}
+	}()
+
+	clientConn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("net.Dial() error = %v", err)
+	}
+	serverConn := <-acceptCh
+	t.Cleanup(func() {
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+	})
+	return clientConn, serverConn
 }

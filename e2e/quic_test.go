@@ -29,7 +29,11 @@ func TestE2EQUICHotUpgradeClosesSSHAndContinuesFramesAndClicksOverPTY(t *testing
 	daemonPID := waitForDaemonPID(t, h)
 
 	shim := WriteTrackingSSHShim(t, h.TempDir)
-	viewer, err := h.StartAttachWithSSHBin(t, shim.BinPath, pty.Winsize{Cols: 80, Rows: 24, X: 800, Y: 480}, "--codec", "vp8")
+	viewer, err := h.StartAttachWithSSHBin(t, AttachSSHOptions{
+		SSHBin:    shim.BinPath,
+		Size:      pty.Winsize{Cols: 80, Rows: 24, X: 800, Y: 480},
+		ExtraArgs: []string{"--codec", "vp8"},
+	})
 	if err != nil {
 		t.Fatalf("StartAttachWithSSHBin() error = %v", err)
 	}
@@ -72,7 +76,11 @@ func TestE2EQUICSilentSSHFallbackWhenOffOrUDPBlockedOverPTY(t *testing.T) {
 		daemonPID := waitForDaemonPID(t, h)
 
 		shim := WriteTrackingSSHShim(t, h.TempDir)
-		viewer, err := h.StartAttachWithSSHBin(t, shim.BinPath, pty.Winsize{Cols: 80, Rows: 24, X: 800, Y: 480}, "--codec", "vp8")
+		viewer, err := h.StartAttachWithSSHBin(t, AttachSSHOptions{
+		SSHBin:    shim.BinPath,
+		Size:      pty.Winsize{Cols: 80, Rows: 24, X: 800, Y: 480},
+		ExtraArgs: []string{"--codec", "vp8"},
+	})
 		if err != nil {
 			t.Fatalf("StartAttachWithSSHBin() error = %v", err)
 		}

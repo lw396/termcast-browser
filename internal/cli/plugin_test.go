@@ -11,7 +11,7 @@ import (
 	"github.com/lw396/termcast-browser/internal/plugin"
 )
 
-func TestCLIPluginOpenHerdrAndList(t *testing.T) {
+func TestCLIPluginOpenHerdr(t *testing.T) {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "herdr.log")
 	fakeHerdr := filepath.Join(dir, "herdr")
@@ -56,14 +56,5 @@ exit 1
 	err = runWithIO(t.Context(), []string{"termcast-browser", "plugin", "open", "rex"}, streams)
 	if !errors.Is(err, plugin.ErrOpenNotSupported) {
 		t.Fatalf("plugin open rex error = %v, want ErrOpenNotSupported", err)
-	}
-
-	// plugin list prints registered adapters.
-	stdout.Reset()
-	if err := runWithIO(t.Context(), []string{"termcast-browser", "plugin", "list"}, streams); err != nil {
-		t.Fatalf("plugin list error = %v", err)
-	}
-	if !strings.Contains(stdout.String(), "rex") || !strings.Contains(stdout.String(), "herdr") {
-		t.Fatalf("plugin list stdout = %q", stdout.String())
 	}
 }

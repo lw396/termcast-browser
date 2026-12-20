@@ -106,6 +106,45 @@ func ServerHandshake(
 	return res, nil
 }
 
+func ForwardClientHello(src io.Reader, dst io.Writer, enrich func(*protocol.ClientHello)) error {
+	var kindBuf [1]byte
+	if _, err := io.ReadFull(src, kindBuf[:]); err != nil {
+		return err
+	}
+	if kindBuf[0] != frameTypeClientHello {
+		_, err := dst.Write(kindBuf[:])
+		return err
+	}
+
+	var lenBuf [frameHeaderSize - 1]byte
+	if _, err := io.ReadFull(src, lenBuf[:]); err != nil {
+		return err
+	}
+	size := binary.BigEndian.Uint32(lenBuf[:])
+	if size > maxFramePayloadSize {
+		_, err := dst.Write(append(kindBuf[:], lenBuf[:]...))
+		return err
+	}
+
+	payload := make([]byte, size)
+	if _, err := io.ReadFull(src, payload); err != nil {
+		return err
+	}
+
+	hello, err := protocol.UnmarshalClientHello(payload)
+	if err != nil {
+		return writeRawFrame(dst, rawFrame{kind: frameTypeClientHello, payload: payload})
+	}
+	if enrich != nil {
+		enrich(&hello)
+	}
+	enriched, err := hello.Marshal()
+	if err != nil {
+		return writeRawFrame(dst, rawFrame{kind: frameTypeClientHello, payload: payload})
+	}
+	return writeRawFrame(dst, rawFrame{kind: frameTypeClientHello, payload: enriched})
+}
+
 func watchHandshakeDeadline(ctx context.Context, conn any) func() {
 	d, ok := conn.(deadliner)
 	if !ok {

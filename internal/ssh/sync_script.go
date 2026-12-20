@@ -133,9 +133,7 @@ func appendTag(base, tag string) string {
 	return base + "/" + tag
 }
 
-func buildProbeScript(remoteBin string) string {
-	bin := cmp.Or(strings.TrimSpace(remoteBin), DefaultRemoteBin)
-	return fmt.Sprintf(`set -u
+const probeScriptTemplate = `set -u
 REMOTE_BIN=%s
 DEFAULT_BIN="${HOME}/.local/bin/termcast-browser"
 EXISTS=0
@@ -219,7 +217,11 @@ printf 'VERSION=%%s\n' "${VER_LINE}"
 printf 'OS=%%s\n' "${RAW_OS}"
 printf 'ARCH=%%s\n' "${RAW_ARCH}"
 printf '%%s\n' '%s'
-`, quoteRemoteArg(bin), probeBeginMarker, probeEndMarker)
+`
+
+func buildProbeScript(remoteBin string) string {
+	bin := cmp.Or(strings.TrimSpace(remoteBin), DefaultRemoteBin)
+	return fmt.Sprintf(probeScriptTemplate, quoteRemoteArg(bin), probeBeginMarker, probeEndMarker)
 }
 
 func parseProbeOutput(stdout string) (RemoteProbe, error) {
@@ -278,8 +280,7 @@ func applyProbeLine(probe *RemoteProbe, line string) {
 	}
 }
 
-func buildInstallScript(p installScriptParams) string {
-	return fmt.Sprintf(`set -eu
+const installScriptTemplate = `set -eu
 
 ASSET=%s
 VERSION=%s
@@ -404,7 +405,11 @@ mv -f "${STAGE_FILE}" "${TARGET_PATH}"
 STAGE_FILE=""
 
 printf '[remote] Installed termcast-browser %%s to %%s\n' "${VERSION}" "${TARGET_PATH}" >&2
-`,
+`
+
+func buildInstallScript(p installScriptParams) string {
+	return fmt.Sprintf(
+		installScriptTemplate,
 		quoteRemoteArg(p.AssetName),
 		quoteRemoteArg(p.Version),
 		quoteRemoteArg(p.ChecksumsURL),

@@ -31,7 +31,11 @@ func TestE2EUnexpectedSSHDisconnectAutoReconnectsAndRestoresFocusedPageOverPTY(t
 	daemonPID := waitForDaemonPID(t, h)
 
 	shim := WriteControllableSSHShim(t, h.TempDir)
-	viewer, err := h.StartAttachWithSSHBin(t, shim.BinPath, pty.Winsize{Cols: 80, Rows: 24, X: 800, Y: 480}, "--codec", "vp8")
+	viewer, err := h.StartAttachWithSSHBin(t, AttachSSHOptions{
+		SSHBin:    shim.BinPath,
+		Size:      pty.Winsize{Cols: 80, Rows: 24, X: 800, Y: 480},
+		ExtraArgs: []string{"--codec", "vp8"},
+	})
 	if err != nil {
 		t.Fatalf("StartAttachWithSSHBin() error = %v", err)
 	}
@@ -137,7 +141,11 @@ func TestE2EUnexpectedQUICDisconnectAutoReconnectsAndReupgradesOverPTY(t *testin
 	}
 
 	shim := WriteControllableSSHShim(t, h.TempDir)
-	viewer, err := h.StartAttachWithSSHBin(t, shim.BinPath, pty.Winsize{Cols: 80, Rows: 24, X: 800, Y: 480}, "--codec", "vp8")
+	viewer, err := h.StartAttachWithSSHBin(t, AttachSSHOptions{
+		SSHBin:    shim.BinPath,
+		Size:      pty.Winsize{Cols: 80, Rows: 24, X: 800, Y: 480},
+		ExtraArgs: []string{"--codec", "vp8"},
+	})
 	if err != nil {
 		t.Fatalf("StartAttachWithSSHBin() error = %v", err)
 	}
@@ -200,7 +208,11 @@ func TestE2EPreemptionExitsFirstViewerCleanlyWithoutReconnectLoopOverPTY(t *test
 	h.StartServeReady(t, ctx, "--quic-addr", "127.0.0.1:0", "--initial-url", page.URL, "--codec", "vp8")
 
 	shim1 := WriteControllableSSHShim(t, t.TempDir())
-	viewer1, err := h.StartAttachWithSSHBin(t, shim1.BinPath, pty.Winsize{Cols: 80, Rows: 24, X: 800, Y: 480}, "--codec", "vp8")
+	viewer1, err := h.StartAttachWithSSHBin(t, AttachSSHOptions{
+		SSHBin:    shim1.BinPath,
+		Size:      pty.Winsize{Cols: 80, Rows: 24, X: 800, Y: 480},
+		ExtraArgs: []string{"--codec", "vp8"},
+	})
 	if err != nil {
 		t.Fatalf("StartAttachWithSSHBin(viewer1) error = %v", err)
 	}
@@ -212,7 +224,11 @@ func TestE2EPreemptionExitsFirstViewerCleanlyWithoutReconnectLoopOverPTY(t *test
 
 	// Start viewer2 to preempt viewer1.
 	shim2 := WriteControllableSSHShim(t, t.TempDir())
-	viewer2, err := h.StartAttachWithSSHBin(t, shim2.BinPath, pty.Winsize{Cols: 80, Rows: 24, X: 800, Y: 480}, "--codec", "vp8")
+	viewer2, err := h.StartAttachWithSSHBin(t, AttachSSHOptions{
+		SSHBin:    shim2.BinPath,
+		Size:      pty.Winsize{Cols: 80, Rows: 24, X: 800, Y: 480},
+		ExtraArgs: []string{"--codec", "vp8"},
+	})
 	if err != nil {
 		t.Fatalf("StartAttachWithSSHBin(viewer2) error = %v", err)
 	}

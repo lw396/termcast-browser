@@ -45,6 +45,13 @@ func (p *Pipe) Write(b []byte) (int, error) {
 	return p.stdin.Write(b)
 }
 
+func (p *Pipe) CloseWrite() error {
+	if p == nil || p.stdin == nil {
+		return nil
+	}
+	return p.stdin.Close()
+}
+
 func (p *Pipe) Close() error {
 	if p == nil || p.closeFn == nil {
 		return nil

@@ -14,10 +14,9 @@ import (
 func pluginCommand() *cli.Command {
 	return &cli.Command{
 		Name:  "plugin",
-		Usage: "Manage and invoke terminal multiplexer plugin adapters",
+		Usage: "Invoke terminal multiplexer plugin adapters",
 		Subcommands: []*cli.Command{
 			pluginOpenCommand(),
-			pluginListCommand(),
 		},
 	}
 }
@@ -29,14 +28,6 @@ func pluginOpenCommand() *cli.Command {
 		ArgsUsage:       "<adapter> [flags]",
 		SkipFlagParsing: true,
 		Action:          runPluginOpen,
-	}
-}
-
-func pluginListCommand() *cli.Command {
-	return &cli.Command{
-		Name:   "list",
-		Usage:  "List registered terminal multiplexer plugin adapters and their status",
-		Action: runPluginList,
 	}
 }
 
@@ -125,24 +116,6 @@ func runPluginOpen(c *cli.Context) error {
 	}
 	if opts.DryRun {
 		printPluginOpenDryRun(c.App.Writer, res)
-	}
-	return nil
-}
-
-func runPluginList(c *cli.Context) error {
-	reg := plugin.DefaultRegistry()
-	for _, adapter := range reg.All() {
-		st := adapter.Status(c.Context)
-		state := "not detected"
-		switch {
-		case st.Installed && st.Detected:
-			state = "installed"
-		case st.Installed:
-			state = "installed (binary not in PATH)"
-		case st.Detected:
-			state = "detected, not installed"
-		}
-		_, _ = fmt.Fprintf(c.App.Writer, "%s: %s (%s)\n", st.Name, state, st.ConfigPath)
 	}
 	return nil
 }

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -195,6 +196,224 @@ func TestEnsureBrowserRejectsSHA256Mismatch(t *testing.T) {
 		t.Fatalf("EnsureBrowser(bad sha256) error = %v, want ErrChecksumMismatch", err)
 	}
 	assertDirEmpty(t, browsersDir)
+}
+
+func TestEnsureBrowserSidecarSHA256Verification(t *testing.T) {
+	archive := buildTestZip(t, map[string]string{
+		"chrome-linux64/chrome": "#!/bin/sh\necho sidecar-chrome\n",
+	})
+	archiveSum := sha256Hex(archive)
+
+	t.Run("Rejects500SidecarError", func(t *testing.T) {
+		srv := newSidecarChromeServer(t, archive, func(w http.ResponseWriter) {
+			http.Error(w, "upstream failure", http.StatusInternalServerError)
+		})
+		browsersDir := filepath.Join(t.TempDir(), "browsers")
+		_, err := setup.EnsureBrowser(t.Context(), setup.ChromeOptions{
+			BaseURL:     srv.URL,
+			BrowsersDir: browsersDir,
+			GOOS:        "linux",
+			GOARCH:      "amd64",
+			Client:      srv.Client(),
+			DiscoverOpts: &chrome.DiscoveryOptions{
+				PathEnv:     t.TempDir(),
+				ManagedDirs: []string{browsersDir},
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "HTTP 500") {
+			t.Fatalf("EnsureBrowser(500 sha256) error = %v, want HTTP 500 error", err)
+		}
+		assertDirEmpty(t, browsersDir)
+	})
+
+	t.Run("RejectsMalformedSidecarBody", func(t *testing.T) {
+		srv := newSidecarChromeServer(t, archive, func(w http.ResponseWriter) {
+			_, _ = w.Write([]byte("not-a-valid-sha256-checksum\n"))
+		})
+		browsersDir := filepath.Join(t.TempDir(), "browsers")
+		_, err := setup.EnsureBrowser(t.Context(), setup.ChromeOptions{
+			BaseURL:     srv.URL,
+			BrowsersDir: browsersDir,
+			GOOS:        "linux",
+			GOARCH:      "amd64",
+			Client:      srv.Client(),
+			DiscoverOpts: &chrome.DiscoveryOptions{
+				PathEnv:     t.TempDir(),
+				ManagedDirs: []string{browsersDir},
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "invalid sha256") {
+			t.Fatalf("EnsureBrowser(malformed sha256) error = %v, want invalid sha256 error", err)
+		}
+		assertDirEmpty(t, browsersDir)
+	})
+
+	t.Run("RejectsNetworkErrorOnSidecar", func(t *testing.T) {
+		srv := newSidecarChromeServer(t, archive, func(w http.ResponseWriter) {
+			_, _ = w.Write([]byte(archiveSum + "  chrome-linux64.zip\n"))
+		})
+		baseTransport := srv.Client().Transport
+		client := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if strings.HasSuffix(r.URL.Path, ".sha256") {
+					return nil, errors.New("simulated network reset")
+				}
+				return baseTransport.RoundTrip(r)
+			}),
+		}
+		browsersDir := filepath.Join(t.TempDir(), "browsers")
+		_, err := setup.EnsureBrowser(t.Context(), setup.ChromeOptions{
+			BaseURL:     srv.URL,
+			BrowsersDir: browsersDir,
+			GOOS:        "linux",
+			GOARCH:      "amd64",
+			Client:      client,
+			DiscoverOpts: &chrome.DiscoveryOptions{
+				PathEnv:     t.TempDir(),
+				ManagedDirs: []string{browsersDir},
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "simulated network reset") {
+			t.Fatalf("EnsureBrowser(network err sha256) error = %v, want network error", err)
+		}
+		assertDirEmpty(t, browsersDir)
+	})
+
+	t.Run("RejectsNonHTTPS404WithoutExplicitSameOriginBaseURL", func(t *testing.T) {
+		t.Setenv(setup.EnvChromeBaseURL, "")
+		client := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch r.URL.String() {
+				case setup.DefaultChromeBaseURL + "/last-known-good-versions-with-downloads.json":
+					body := `{"channels":{"Stable":{"version":"131.0.6778.204","downloads":{"chrome":[{"platform":"linux64","url":"http://insecure.example.test/chrome-linux64.zip"}]}}}}`
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Body:       io.NopCloser(strings.NewReader(body)),
+						Header:     make(http.Header),
+					}, nil
+				case "http://insecure.example.test/chrome-linux64.zip.sha256":
+					return &http.Response{
+						StatusCode: http.StatusNotFound,
+						Body:       io.NopCloser(strings.NewReader("not found")),
+						Header:     make(http.Header),
+					}, nil
+				default:
+					return nil, fmt.Errorf("unexpected URL %s", r.URL.String())
+				}
+			}),
+		}
+		browsersDir := filepath.Join(t.TempDir(), "browsers")
+		_, err := setup.EnsureBrowser(t.Context(), setup.ChromeOptions{
+			BrowsersDir: browsersDir,
+			GOOS:        "linux",
+			GOARCH:      "amd64",
+			Client:      client,
+			DiscoverOpts: &chrome.DiscoveryOptions{
+				PathEnv:     t.TempDir(),
+				ManagedDirs: []string{browsersDir},
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "non-HTTPS") {
+			t.Fatalf("EnsureBrowser(non-HTTPS 404) error = %v, want non-HTTPS rejection", err)
+		}
+		assertDirEmpty(t, browsersDir)
+	})
+
+	t.Run("Allows404SidecarOverHTTPSAndVerifies200Strictly", func(t *testing.T) {
+		var sidecarMode atomic.Int32
+		var srv *httptest.Server
+		srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/last-known-good-versions-with-downloads.json":
+				manifest := fmt.Sprintf(`{"channels":{"Stable":{"version":"131.0.6778.204","downloads":{"chrome":[{"platform":"linux64","url":"%s/chrome-linux64.zip"}]}}}}`, srv.URL)
+				_, _ = w.Write([]byte(manifest))
+			case "/chrome-linux64.zip.sha256":
+				switch sidecarMode.Load() {
+				case 0:
+					http.NotFound(w, r)
+				case 1:
+					_, _ = fmt.Fprintf(w, "%s  chrome-linux64.zip\n", archiveSum)
+				default:
+					_, _ = fmt.Fprintf(w, "%s  chrome-linux64.zip\n", strings.Repeat("d", 64))
+				}
+			case "/chrome-linux64.zip":
+				_, _ = w.Write(archive)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		// 404 over HTTPS succeeds.
+		dir404 := filepath.Join(t.TempDir(), "b404")
+		if _, err := setup.EnsureBrowser(t.Context(), setup.ChromeOptions{
+			BaseURL:     srv.URL,
+			BrowsersDir: dir404,
+			GOOS:        "linux",
+			GOARCH:      "amd64",
+			Client:      srv.Client(),
+			DiscoverOpts: &chrome.DiscoveryOptions{
+				PathEnv:     t.TempDir(),
+				ManagedDirs: []string{dir404},
+			},
+		}); err != nil {
+			t.Fatalf("EnsureBrowser(HTTPS 404 sha256) error = %v", err)
+		}
+
+		// 200 matching sidecar succeeds.
+		sidecarMode.Store(1)
+		dir200 := filepath.Join(t.TempDir(), "b200")
+		if _, err := setup.EnsureBrowser(t.Context(), setup.ChromeOptions{
+			BaseURL:     srv.URL,
+			BrowsersDir: dir200,
+			GOOS:        "linux",
+			GOARCH:      "amd64",
+			Client:      srv.Client(),
+			DiscoverOpts: &chrome.DiscoveryOptions{
+				PathEnv:     t.TempDir(),
+				ManagedDirs: []string{dir200},
+			},
+		}); err != nil {
+			t.Fatalf("EnsureBrowser(HTTPS 200 sha256) error = %v", err)
+		}
+
+		// 200 mismatched sidecar fails strictly.
+		sidecarMode.Store(2)
+		dirBad := filepath.Join(t.TempDir(), "bbad")
+		if _, err := setup.EnsureBrowser(t.Context(), setup.ChromeOptions{
+			BaseURL:     srv.URL,
+			BrowsersDir: dirBad,
+			GOOS:        "linux",
+			GOARCH:      "amd64",
+			Client:      srv.Client(),
+			DiscoverOpts: &chrome.DiscoveryOptions{
+				PathEnv:     t.TempDir(),
+				ManagedDirs: []string{dirBad},
+			},
+		}); !errors.Is(err, setup.ErrChecksumMismatch) {
+			t.Fatalf("EnsureBrowser(HTTPS 200 bad sha256) error = %v, want ErrChecksumMismatch", err)
+		}
+	})
+}
+
+func newSidecarChromeServer(t *testing.T, archive []byte, handleSidecar func(http.ResponseWriter)) *httptest.Server {
+	t.Helper()
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/last-known-good-versions-with-downloads.json":
+			manifest := fmt.Sprintf(`{"channels":{"Stable":{"version":"131.0.6778.204","downloads":{"chrome":[{"platform":"linux64","url":"%s/chrome-linux64.zip"}]}}}}`, srv.URL)
+			_, _ = w.Write([]byte(manifest))
+		case "/chrome-linux64.zip.sha256":
+			handleSidecar(w)
+		case "/chrome-linux64.zip":
+			_, _ = w.Write(archive)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
 }
 
 func buildTestZip(t *testing.T, files map[string]string) []byte {

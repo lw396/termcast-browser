@@ -39,19 +39,26 @@ type StreamSession struct {
 
 	done            chan struct{}
 	closeOnce       sync.Once
-	errMu           sync.Mutex
-	err             error
+	writeStop       chan struct{}
+	writeStopOnce   sync.Once
+	writeStopped    atomic.Bool
+	writerDone      chan struct{}
+	writeHalfClosed atomic.Bool
+	writeCloseErr   sessionErrState
+	errState        sessionErrState
 	droppedVideoOut atomic.Uint64
 }
 
 func NewStreamSession(conn io.ReadWriteCloser) *StreamSession {
 	s := &StreamSession{
-		conn:     conn,
-		ctrlIn:   make(chan protocol.ControlMessage, defaultControlQueueSize),
-		videoIn:  make(chan VideoPacket, defaultVideoQueueSize),
-		ctrlOut:  make(chan controlWriteReq, defaultControlQueueSize),
-		videoOut: make(chan VideoPacket, defaultVideoQueueSize),
-		done:     make(chan struct{}),
+		conn:       conn,
+		ctrlIn:     make(chan protocol.ControlMessage, defaultControlQueueSize),
+		videoIn:    make(chan VideoPacket, defaultVideoQueueSize),
+		ctrlOut:    make(chan controlWriteReq, defaultControlQueueSize),
+		videoOut:   make(chan VideoPacket, defaultVideoQueueSize),
+		done:       make(chan struct{}),
+		writeStop:  make(chan struct{}),
+		writerDone: make(chan struct{}),
 	}
 	go s.readerLoop()
 	go s.writerLoop()
@@ -72,7 +79,12 @@ func (s *StreamSession) SendVideo(ctx context.Context, pkt VideoPacket) error {
 		Timestamp: pkt.Timestamp,
 		KeyFrame:  pkt.KeyFrame,
 	}
-	return s.enqueueLatestVideo(ctx, s.videoOut, cloned, &s.droppedVideoOut)
+	return enqueueLatestVideo(ctx, videoEnqueueTarget{
+		ch:          s.videoOut,
+		done:        s.done,
+		errFn:       s.errState.get,
+		dropCounter: &s.droppedVideoOut,
+	}, cloned)
 }
 
 func (s *StreamSession) VideoSendStats() VideoSendStats {
@@ -84,7 +96,7 @@ func (s *StreamSession) VideoSendStats() VideoSendStats {
 }
 
 func (s *StreamSession) RecvVideo(ctx context.Context) (VideoPacket, error) {
-	return s.recv(ctx, s.videoIn)
+	return recvFromChan(ctx, s.done, s.videoIn, s.errState.get)
 }
 
 func (s *StreamSession) SendControl(ctx context.Context, msg protocol.ControlMessage) error {
@@ -103,17 +115,41 @@ func (s *StreamSession) SendControl(ctx context.Context, msg protocol.ControlMes
 	}
 	select {
 	case <-s.done:
-		return s.sessionErr()
+		return s.errState.get()
+	case <-s.writeStop:
+		return ErrSessionClosed
 	case <-ctx.Done():
 		return ctx.Err()
 	case s.ctrlOut <- req:
 	}
 
-	return s.waitControlWrite(ctx, req.done)
+	return waitControlWrite(ctx, s.done, req.done, s.errState.get)
 }
 
 func (s *StreamSession) RecvControl(ctx context.Context) (protocol.ControlMessage, error) {
-	return s.recv(ctx, s.ctrlIn)
+	return recvFromChan(ctx, s.done, s.ctrlIn, s.errState.get)
+}
+
+func (s *StreamSession) FlushAndCloseWrite(ctx context.Context) (bool, error) {
+	s.writeStopOnce.Do(func() {
+		s.writeStopped.Store(true)
+		close(s.writeStop)
+	})
+
+	select {
+	case <-s.writerDone:
+		if !s.writeHalfClosed.Load() {
+			return false, nil
+		}
+		if err := s.writeCloseErr.get(); !errors.Is(err, ErrSessionClosed) {
+			return true, err
+		}
+		return true, nil
+	case <-s.done:
+		return false, nil
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
 }
 
 func (s *StreamSession) Close() error {
@@ -123,7 +159,7 @@ func (s *StreamSession) Close() error {
 func (s *StreamSession) closeWithErr(err error) error {
 	var closeErr error
 	s.closeOnce.Do(func() {
-		s.recordErr(err)
+		s.errState.record(err)
 		close(s.done)
 		if s.conn != nil {
 			closeErr = s.conn.Close()
@@ -133,90 +169,10 @@ func (s *StreamSession) closeWithErr(err error) error {
 }
 
 func (s *StreamSession) checkSendable(ctx context.Context) error {
-	select {
-	case <-s.done:
-		return s.sessionErr()
-	default:
+	if s.writeStopped.Load() {
+		return ErrSessionClosed
 	}
-	return ctx.Err()
-}
-
-func (s *StreamSession) waitControlWrite(ctx context.Context, done <-chan error) error {
-	select {
-	case err := <-done:
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-s.done:
-		select {
-		case err := <-done:
-			return err
-		default:
-			return s.sessionErr()
-		}
-	}
-}
-
-func (s *StreamSession) enqueueLatestVideo(ctx context.Context, ch chan VideoPacket, pkt VideoPacket, dropCounter *atomic.Uint64) error {
-	for {
-		select {
-		case <-s.done:
-			return s.sessionErr()
-		case <-ctx.Done():
-			return ctx.Err()
-		case ch <- pkt:
-			return nil
-		default:
-			select {
-			case <-ch:
-				if dropCounter != nil {
-					dropCounter.Add(1)
-				}
-			default:
-			}
-		}
-	}
-}
-
-func (s *StreamSession) recv[T any](ctx context.Context, ch <-chan T) (T, error) {
-	var zero T
-	select {
-	case item := <-ch:
-		return item, nil
-	default:
-	}
-
-	select {
-	case item := <-ch:
-		return item, nil
-	case <-ctx.Done():
-		return zero, ctx.Err()
-	case <-s.done:
-		select {
-		case item := <-ch:
-			return item, nil
-		default:
-			return zero, s.sessionErr()
-		}
-	}
-}
-
-func (s *StreamSession) recordErr(err error) {
-	s.errMu.Lock()
-	if s.err == nil {
-		s.err = err
-	}
-	s.errMu.Unlock()
-}
-
-func (s *StreamSession) sessionErr() error {
-	s.errMu.Lock()
-	err := s.err
-	s.errMu.Unlock()
-	if err != nil {
-		return err
-	}
-	return ErrSessionClosed
+	return checkSessionSendable(ctx, s.done, s.errState.get)
 }
 
 func (s *StreamSession) readerLoop() {
@@ -245,14 +201,18 @@ func (s *StreamSession) dispatchInbound(frame rawFrame) error {
 		case s.ctrlIn <- msg:
 			return nil
 		case <-s.done:
-			return s.sessionErr()
+			return s.errState.get()
 		}
 	case frameTypeVideo:
 		pkt, err := decodeVideoPacket(frame.payload)
 		if err != nil {
 			return err
 		}
-		_ = s.enqueueLatestVideo(context.Background(), s.videoIn, pkt, nil)
+		_ = enqueueLatestVideo(context.Background(), videoEnqueueTarget{
+			ch:    s.videoIn,
+			done:  s.done,
+			errFn: s.errState.get,
+		}, pkt)
 		return nil
 	default:
 		return fmt.Errorf("unknown frame type %d", frame.kind)
@@ -260,6 +220,7 @@ func (s *StreamSession) dispatchInbound(frame rawFrame) error {
 }
 
 func (s *StreamSession) writerLoop() {
+	defer close(s.writerDone)
 	bw := bufio.NewWriter(s.conn)
 	for {
 		if !s.flushPriorityControl(bw) {
@@ -269,6 +230,9 @@ func (s *StreamSession) writerLoop() {
 		select {
 		case <-s.done:
 			return
+		case <-s.writeStop:
+			s.finishWriteShutdown(bw)
+			return
 		case req := <-s.ctrlOut:
 			if !s.writeControlReq(bw, req) {
 				return
@@ -277,6 +241,18 @@ func (s *StreamSession) writerLoop() {
 			if !s.writeVideoPkt(bw, pkt) {
 				return
 			}
+		}
+	}
+}
+
+func (s *StreamSession) finishWriteShutdown(bw *bufio.Writer) {
+	if !s.flushPriorityControl(bw) {
+		return
+	}
+	if wc, ok := s.conn.(writeCloser); ok {
+		s.writeHalfClosed.Store(true)
+		if err := wc.CloseWrite(); err != nil {
+			s.writeCloseErr.record(err)
 		}
 	}
 }

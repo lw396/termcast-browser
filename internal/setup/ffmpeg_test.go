@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -160,4 +161,70 @@ func TestEnsureFFmpegRejectsSHA256Mismatch(t *testing.T) {
 		t.Fatalf("EnsureFFmpeg(bad sha256) error = %v, want ErrChecksumMismatch", err)
 	}
 	assertDirEmpty(t, ffmpegDir)
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestEnsureFFmpegDefaultChecksumsCoverAllFourPlatforms(t *testing.T) {
+	t.Setenv(setup.EnvFFmpegBaseURL, "")
+
+	cases := []struct {
+		goos   string
+		goarch string
+		asset  string
+	}{
+		{goos: "linux", goarch: "amd64", asset: "ffmpeg-linux-x64"},
+		{goos: "linux", goarch: "arm64", asset: "ffmpeg-linux-arm64"},
+		{goos: "darwin", goarch: "amd64", asset: "ffmpeg-osx-x64"},
+		{goos: "darwin", goarch: "arm64", asset: "ffmpeg-osx-arm64"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.goos+"_"+tc.goarch, func(t *testing.T) {
+			client := &http.Client{
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					switch r.URL.String() {
+					case setup.DefaultFFmpegBaseURL + "/checksums.txt",
+						setup.DefaultFFmpegBaseURL + "/" + tc.asset + ".sha256":
+						return &http.Response{
+							StatusCode: http.StatusNotFound,
+							Body:       io.NopCloser(strings.NewReader("not found")),
+							Header:     make(http.Header),
+						}, nil
+					case setup.DefaultFFmpegBaseURL + "/" + tc.asset:
+						body := "placeholder-binary"
+						return &http.Response{
+							StatusCode:    http.StatusOK,
+							ContentLength: int64(len(body)),
+							Body:          io.NopCloser(strings.NewReader(body)),
+							Header:        make(http.Header),
+						}, nil
+					default:
+						return nil, fmt.Errorf("unexpected URL: %s", r.URL.String())
+					}
+				}),
+			}
+
+			ffmpegDir := filepath.Join(t.TempDir(), "ffmpeg")
+			_, err := setup.EnsureFFmpeg(t.Context(), setup.FFmpegOptions{
+				FFmpegDir: ffmpegDir,
+				GOOS:      tc.goos,
+				GOARCH:    tc.goarch,
+				Client:    client,
+				DiscoverOpts: &media.FFmpegDiscoveryOptions{
+					PathEnv:     t.TempDir(),
+					ManagedDirs: []string{ffmpegDir},
+				},
+			})
+			// Pinned checksum must be resolved (not "no SHA256 checksum available") and strictly enforced.
+			if !errors.Is(err, setup.ErrChecksumMismatch) {
+				t.Fatalf("EnsureFFmpeg(%s/%s) error = %v, want ErrChecksumMismatch from pinned checksum", tc.goos, tc.goarch, err)
+			}
+			assertDirEmpty(t, ffmpegDir)
+		})
+	}
 }

@@ -65,27 +65,28 @@ func (s TrackingSSHShim) WaitExited(t *testing.T, timeout time.Duration) {
 	}
 }
 
-func (h *Harness) StartAttachWithSSHBin(
-	t *testing.T,
-	sshBin string,
-	size pty.Winsize,
-	extraArgs ...string,
-) (*PTYProcess, error) {
+type AttachSSHOptions struct {
+	SSHBin    string
+	Size      pty.Winsize
+	ExtraArgs []string
+}
+
+func (h *Harness) StartAttachWithSSHBin(t *testing.T, opts AttachSSHOptions) (*PTYProcess, error) {
 	t.Helper()
 	args := []string{
 		"attach",
-		"--ssh-bin", sshBin,
+		"--ssh-bin", opts.SSHBin,
 		"--remote-bin", h.BinaryPath,
 		"--socket", h.SocketPath,
 	}
-	args = append(args, extraArgs...)
+	args = append(args, opts.ExtraArgs...)
 	args = append(args, "e2e-host")
 
 	return StartPTY(t.Context(), PTYConfig{
 		Command: h.BinaryPath,
 		Args:    args,
 		Env:     h.Env(),
-		Size:    size,
+		Size:    opts.Size,
 	})
 }
 

@@ -205,10 +205,16 @@ func (p *PendingQUICDial) Abort() {
 	_ = p.conn.CloseWithError(quicErrSessionClosed, "aborted")
 }
 
+type QUICUpgradeHooks struct {
+	BeforeCommit func() error
+	Commit       func(*QUICSession) error
+	Abort        func()
+}
+
 func AcceptQUICAuth(
 	ctx context.Context,
 	conn *quic.Conn,
-	validate func(token string) (func(*QUICSession) error, error),
+	validate func(token string) (QUICUpgradeHooks, error),
 ) error {
 	ctrlStream, err := conn.AcceptStream(ctx)
 	if err != nil {
@@ -216,16 +222,18 @@ func AcceptQUICAuth(
 		return err
 	}
 
-	commitFn, err := serverQUICAuth(ctx, ctrlStream, validate)
+	hooks, err := serverQUICAuth(ctx, ctrlStream, validate)
 	if err != nil {
 		_ = conn.CloseWithError(quicErrAuthFailed, err.Error())
 		return err
 	}
 
 	sess := NewQUICSession(conn, ctrlStream)
-	if err := commitFn(sess); err != nil {
-		_ = sess.Close()
-		return err
+	if hooks.Commit != nil {
+		if err := hooks.Commit(sess); err != nil {
+			_ = sess.Close()
+			return err
+		}
 	}
 	return nil
 }
@@ -262,43 +270,51 @@ func clientQUICAuth(ctx context.Context, stream *quic.Stream, token string) erro
 func serverQUICAuth(
 	ctx context.Context,
 	stream *quic.Stream,
-	validate func(token string) (func(*QUICSession) error, error),
-) (func(*QUICSession) error, error) {
+	validate func(token string) (QUICUpgradeHooks, error),
+) (QUICUpgradeHooks, error) {
 	defer watchHandshakeDeadline(ctx, stream)()
 
 	frame, err := readRawFrame(stream)
 	if err != nil {
-		return nil, fmt.Errorf("read quic auth: %w", err)
+		return QUICUpgradeHooks{}, fmt.Errorf("read quic auth: %w", err)
 	}
 	if frame.kind != frameTypeQUICAuth {
-		return nil, fmt.Errorf("unexpected quic auth frame type %d", frame.kind)
+		return QUICUpgradeHooks{}, fmt.Errorf("unexpected quic auth frame type %d", frame.kind)
 	}
 
 	var req quicAuthReq
 	if err := json.Unmarshal(frame.payload, &req); err != nil {
-		return nil, fmt.Errorf("unmarshal quic auth: %w", err)
+		return QUICUpgradeHooks{}, fmt.Errorf("unmarshal quic auth: %w", err)
 	}
 
-	commitFn, err := validate(req.Token)
+	hooks, err := validate(req.Token)
 	if err != nil {
 		_ = writeQUICAuthAck(stream, quicAuthAck{OK: false, Error: err.Error()})
-		return nil, err
+		return QUICUpgradeHooks{}, err
 	}
 	if err := writeQUICAuthAck(stream, quicAuthAck{OK: true}); err != nil {
-		return nil, fmt.Errorf("write quic auth ack: %w", err)
+		return QUICUpgradeHooks{}, fmt.Errorf("write quic auth ack: %w", err)
 	}
 
 	commitFrame, err := readRawFrame(stream)
 	if err != nil {
-		return nil, fmt.Errorf("read quic commit: %w", err)
+		return QUICUpgradeHooks{}, fmt.Errorf("read quic commit: %w", err)
 	}
 	if commitFrame.kind != frameTypeQUICAuthCommit {
-		return nil, fmt.Errorf("unexpected quic commit frame type %d", commitFrame.kind)
+		return QUICUpgradeHooks{}, fmt.Errorf("unexpected quic commit frame type %d", commitFrame.kind)
+	}
+	if hooks.BeforeCommit != nil {
+		if err := hooks.BeforeCommit(); err != nil {
+			return QUICUpgradeHooks{}, err
+		}
 	}
 	if err := writeRawFrame(stream, rawFrame{kind: frameTypeQUICAuthDone}); err != nil {
-		return nil, fmt.Errorf("write quic done: %w", err)
+		if hooks.Abort != nil {
+			hooks.Abort()
+		}
+		return QUICUpgradeHooks{}, fmt.Errorf("write quic done: %w", err)
 	}
-	return commitFn, nil
+	return hooks, nil
 }
 
 func writeQUICAuthAck(stream *quic.Stream, ack quicAuthAck) error {

@@ -5,14 +5,20 @@ import (
 	"errors"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/lw396/termcast-browser/internal/protocol"
 )
 
+const upgradeDrainTimeout = 2 * time.Second
+
 type sessionSlot struct {
-	sess     Session
-	cancel   context.CancelFunc
-	upgraded atomic.Bool
+	sess         Session
+	ctrlCancel   context.CancelFunc
+	videoCancel  context.CancelFunc
+	ctrlDone     chan struct{}
+	inflightCtrl sync.WaitGroup
+	upgraded     atomic.Bool
 }
 
 type SwitchableSession struct {
@@ -22,13 +28,14 @@ type SwitchableSession struct {
 
 	done      chan struct{}
 	closeOnce sync.Once
+	errState  sessionErrState
 
 	mu           sync.Mutex
 	active       *sessionSlot
 	upgrading    bool
+	upgradeDone  chan struct{}
 	deferredErr  error
 	closed       bool
-	closeErr     error
 	upgradeCount int
 }
 
@@ -46,7 +53,7 @@ func NewSwitchableSession(initial Session) *SwitchableSession {
 		done:       make(chan struct{}),
 	}
 	sw.mu.Lock()
-	sw.active = sw.startSlot(initial)
+	sw.active = sw.startSlot(initial, nil)
 	sw.mu.Unlock()
 	return sw
 }
@@ -73,23 +80,52 @@ func (s *SwitchableSession) VideoSendStats() VideoSendStats {
 }
 
 func (s *SwitchableSession) SendVideo(ctx context.Context, pkt VideoPacket) error {
-	return s.sendWithRetry(ctx, func(sess Session) error {
-		return sess.SendVideo(ctx, pkt)
-	})
+	for {
+		slot, err := s.acquireSendSlot(ctx, false)
+		if err != nil {
+			return err
+		}
+		err = slot.sess.SendVideo(ctx, pkt)
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if s.shouldRetrySend(ctx, slot) {
+			continue
+		}
+		return err
+	}
 }
 
 func (s *SwitchableSession) RecvVideo(ctx context.Context) (VideoPacket, error) {
-	return recvFromChan(ctx, s.done, s.videoIn, s.sessionErr)
+	return recvFromChan(ctx, s.done, s.videoIn, s.errState.get)
 }
 
 func (s *SwitchableSession) SendControl(ctx context.Context, msg protocol.ControlMessage) error {
-	return s.sendWithRetry(ctx, func(sess Session) error {
-		return sess.SendControl(ctx, msg)
-	})
+	for {
+		slot, err := s.acquireSendSlot(ctx, true)
+		if err != nil {
+			return err
+		}
+		err = slot.sess.SendControl(ctx, msg)
+		slot.inflightCtrl.Done()
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if s.shouldRetrySend(ctx, slot) {
+			continue
+		}
+		return err
+	}
 }
 
 func (s *SwitchableSession) RecvControl(ctx context.Context) (protocol.ControlMessage, error) {
-	return recvFromChan(ctx, s.done, s.ctrlIn, s.sessionErr)
+	return recvFromChan(ctx, s.done, s.ctrlIn, s.errState.get)
 }
 
 func (s *SwitchableSession) Upgrade(next Session) error {
@@ -105,16 +141,40 @@ func (s *SwitchableSession) Upgrade(next Session) error {
 
 func (s *SwitchableSession) BeginUpgrade() (*PendingUpgrade, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
-		return nil, s.sessionErrLocked()
+		err := s.errState.get()
+		s.mu.Unlock()
+		return nil, err
 	}
 	if s.upgrading {
+		s.mu.Unlock()
 		return nil, errors.New("transport: upgrade already in progress")
 	}
 	s.upgrading = true
+	s.upgradeDone = make(chan struct{})
 	s.deferredErr = nil
-	return &PendingUpgrade{sw: s, slot: s.active}, nil
+	prev := s.active
+	s.mu.Unlock()
+
+	if prev != nil {
+		prev.inflightCtrl.Wait()
+	}
+
+	s.mu.Lock()
+	if s.closed || s.active != prev {
+		s.upgrading = false
+		upgradeDone := s.upgradeDone
+		s.upgradeDone = nil
+		err := s.errState.get()
+		s.mu.Unlock()
+		if upgradeDone != nil {
+			close(upgradeDone)
+		}
+		return nil, err
+	}
+	s.mu.Unlock()
+
+	return &PendingUpgrade{sw: s, slot: prev}, nil
 }
 
 func (p *PendingUpgrade) Commit(next Session) error {
@@ -142,25 +202,63 @@ func (s *SwitchableSession) commitUpgrade(prev *sessionSlot, next Session) error
 	s.mu.Lock()
 	if s.closed || s.active != prev {
 		s.upgrading = false
-		err := s.sessionErrLocked()
+		upgradeDone := s.upgradeDone
+		s.upgradeDone = nil
+		err := s.errState.get()
 		s.mu.Unlock()
+		if upgradeDone != nil {
+			close(upgradeDone)
+		}
 		if next != nil {
 			_ = next.Close()
 		}
 		return err
 	}
 
-	nextSlot := s.startSlot(next)
+	prevDrained := make(chan struct{})
+	nextSlot := s.startSlot(next, prevDrained)
 	prev.upgraded.Store(true)
 	s.active = nextSlot
 	s.upgrading = false
 	s.deferredErr = nil
 	s.upgradeCount++
+	upgradeDone := s.upgradeDone
+	s.upgradeDone = nil
 	s.mu.Unlock()
 
-	prev.cancel()
-	go func() { _ = prev.sess.Close() }()
+	if upgradeDone != nil {
+		close(upgradeDone)
+	}
+	prev.videoCancel()
+	go s.drainAndCloseSlot(prev, prevDrained)
 	return nil
+}
+
+func (s *SwitchableSession) drainAndCloseSlot(prev *sessionSlot, prevDrained chan struct{}) {
+	defer close(prevDrained)
+
+	drainCtx, cancel := context.WithTimeout(context.Background(), upgradeDrainTimeout)
+	defer cancel()
+
+	halfClosed := false
+	if ws, ok := prev.sess.(writeShutdowner); ok {
+		halfClosed, _ = ws.FlushAndCloseWrite(drainCtx)
+	}
+
+	if !halfClosed {
+		_ = prev.sess.Close()
+	}
+
+	select {
+	case <-prev.ctrlDone:
+	case <-s.done:
+	case <-drainCtx.Done():
+	}
+
+	prev.ctrlCancel()
+	if halfClosed {
+		_ = prev.sess.Close()
+	}
 }
 
 func (s *SwitchableSession) abortUpgrade(slot *sessionSlot) {
@@ -170,30 +268,49 @@ func (s *SwitchableSession) abortUpgrade(slot *sessionSlot) {
 		return
 	}
 	s.upgrading = false
+	upgradeDone := s.upgradeDone
+	s.upgradeDone = nil
 	err := s.deferredErr
 	s.deferredErr = nil
 	s.mu.Unlock()
 
+	if upgradeDone != nil {
+		close(upgradeDone)
+	}
 	if err != nil {
 		_ = s.closeWithErr(err)
 	}
 }
 
-func (s *SwitchableSession) startSlot(sess Session) *sessionSlot {
-	pumpCtx, cancel := context.WithCancel(context.Background())
+func (s *SwitchableSession) startSlot(sess Session, waitCtrl <-chan struct{}) *sessionSlot {
+	ctrlCtx, ctrlCancel := context.WithCancel(context.Background())
+	videoCtx, videoCancel := context.WithCancel(context.Background())
 	slot := &sessionSlot{
-		sess:   sess,
-		cancel: cancel,
+		sess:        sess,
+		ctrlCancel:  ctrlCancel,
+		videoCancel: videoCancel,
+		ctrlDone:    make(chan struct{}),
 	}
-	go s.pumpControl(pumpCtx, slot)
-	go s.pumpVideo(pumpCtx, slot)
+	go s.pumpControl(ctrlCtx, slot, waitCtrl)
+	go s.pumpVideo(videoCtx, slot)
 	if notifier, ok := sess.(VideoDropNotifier); ok {
-		go s.pumpDrops(pumpCtx, notifier.VideoDrops())
+		go s.pumpDrops(videoCtx, notifier.VideoDrops())
 	}
 	return slot
 }
 
-func (s *SwitchableSession) pumpControl(ctx context.Context, slot *sessionSlot) {
+func (s *SwitchableSession) pumpControl(ctx context.Context, slot *sessionSlot, waitCtrl <-chan struct{}) {
+	defer close(slot.ctrlDone)
+	if waitCtrl != nil {
+		select {
+		case <-waitCtrl:
+		case <-s.done:
+			return
+		case <-ctx.Done():
+			return
+		}
+	}
+
 	for {
 		msg, err := slot.sess.RecvControl(ctx)
 		if err != nil {
@@ -222,7 +339,11 @@ func (s *SwitchableSession) pumpVideo(ctx context.Context, slot *sessionSlot) {
 			s.handleSlotErr(slot, err)
 			return
 		}
-		s.enqueueLatestVideo(pkt)
+		_ = enqueueLatestVideo(context.Background(), videoEnqueueTarget{
+			ch:    s.videoIn,
+			done:  s.done,
+			errFn: s.errState.get,
+		}, pkt)
 	}
 }
 
@@ -239,22 +360,6 @@ func (s *SwitchableSession) pumpDrops(ctx context.Context, drops <-chan struct{}
 			}
 			select {
 			case s.videoDrops <- struct{}{}:
-			default:
-			}
-		}
-	}
-}
-
-func (s *SwitchableSession) enqueueLatestVideo(pkt VideoPacket) {
-	for {
-		select {
-		case <-s.done:
-			return
-		case s.videoIn <- pkt:
-			return
-		default:
-			select {
-			case <-s.videoIn:
 			default:
 			}
 		}
@@ -282,34 +387,66 @@ func (s *SwitchableSession) handleSlotErr(slot *sessionSlot, err error) {
 	_ = s.closeWithErr(err)
 }
 
-func (s *SwitchableSession) sendWithRetry(ctx context.Context, fn func(Session) error) error {
-	for range 2 {
-		slot, err := s.currentSlot(ctx)
-		if err != nil {
-			return err
+func (s *SwitchableSession) acquireSendSlot(ctx context.Context, trackCtrl bool) (*sessionSlot, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		err = fn(slot.sess)
-		if err == nil {
-			return nil
+		s.mu.Lock()
+		if s.closed || s.active == nil {
+			err := s.errState.get()
+			s.mu.Unlock()
+			return nil, err
 		}
-		if slot.upgraded.Load() {
-			continue
+		if !s.upgrading {
+			slot := s.active
+			if trackCtrl {
+				slot.inflightCtrl.Add(1)
+			}
+			s.mu.Unlock()
+			return slot, nil
 		}
-		return err
+		waitCh := s.upgradeDone
+		s.mu.Unlock()
+
+		select {
+		case <-waitCh:
+		case <-s.done:
+			return nil, s.errState.get()
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
-	return s.sessionErr()
 }
 
-func (s *SwitchableSession) currentSlot(ctx context.Context) (*sessionSlot, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
+func (s *SwitchableSession) shouldRetrySend(ctx context.Context, slot *sessionSlot) bool {
+	if slot.upgraded.Load() {
+		return true
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed || s.active == nil {
-		return nil, s.sessionErrLocked()
+	if s.closed {
+		s.mu.Unlock()
+		return false
 	}
-	return s.active, nil
+	if slot.upgraded.Load() || s.active != slot {
+		s.mu.Unlock()
+		return true
+	}
+	if !s.upgrading {
+		s.mu.Unlock()
+		return false
+	}
+	waitCh := s.upgradeDone
+	s.mu.Unlock()
+
+	select {
+	case <-waitCh:
+		return slot.upgraded.Load()
+	case <-s.done:
+		return false
+	case <-ctx.Done():
+		return false
+	}
 }
 
 func (s *SwitchableSession) closeWithErr(err error) error {
@@ -317,53 +454,22 @@ func (s *SwitchableSession) closeWithErr(err error) error {
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
 		s.closed = true
-		if s.closeErr == nil {
-			s.closeErr = err
-		}
+		s.errState.record(err)
 		active := s.active
+		upgradeDone := s.upgradeDone
+		s.upgradeDone = nil
+		s.upgrading = false
 		s.mu.Unlock()
 
 		close(s.done)
+		if upgradeDone != nil {
+			close(upgradeDone)
+		}
 		if active != nil {
-			active.cancel()
+			active.videoCancel()
+			active.ctrlCancel()
 			closeErr = active.sess.Close()
 		}
 	})
 	return closeErr
-}
-
-func (s *SwitchableSession) sessionErr() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.sessionErrLocked()
-}
-
-func (s *SwitchableSession) sessionErrLocked() error {
-	if s.closeErr != nil {
-		return s.closeErr
-	}
-	return ErrSessionClosed
-}
-
-func recvFromChan[T any](ctx context.Context, done <-chan struct{}, ch <-chan T, errFn func() error) (T, error) {
-	var zero T
-	select {
-	case item := <-ch:
-		return item, nil
-	default:
-	}
-
-	select {
-	case item := <-ch:
-		return item, nil
-	case <-ctx.Done():
-		return zero, ctx.Err()
-	case <-done:
-		select {
-		case item := <-ch:
-			return item, nil
-		default:
-			return zero, errFn()
-		}
-	}
 }

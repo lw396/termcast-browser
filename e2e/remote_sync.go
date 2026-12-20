@@ -76,7 +76,10 @@ func newRemoteReleaseFixture(t *testing.T, opts remoteReleaseOptions) *remoteRel
 		case "/" + opts.tag + "/checksums.txt":
 			_, _ = fmt.Fprintf(w, "%s  %s\n", hexSum, asset)
 		case "/" + opts.tag + "/" + asset:
-			serveReleaseBinary(w, r, payload, opts.chunkDelay)
+			serveHTTPPayload(w, r, httpPayloadOptions{
+				payload:    payload,
+				chunkDelay: opts.chunkDelay,
+			})
 		default:
 			http.NotFound(w, r)
 		}
@@ -86,23 +89,54 @@ func newRemoteReleaseFixture(t *testing.T, opts remoteReleaseOptions) *remoteRel
 	return fix
 }
 
-func serveReleaseBinary(w http.ResponseWriter, r *http.Request, payload []byte, chunkDelay time.Duration) {
-	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(payload)))
-	if chunkDelay <= 0 {
-		_, _ = w.Write(payload)
+type httpPayloadOptions struct {
+	payload      []byte
+	chunkDelay   time.Duration
+	stallOnAsset bool
+	startedCh    chan struct{}
+	releaseCh    chan struct{}
+}
+
+func serveHTTPPayload(w http.ResponseWriter, r *http.Request, opts httpPayloadOptions) {
+	if opts.stallOnAsset {
+		serveStalledPayload(w, r, opts)
 		return
 	}
-	mid := max(len(payload)/2, 1)
-	_, _ = w.Write(payload[:mid])
+	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(opts.payload)))
+	if opts.chunkDelay <= 0 {
+		_, _ = w.Write(opts.payload)
+		return
+	}
+	mid := max(len(opts.payload)/2, 1)
+	_, _ = w.Write(opts.payload[:mid])
 	if f, ok := w.(http.Flusher); ok {
 		f.Flush()
 	}
 	select {
-	case <-time.After(chunkDelay):
+	case <-time.After(opts.chunkDelay):
 	case <-r.Context().Done():
 		return
 	}
-	_, _ = w.Write(payload[mid:])
+	_, _ = w.Write(opts.payload[mid:])
+}
+
+func serveStalledPayload(w http.ResponseWriter, r *http.Request, opts httpPayloadOptions) {
+	w.Header().Set("Content-Length", "1048576")
+	_, _ = w.Write(bytes.Repeat([]byte("x"), 4096))
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush()
+	}
+	if opts.startedCh != nil {
+		select {
+		case <-opts.startedCh:
+		default:
+			close(opts.startedCh)
+		}
+	}
+	select {
+	case <-r.Context().Done():
+	case <-opts.releaseCh:
+	}
 }
 
 type remoteSyncEnv struct {

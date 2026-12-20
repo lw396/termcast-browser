@@ -176,10 +176,12 @@ func newQUICSessionPair(t *testing.T, clientCfg, serverCfg *quic.Config) (*QUICS
 			serverErrCh <- err
 			return
 		}
-		if err := AcceptQUICAuth(ctx, conn, func(string) (func(*QUICSession) error, error) {
-			return func(sess *QUICSession) error {
-				serverSessCh <- sess
-				return nil
+		if err := AcceptQUICAuth(ctx, conn, func(string) (QUICUpgradeHooks, error) {
+			return QUICUpgradeHooks{
+				Commit: func(sess *QUICSession) error {
+					serverSessCh <- sess
+					return nil
+				},
 			}, nil
 		}); err != nil {
 			serverErrCh <- err

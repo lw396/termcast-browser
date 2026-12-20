@@ -34,9 +34,7 @@ type QUICSession struct {
 	loopCancel context.CancelFunc
 	done       chan struct{}
 	closeOnce  sync.Once
-
-	errMu sync.Mutex
-	err   error
+	errState   sessionErrState
 
 	activeVideoMu       sync.Mutex
 	activeVideo         *quic.SendStream
@@ -84,7 +82,7 @@ func (s *QUICSession) SendVideo(ctx context.Context, pkt VideoPacket) error {
 	if len(pkt.Codec) > 255 {
 		return fmt.Errorf("video codec name too long: %d", len(pkt.Codec))
 	}
-	if err := s.checkSendable(ctx); err != nil {
+	if err := checkSessionSendable(ctx, s.done, s.errState.get); err != nil {
 		return err
 	}
 
@@ -99,31 +97,23 @@ func (s *QUICSession) SendVideo(ctx context.Context, pkt VideoPacket) error {
 		s.cancelActiveVideo(false)
 	}
 
-	for {
-		select {
-		case <-s.done:
-			return s.sessionErr()
-		case <-ctx.Done():
-			return ctx.Err()
-		case s.videoOut <- cloned:
-			return nil
-		default:
+	return enqueueLatestVideo(ctx, videoEnqueueTarget{
+		ch:          s.videoOut,
+		done:        s.done,
+		errFn:       s.errState.get,
+		dropCounter: &s.droppedVideoOut,
+		onDrop: func() {
 			s.cancelActiveVideo(cloned.KeyFrame)
-			select {
-			case <-s.videoOut:
-				s.droppedVideoOut.Add(1)
-			default:
-			}
-		}
-	}
+		},
+	}, cloned)
 }
 
 func (s *QUICSession) RecvVideo(ctx context.Context) (VideoPacket, error) {
-	return recvFromChan(ctx, s.done, s.videoIn, s.sessionErr)
+	return recvFromChan(ctx, s.done, s.videoIn, s.errState.get)
 }
 
 func (s *QUICSession) SendControl(ctx context.Context, msg protocol.ControlMessage) error {
-	if err := s.checkSendable(ctx); err != nil {
+	if err := checkSessionSendable(ctx, s.done, s.errState.get); err != nil {
 		return err
 	}
 
@@ -138,17 +128,17 @@ func (s *QUICSession) SendControl(ctx context.Context, msg protocol.ControlMessa
 	}
 	select {
 	case <-s.done:
-		return s.sessionErr()
+		return s.errState.get()
 	case <-ctx.Done():
 		return ctx.Err()
 	case s.ctrlOut <- req:
 	}
 
-	return s.waitControlWrite(ctx, req.done)
+	return waitControlWrite(ctx, s.done, req.done, s.errState.get)
 }
 
 func (s *QUICSession) RecvControl(ctx context.Context) (protocol.ControlMessage, error) {
-	return recvFromChan(ctx, s.done, s.ctrlIn, s.sessionErr)
+	return recvFromChan(ctx, s.done, s.ctrlIn, s.errState.get)
 }
 
 func (s *QUICSession) Close() error {
@@ -158,7 +148,7 @@ func (s *QUICSession) Close() error {
 func (s *QUICSession) closeWithErr(err error) error {
 	var closeErr error
 	s.closeOnce.Do(func() {
-		s.recordErr(normalizeQUICError(err))
+		s.errState.record(normalizeQUICError(err))
 		s.loopCancel()
 		close(s.done)
 		if s.conn != nil {
@@ -176,49 +166,6 @@ func normalizeQUICError(err error) error {
 		return io.EOF
 	}
 	return err
-}
-
-func (s *QUICSession) checkSendable(ctx context.Context) error {
-	select {
-	case <-s.done:
-		return s.sessionErr()
-	default:
-	}
-	return ctx.Err()
-}
-
-func (s *QUICSession) waitControlWrite(ctx context.Context, done <-chan error) error {
-	select {
-	case err := <-done:
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-s.done:
-		select {
-		case err := <-done:
-			return err
-		default:
-			return s.sessionErr()
-		}
-	}
-}
-
-func (s *QUICSession) recordErr(err error) {
-	s.errMu.Lock()
-	if s.err == nil {
-		s.err = err
-	}
-	s.errMu.Unlock()
-}
-
-func (s *QUICSession) sessionErr() error {
-	s.errMu.Lock()
-	err := s.err
-	s.errMu.Unlock()
-	if err != nil {
-		return err
-	}
-	return ErrSessionClosed
 }
 
 func (s *QUICSession) cancelActiveVideo(cancelKeyFrame bool) {
@@ -377,7 +324,11 @@ func (s *QUICSession) readVideoUniStream(stream *quic.ReceiveStream) {
 	if prevSeq > 0 && seq > prevSeq+1 && !pkt.KeyFrame {
 		s.notifyVideoDrop()
 	}
-	s.enqueueLatestVideo(pkt)
+	_ = enqueueLatestVideo(context.Background(), videoEnqueueTarget{
+		ch:    s.videoIn,
+		done:  s.done,
+		errFn: s.errState.get,
+	}, pkt)
 }
 
 func (s *QUICSession) advanceRecvSeq(seq uint64) (uint64, bool) {
@@ -388,22 +339,6 @@ func (s *QUICSession) advanceRecvSeq(seq uint64) (uint64, bool) {
 		}
 		if s.lastRecvSeq.CompareAndSwap(prev, seq) {
 			return prev, true
-		}
-	}
-}
-
-func (s *QUICSession) enqueueLatestVideo(pkt VideoPacket) {
-	for {
-		select {
-		case <-s.done:
-			return
-		case s.videoIn <- pkt:
-			return
-		default:
-			select {
-			case <-s.videoIn:
-			default:
-			}
 		}
 	}
 }

@@ -3,7 +3,7 @@
 A single-binary (`CGO_ENABLED=0`) **Personal Browser** shared by a human user and AI coding agents, rendered and controlled directly inside a local terminal.
 
 - **Local & Remote Modes**: Run `termcast-browser` locally with lossless `raw` frame passthrough (no SSH, no `ffmpeg`), or `termcast-browser attach <ssh-host>` to stream a remote browser over SSH `stdin`/`stdout` (H.264 / VP8) with zero manual port forwarding.
-- **Human + AI Agent Isolation**: A persistent headless Chrome instance (**Personal Browser**) supervised by the **Host Daemon** exposes a thin CDP proxy on `127.0.0.1:9222`. **User Space** and **Agent Space** tabs share real logins and cookies while preventing agents from stealing your focus or closing your personal tabs.
+- **Human + AI Agent Isolation**: The **Personal Browser** supervised by the **Host Daemon** holds persistent logins and cookies and exposes a thin CDP proxy on `127.0.0.1:9222`. **User Space** and **Agent Space** tabs share logins while preventing agents from stealing your focus or closing your personal tabs.
 - **Zero-`sudo` User-Space Onboarding**: Automatically reuses existing Chrome/Chromium/Playwright installations or downloads official Chrome for Testing and verified static `ffmpeg` into `$XDG_DATA_HOME/termcast-browser` with live pre-canvas progress.
 - **Native Terminal Rendering**: 2-row native TUI top bar (tabs, address bar, CJK IME support, OSC 10/11 adaptive theme) + zero-copy Kitty Graphics Protocol (`t=s` POSIX shared memory → `t=f` → `t=d,o=z`) webpage canvas + bidirectional clipboard sync (`Input.insertText` paste + OSC 52 copy).
 - **Self-Contained Multiplexer Plugins**: Built-in `rex` and `herdr` adapters embedded directly in the binary via `//go:embed` with automatic config backups, idempotent marker blocks, `--dry-run`, and `--uninstall`.
@@ -149,9 +149,6 @@ termcast-browser setup --plugin all --dry-run
 
 # Losslessly remove managed config blocks and embedded scripts
 termcast-browser setup --plugin all --uninstall
-
-# List registered adapters and their status
-termcast-browser plugin list
 ```
 
 ### Rex

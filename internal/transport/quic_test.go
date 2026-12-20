@@ -34,21 +34,23 @@ func TestQUICCertificateAndSPKIPinning(t *testing.T) {
 				return
 			}
 			go func() {
-				srvErr <- AcceptQUICAuth(ctx, conn, func(token string) (func(*QUICSession) error, error) {
+				srvErr <- AcceptQUICAuth(ctx, conn, func(token string) (QUICUpgradeHooks, error) {
 					if token != "good-token" {
-						return nil, errors.New("invalid token")
+						return QUICUpgradeHooks{}, errors.New("invalid token")
 					}
-					return func(sess *QUICSession) error {
-						defer sess.Close()
-						for {
-							msg, err := sess.RecvControl(ctx)
-							if err != nil {
-								return nil
+					return QUICUpgradeHooks{
+						Commit: func(sess *QUICSession) error {
+							defer sess.Close()
+							for {
+								msg, err := sess.RecvControl(ctx)
+								if err != nil {
+									return nil
+								}
+								if err := sess.SendControl(ctx, msg); err != nil {
+									return err
+								}
 							}
-							if err := sess.SendControl(ctx, msg); err != nil {
-								return err
-							}
-						}
+						},
 					}, nil
 				})
 			}()
@@ -123,10 +125,12 @@ func TestQUICAuthAbortDoesNotInvokeServerCommit(t *testing.T) {
 			done <- err
 			return
 		}
-		done <- AcceptQUICAuth(ctx, conn, func(token string) (func(*QUICSession) error, error) {
-			return func(*QUICSession) error {
-				committed <- struct{}{}
-				return nil
+		done <- AcceptQUICAuth(ctx, conn, func(token string) (QUICUpgradeHooks, error) {
+			return QUICUpgradeHooks{
+				Commit: func(*QUICSession) error {
+					committed <- struct{}{}
+					return nil
+				},
 			}, nil
 		})
 	}()
