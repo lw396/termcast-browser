@@ -177,6 +177,7 @@ func (c *Client) Run(ctx context.Context) error {
 		topBar:      topBar,
 		parser:      parser,
 		in:          probeRes.Input,
+		out:         out,
 		winSrc:      winSrc,
 		dprOverride: c.cfg.DPR,
 		canvasW:     physW,

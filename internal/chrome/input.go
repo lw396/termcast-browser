@@ -180,7 +180,27 @@ func buildCDPKeyParams(evt protocol.KeyEvent) (map[string]any, error) {
 		params["text"] = evt.Text
 		params["unmodifiedText"] = evt.Text
 	}
+	if cmds := editingCommandsForKey(evt); len(cmds) > 0 {
+		params["commands"] = cmds
+	}
 	return params, nil
+}
+
+func editingCommandsForKey(evt protocol.KeyEvent) []string {
+	if evt.Action != protocol.KeyDown {
+		return nil
+	}
+	if evt.Modifiers != protocol.ModCtrl && evt.Modifiers != protocol.ModMeta {
+		return nil
+	}
+	switch evt.Key {
+	case "c", "C":
+		return []string{"copy"}
+	case "x", "X":
+		return []string{"cut"}
+	default:
+		return nil
+	}
 }
 
 func cdpKeyType(action protocol.KeyAction) (string, error) {

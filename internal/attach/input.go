@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 
 	"github.com/lw396/termcast-browser/internal/protocol"
 	"github.com/lw396/termcast-browser/internal/term"
@@ -210,19 +211,24 @@ func (v *viewerRuntime) handlePaste(ctx context.Context, text string) error {
 		_ = v.topBar.Render()
 		return nil
 	}
-	for _, r := range text {
-		s := string(r)
-		evt := protocol.KeyEvent{Action: protocol.KeyDown, Key: s, Text: s}
-		if err := v.sess.SendControl(ctx, protocol.ControlMessage{Type: protocol.MessageTypeKey, Key: &evt}); err != nil {
-			return err
-		}
-	}
-	return nil
+	return v.sess.SendControl(ctx, protocol.ControlMessage{
+		Type:  protocol.MessageTypePaste,
+		Paste: &protocol.PasteEvent{Text: normalizePasteNewlines(text)},
+	})
+}
+
+func normalizePasteNewlines(text string) string {
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	return strings.ReplaceAll(text, "\r", "\n")
 }
 
 func (v *viewerRuntime) handleControlInput(ctx context.Context, msg protocol.ControlMessage) error {
 	if isPlainCtrlC(msg) {
-		v.showToast(quitHintToastText, true)
+		if v.topBar.Focus() == term.FocusAddressBar {
+			v.showToast(quitHintToastText, true)
+		} else {
+			v.scheduleCtrlCQuitHint()
+		}
 	}
 	if v.topBar.Focus() != term.FocusAddressBar {
 		return v.sess.SendControl(ctx, msg)
