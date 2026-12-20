@@ -10,16 +10,25 @@ type Viewport struct {
 	DeviceScaleFactor float64 `json:"device_scale_factor,omitzero"`
 }
 
+type QUICBootstrap struct {
+	Addrs      []string `json:"addrs,omitempty"`
+	Port       int      `json:"port,omitzero"`
+	SPKISHA256 string   `json:"spki_sha256,omitempty"`
+	Token      string   `json:"token,omitempty"`
+}
+
 type ClientHello struct {
 	Version  int      `json:"version"`
 	Viewport Viewport `json:"viewport,omitzero"`
 	Codecs   []string `json:"codecs,omitempty"`
+	QUIC     bool     `json:"quic,omitzero"`
 }
 
 type ServerHello struct {
-	Version int    `json:"version"`
-	Codec   string `json:"codec,omitempty"`
-	Error   string `json:"error,omitempty"`
+	Version int            `json:"version"`
+	Codec   string         `json:"codec,omitempty"`
+	Error   string         `json:"error,omitempty"`
+	QUIC    *QUICBootstrap `json:"quic,omitzero"`
 }
 
 func (h ClientHello) Marshal() ([]byte, error) {

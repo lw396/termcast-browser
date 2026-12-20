@@ -36,6 +36,11 @@ func serveFlags() []cli.Flag {
 			EnvVars: []string{"TERMCAST_CDP_ADDR"},
 		},
 		&cli.StringFlag{
+			Name:    "quic-addr",
+			Usage:   `UDP host:port for QUIC fast-path (default :9223 with automatic :0 fallback; "off" to disable)`,
+			EnvVars: []string{"TERMCAST_QUIC_ADDR"},
+		},
+		&cli.StringFlag{
 			Name:  "cdp-url",
 			Usage: "Attach to an already running external Chrome CDP endpoint instead of launching one",
 		},
@@ -80,6 +85,7 @@ func runServe(c *cli.Context) error {
 	err := serve.RunDaemon(c.Context, serve.DaemonConfig{
 		SocketPath:     c.String("socket"),
 		CDPProxyAddr:   c.String("cdp-addr"),
+		QUICAddr:       c.String("quic-addr"),
 		ExternalCDPURL: c.String("cdp-url"),
 		UserDataDir:    c.String("user-data-dir"),
 		ChromeBin:      chromeBin,

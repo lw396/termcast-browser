@@ -21,3 +21,7 @@ type Session interface {
 	RecvControl(ctx context.Context) (protocol.ControlMessage, error)
 	Close() error
 }
+
+type VideoDropNotifier interface {
+	VideoDrops() <-chan struct{}
+}
