@@ -70,7 +70,9 @@ func RunDoctor(ctx context.Context, opts DoctorOptions) DoctorReport {
 		checks = append(checks, checkLinuxSharedLibs(ctx, opts, browserPath))
 	}
 
-	checks = append(checks, checkFFmpeg(opts))
+	ffmpegCheck, ffmpegPath := checkFFmpeg(opts)
+	checks = append(checks, ffmpegCheck)
+	checks = append(checks, checkHardwareEncoder(ctx, goos, ffmpegPath))
 	checks = append(checks, checkTerminal(ctx, opts))
 
 	for _, fn := range opts.ExtraChecks {
@@ -211,7 +213,7 @@ func checkLinuxSharedLibs(ctx context.Context, opts DoctorOptions, browserPath s
 	}
 }
 
-func checkFFmpeg(opts DoctorOptions) CheckResult {
+func checkFFmpeg(opts DoctorOptions) (CheckResult, string) {
 	match, err := DiscoverFFmpeg(FFmpegOptions{DiscoverOpts: opts.FFmpegDiscover})
 	if err != nil {
 		return CheckResult{
@@ -219,14 +221,61 @@ func checkFFmpeg(opts DoctorOptions) CheckResult {
 			Status:  StatusWarn,
 			Summary: "not found (optional for local mode; required for remote SSH streaming)",
 			Hint:    "Run `termcast-browser setup --ffmpeg` to install static ffmpeg into user space",
-		}
+		}, ""
 	}
 	return CheckResult{
 		Name:    "FFmpeg",
 		Status:  StatusOK,
 		Summary: match.Path,
 		Detail:  fmt.Sprintf("source=%s", match.Source),
+	}, match.Path
+}
+
+func checkHardwareEncoder(ctx context.Context, goos, ffmpegPath string) CheckResult {
+	if ffmpegPath == "" {
+		return CheckResult{
+			Name:    "Hardware Encoder",
+			Status:  StatusInfo,
+			Summary: "skipped (ffmpeg not found)",
+		}
 	}
+
+	probe := media.ProbeHardwareEncoder(ctx, media.HWProbeOptions{
+		FFmpegBin: ffmpegPath,
+		Codec:     media.CodecH264,
+		GOOS:      goos,
+		ProbeAll:  true,
+	})
+	detail := formatHWCandidateSummary(goos, probe.Candidates)
+	if probe.Selected != "" {
+		return CheckResult{
+			Name:    "Hardware Encoder",
+			Status:  StatusOK,
+			Summary: fmt.Sprintf("%s available (verified 1-frame encode)", probe.Selected),
+			Detail:  detail,
+		}
+	}
+	return CheckResult{
+		Name:    "Hardware Encoder",
+		Status:  StatusInfo,
+		Summary: fmt.Sprintf("none available (software fallback: %s)", probe.SoftwareEncoder()),
+		Detail:  detail,
+	}
+}
+
+func formatHWCandidateSummary(goos string, candidates []media.HWProbeCandidate) string {
+	if len(candidates) == 0 {
+		return fmt.Sprintf("no hardware encoder candidates for %s", goos)
+	}
+	parts := make([]string, 0, len(candidates))
+	for _, c := range candidates {
+		state := "unavailable"
+		if c.Available {
+			state = "ok"
+		}
+		parts = append(parts, fmt.Sprintf("%s=%s", c.Encoder, state))
+	}
+	return "candidates: " + strings.Join(parts, ", ")
 }
 
 func checkTerminal(ctx context.Context, opts DoctorOptions) CheckResult {

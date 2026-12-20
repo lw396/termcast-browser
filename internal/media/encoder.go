@@ -4,12 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"os/exec"
-	"strconv"
 	"strings"
 	"sync"
 )
@@ -35,6 +35,7 @@ type EncoderConfig struct {
 	FPS         int
 	BitrateKbps int
 	FFmpegBin   string
+	HWAccel     HWAccelMode
 }
 
 type Encoder interface {
@@ -100,11 +101,15 @@ type FFmpegEncoder struct {
 	cfg           EncoderConfig
 	spec          codecSpec
 	bin           string
+	videoEncoder  string
+	vaapiDevice   string
+	usingHW       bool
 	width         int
 	height        int
 	proc          *ffmpegProc
 	streamHeader  []byte
 	forceKeyFrame bool
+	bitrateDirty  bool
 	closed        bool
 }
 
@@ -114,6 +119,11 @@ func NewFFmpegEncoder(cfg EncoderConfig) (*FFmpegEncoder, error) {
 	if err != nil {
 		return nil, err
 	}
+	hwMode, err := ParseHWAccelMode(string(cfg.HWAccel))
+	if err != nil {
+		return nil, err
+	}
+	cfg.HWAccel = hwMode
 	cfg.FPS = cmp.Or(cfg.FPS, defaultEncodeFPS)
 	cfg.BitrateKbps = cmp.Or(cfg.BitrateKbps, defaultBitrateKbps)
 
@@ -122,18 +132,42 @@ func NewFFmpegEncoder(cfg EncoderConfig) (*FFmpegEncoder, error) {
 		return nil, err
 	}
 
+	videoEnc := softwareEncoderForCodec(cfg.Codec)
+	var vaapiDev string
+	usingHW := false
+	if hwMode == HWAccelAuto && cfg.Codec == CodecH264 {
+		probe := ProbeHardwareEncoder(context.Background(), HWProbeOptions{
+			FFmpegBin: bin,
+			Codec:     cfg.Codec,
+		})
+		if probe.Selected != "" {
+			videoEnc = probe.Selected
+			vaapiDev = probe.VAAPIDevice
+			usingHW = true
+		}
+	}
+
 	enc := &FFmpegEncoder{
-		cfg:  cfg,
-		spec: spec,
-		bin:  bin,
+		cfg:          cfg,
+		spec:         spec,
+		bin:          bin,
+		videoEncoder: videoEnc,
+		vaapiDevice:  vaapiDev,
+		usingHW:      usingHW,
 	}
 	if cfg.Width > 0 && cfg.Height > 0 {
 		w, h := normalizeEvenDims(cfg.Width, cfg.Height)
-		if err := enc.startLocked(w, h); err != nil {
+		if err := enc.startWithFallbackLocked(w, h); err != nil {
 			return nil, err
 		}
 	}
 	return enc, nil
+}
+
+func (e *FFmpegEncoder) ActiveEncoder() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.videoEncoder
 }
 
 func (e *FFmpegEncoder) Encode(frame *Frame) (*EncodedPacket, error) {
@@ -149,24 +183,22 @@ func (e *FFmpegEncoder) Encode(frame *Frame) (*EncodedPacket, error) {
 	}
 
 	wantW, wantH := normalizeEvenDims(frame.Width, frame.Height)
-	if e.proc == nil || e.width != wantW || e.height != wantH || e.forceKeyFrame {
-		if err := e.startLocked(wantW, wantH); err != nil {
+	if e.proc == nil || e.width != wantW || e.height != wantH || e.forceKeyFrame || e.bitrateDirty {
+		if err := e.startWithFallbackLocked(wantW, wantH); err != nil {
 			return nil, err
 		}
 		e.forceKeyFrame = false
+		e.bitrateDirty = false
 	}
 
 	rawRGBA, err := packEvenRGBA(frame, e.width, e.height)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := e.proc.stdin.Write(rawRGBA); err != nil {
-		return nil, e.proc.wrapError("write raw frame", err)
-	}
 
-	coded, err := e.readEncodedFrameLocked()
+	coded, err := e.encodeRawFrameLocked(rawRGBA, wantW, wantH)
 	if err != nil {
-		return nil, e.proc.wrapError("read encoded packet", err)
+		return nil, err
 	}
 	return &EncodedPacket{
 		Codec:     e.cfg.Codec,
@@ -176,10 +208,68 @@ func (e *FFmpegEncoder) Encode(frame *Frame) (*EncodedPacket, error) {
 	}, nil
 }
 
+func (e *FFmpegEncoder) encodeRawFrameLocked(rawRGBA []byte, width, height int) (codedFrame, error) {
+	coded, err := e.writeAndReadFrameLocked(rawRGBA)
+	if err == nil || !e.usingHW {
+		return coded, err
+	}
+	// Runtime hardware encoder failure: silently fall back to software without breaking the stream.
+	e.switchToSoftwareLocked()
+	if startErr := e.startLocked(width, height); startErr != nil {
+		return codedFrame{}, startErr
+	}
+	e.forceKeyFrame = false
+	return e.writeAndReadFrameLocked(rawRGBA)
+}
+
+func (e *FFmpegEncoder) writeAndReadFrameLocked(rawRGBA []byte) (codedFrame, error) {
+	if _, err := e.proc.stdin.Write(rawRGBA); err != nil {
+		return codedFrame{}, e.proc.wrapError("write raw frame", err)
+	}
+	coded, err := e.readEncodedFrameLocked()
+	if err != nil {
+		return codedFrame{}, e.proc.wrapError("read encoded packet", err)
+	}
+	return coded, nil
+}
+
+func (e *FFmpegEncoder) startWithFallbackLocked(width, height int) error {
+	err := e.startLocked(width, height)
+	if err == nil || !e.usingHW {
+		return err
+	}
+	e.switchToSoftwareLocked()
+	return e.startLocked(width, height)
+}
+
+func (e *FFmpegEncoder) switchToSoftwareLocked() {
+	e.usingHW = false
+	e.videoEncoder = softwareEncoderForCodec(e.cfg.Codec)
+	e.vaapiDevice = ""
+}
+
 func (e *FFmpegEncoder) RequestKeyFrame() {
 	e.mu.Lock()
 	e.forceKeyFrame = true
 	e.mu.Unlock()
+}
+
+func (e *FFmpegEncoder) SetBitrate(kbps int) {
+	if kbps <= 0 {
+		return
+	}
+	e.mu.Lock()
+	if e.cfg.BitrateKbps != kbps {
+		e.cfg.BitrateKbps = kbps
+		e.bitrateDirty = true
+	}
+	e.mu.Unlock()
+}
+
+func (e *FFmpegEncoder) BitrateKbps() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.cfg.BitrateKbps
 }
 
 func (e *FFmpegEncoder) Close() error {
@@ -244,43 +334,16 @@ func (e *FFmpegEncoder) readEncodedFrameLocked() (codedFrame, error) {
 }
 
 func (e *FFmpegEncoder) buildEncoderArgs(width, height int) []string {
-	cfg := e.cfg
-	args := []string{
-		"-hide_banner",
-		"-loglevel", "error",
-		"-f", "rawvideo",
-		"-pix_fmt", "rgba",
-		"-s", fmt.Sprintf("%dx%d", width, height),
-		"-r", strconv.Itoa(cfg.FPS),
-		"-i", "pipe:0",
-	}
-
-	bitrate := fmt.Sprintf("%dk", cfg.BitrateKbps)
-	if cfg.Codec == CodecH264 {
-		args = append(args,
-			"-c:v", "libx264",
-			"-preset", "ultrafast",
-			"-tune", "zerolatency",
-			"-pix_fmt", "yuv420p",
-			"-b:v", bitrate,
-			"-maxrate", bitrate,
-			"-bufsize", bitrate,
-			"-bf", "0",
-			"-g", strconv.Itoa(cfg.FPS),
-		)
-	} else {
-		args = append(args,
-			"-c:v", "libvpx",
-			"-deadline", "realtime",
-			"-cpu-used", "8",
-			"-lag-in-frames", "0",
-			"-error-resilient", "1",
-			"-pix_fmt", "yuv420p",
-			"-b:v", bitrate,
-			"-g", strconv.Itoa(cfg.FPS),
-		)
-	}
-	return append(args, "-flush_packets", "1", "-f", e.spec.container, "pipe:1")
+	return buildVideoEncoderArgs(videoArgsSpec{
+		codec:       e.cfg.Codec,
+		encoder:     e.videoEncoder,
+		vaapiDevice: e.vaapiDevice,
+		width:       width,
+		height:      height,
+		fps:         e.cfg.FPS,
+		bitrateKbps: e.cfg.BitrateKbps,
+		container:   e.spec.container,
+	})
 }
 
 func startFFmpegProc(role, bin string, args []string) (*ffmpegProc, error) {

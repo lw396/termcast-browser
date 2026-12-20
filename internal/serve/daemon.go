@@ -41,6 +41,7 @@ type DaemonConfig struct {
 	UserDataDir    string
 	ChromeBin      string
 	FFmpegBin      string
+	HWAccel        media.HWAccelMode
 	InitialURL     string
 	InitialWidth   int
 	InitialHeight  int
@@ -94,6 +95,11 @@ func NewDaemon(cfg DaemonConfig) (*Daemon, error) {
 	if !media.IsSupportedCodec(cfg.Codec) {
 		return nil, fmt.Errorf("serve: unsupported codec %q", cfg.Codec)
 	}
+	hwaccel, err := media.ParseHWAccelMode(string(cfg.HWAccel))
+	if err != nil {
+		return nil, fmt.Errorf("serve: %w", err)
+	}
+	cfg.HWAccel = hwaccel
 
 	d := &Daemon{
 		cfg: cfg,

@@ -385,3 +385,52 @@ type splitRWC struct {
 	io.Writer
 	io.Closer
 }
+
+func TestStreamSessionVideoSendStatsTracksBacklogAndDrops(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	clientR, serverW := io.Pipe()
+	serverR, clientW := io.Pipe()
+	gate := newGatedWriter(serverW)
+
+	serverSess := NewStreamSession(&splitRWC{
+		Reader: serverR,
+		Writer: gate,
+		Closer: multiCloser{serverR, serverW},
+	})
+	clientSess := NewStreamSession(&splitRWC{
+		Reader: clientR,
+		Writer: clientW,
+		Closer: multiCloser{clientR, clientW},
+	})
+	defer serverSess.Close()
+	defer clientSess.Close()
+
+	gate.Block()
+	if err := serverSess.SendVideo(ctx, makeSeqPacket(1)); err != nil {
+		t.Fatalf("SendVideo(1) error = %v", err)
+	}
+	gate.WaitBlocked(ctx)
+
+	// Overflow videoOut queue while writer is blocked.
+	for seq := 2; seq <= 12; seq++ {
+		if err := serverSess.SendVideo(ctx, makeSeqPacket(seq)); err != nil {
+			t.Fatalf("SendVideo(%d) error = %v", seq, err)
+		}
+	}
+
+	var provider VideoSendStatsProvider = serverSess
+	stats := provider.VideoSendStats()
+	if stats.QueueCapacity != defaultVideoQueueSize {
+		t.Fatalf("QueueCapacity = %d, want %d", stats.QueueCapacity, defaultVideoQueueSize)
+	}
+	if stats.QueuedFrames == 0 {
+		t.Fatalf("QueuedFrames = 0 while blocked, want > 0")
+	}
+	if stats.DroppedFrames == 0 {
+		t.Fatalf("DroppedFrames = 0 after overflow, want > 0")
+	}
+
+	gate.Release()
+}

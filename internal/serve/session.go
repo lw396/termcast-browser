@@ -93,10 +93,12 @@ func (d *Daemon) newSessionEncoder(vs *ViewingSession, client *chrome.Client) (m
 		width, height = focused.Width, focused.Height
 	}
 	return media.NewEncoder(media.EncoderConfig{
-		Codec:     d.negotiatedCodec(vs),
-		Width:     width,
-		Height:    height,
-		FFmpegBin: d.cfg.FFmpegBin,
+		Codec:       d.negotiatedCodec(vs),
+		Width:       width,
+		Height:      height,
+		BitrateKbps: media.ViewportBaseBitrateKbps(width, height),
+		FFmpegBin:   d.cfg.FFmpegBin,
+		HWAccel:     d.cfg.HWAccel,
 	})
 }
 
@@ -141,6 +143,7 @@ func (d *Daemon) streamSession(ctx context.Context, stream sessionStream) error 
 			enc:              stream.enc,
 			keyFrameRequests: stream.keyFrameRequests,
 			pliRequests:      pliCh,
+			bitrateCtrl:      newSessionBitrateController(stream.enc, stream.client),
 		})
 		videoErrCh <- err
 		if err != nil {
@@ -176,11 +179,75 @@ type framePump struct {
 	enc              media.Encoder
 	keyFrameRequests <-chan struct{}
 	pliRequests      <-chan struct{}
+	bitrateCtrl      *media.BitrateController
+}
+
+func newSessionBitrateController(enc media.Encoder, client *chrome.Client) *media.BitrateController {
+	if _, ok := enc.(media.BitrateSetter); !ok {
+		return nil
+	}
+	var w, h int
+	if focused, ok := client.FocusedPage(); ok {
+		w, h = focused.Width, focused.Height
+	}
+	return media.NewBitrateController(media.BitrateConfig{}, w, h)
+}
+
+type bitrateFeedback struct {
+	ctrl        *media.BitrateController
+	setter      media.BitrateSetter
+	stats       transport.VideoSendStatsProvider
+	prevDropped uint64
+}
+
+func newBitrateFeedback(p framePump) *bitrateFeedback {
+	if p.bitrateCtrl == nil {
+		return nil
+	}
+	setter, ok := p.enc.(media.BitrateSetter)
+	if !ok {
+		return nil
+	}
+	fb := &bitrateFeedback{
+		ctrl:   p.bitrateCtrl,
+		setter: setter,
+	}
+	if stats, ok := p.sess.(transport.VideoSendStatsProvider); ok {
+		fb.stats = stats
+		fb.prevDropped = stats.VideoSendStats().DroppedFrames
+	}
+	return fb
+}
+
+func (f *bitrateFeedback) observe(frame chrome.CapturedFrame, sendDur time.Duration) {
+	if f == nil {
+		return
+	}
+	obs := media.SendObservation{
+		Width:        frame.Width,
+		Height:       frame.Height,
+		SendDuration: sendDur,
+	}
+	if f.stats != nil {
+		st := f.stats.VideoSendStats()
+		obs.QueuedFrames = st.QueuedFrames
+		obs.QueueCapacity = st.QueueCapacity
+		if st.DroppedFrames >= f.prevDropped {
+			obs.DroppedFrames = st.DroppedFrames - f.prevDropped
+		} else {
+			obs.DroppedFrames = st.DroppedFrames
+		}
+		f.prevDropped = st.DroppedFrames
+	}
+	if target, changed := f.ctrl.Observe(obs); changed {
+		f.setter.SetBitrate(target)
+	}
 }
 
 func pumpCapturedFrames(ctx context.Context, p framePump) error {
 	var lastFrame *chrome.CapturedFrame
 	var lastPLI time.Time
+	feedback := newBitrateFeedback(p)
 
 	for {
 		select {
@@ -204,9 +271,11 @@ func pumpCapturedFrames(ctx context.Context, p framePump) error {
 			}
 			frameCopy := captured
 			lastFrame = &frameCopy
-			if err := encodeAndSendFrame(ctx, p.sess, p.enc, captured); err != nil {
+			sendDur, err := encodeAndSendFrame(ctx, p.sess, p.enc, captured)
+			if err != nil {
 				return err
 			}
+			feedback.observe(captured, sendDur)
 		}
 	}
 }
@@ -218,10 +287,11 @@ func forceAndReencodeKeyFrame(ctx context.Context, sess transport.Session, enc m
 	if lastFrame == nil {
 		return nil
 	}
-	return encodeAndSendFrame(ctx, sess, enc, *lastFrame)
+	_, err := encodeAndSendFrame(ctx, sess, enc, *lastFrame)
+	return err
 }
 
-func encodeAndSendFrame(ctx context.Context, sess transport.Session, enc media.Encoder, captured chrome.CapturedFrame) error {
+func encodeAndSendFrame(ctx context.Context, sess transport.Session, enc media.Encoder, captured chrome.CapturedFrame) (time.Duration, error) {
 	pkt, err := enc.Encode(&media.Frame{
 		Width:     captured.Width,
 		Height:    captured.Height,
@@ -231,14 +301,16 @@ func encodeAndSendFrame(ctx context.Context, sess transport.Session, enc media.E
 		Timestamp: captured.Timestamp,
 	})
 	if err != nil {
-		return err
+		return 0, err
 	}
-	return sess.SendVideo(ctx, transport.VideoPacket{
+	sendStart := time.Now()
+	err = sess.SendVideo(ctx, transport.VideoPacket{
 		Codec:     string(pkt.Codec),
 		Data:      pkt.Data,
 		Timestamp: pkt.Timestamp,
 		KeyFrame:  pkt.KeyFrame,
 	})
+	return time.Since(sendStart), err
 }
 
 func (d *Daemon) pumpControlMessages(ctx context.Context, sess transport.Session, client *chrome.Client, pliCh chan<- struct{}) error {

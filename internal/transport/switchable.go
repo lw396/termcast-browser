@@ -55,6 +55,19 @@ func (s *SwitchableSession) VideoDrops() <-chan struct{} {
 	return s.videoDrops
 }
 
+func (s *SwitchableSession) VideoSendStats() VideoSendStats {
+	s.mu.Lock()
+	active := s.active
+	s.mu.Unlock()
+	if active == nil {
+		return VideoSendStats{}
+	}
+	if provider, ok := active.sess.(VideoSendStatsProvider); ok {
+		return provider.VideoSendStats()
+	}
+	return VideoSendStats{}
+}
+
 func (s *SwitchableSession) SendVideo(ctx context.Context, pkt VideoPacket) error {
 	return s.sendWithRetry(ctx, func(sess Session) error {
 		return sess.SendVideo(ctx, pkt)

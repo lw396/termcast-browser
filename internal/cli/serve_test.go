@@ -23,3 +23,20 @@ func TestServeFlagsIncludeQUICAddrAndEnv(t *testing.T) {
 	}
 	t.Fatal("serveFlags() missing --quic-addr flag")
 }
+
+func TestServeFlagsIncludeHWAccelAndEnv(t *testing.T) {
+	for _, flag := range serveFlags() {
+		sf, ok := flag.(*cli.StringFlag)
+		if !ok || sf.Name != "hwaccel" {
+			continue
+		}
+		if sf.Value != "auto" {
+			t.Fatalf("hwaccel default Value = %q, want auto", sf.Value)
+		}
+		if !slices.Contains(sf.EnvVars, "TERMCAST_HWACCEL") {
+			t.Fatalf("hwaccel EnvVars = %v, want TERMCAST_HWACCEL", sf.EnvVars)
+		}
+		return
+	}
+	t.Fatal("serveFlags() missing --hwaccel flag")
+}

@@ -20,7 +20,7 @@ func TestCLIDoctorOutputsDependencyStatus(t *testing.T) {
 		t.Fatalf("doctor error = %v (stderr=%s)", err, stderr.String())
 	}
 	out := stdout.String()
-	for _, want := range []string{"Browser:", "FFmpeg:", "Terminal:"} {
+	for _, want := range []string{"Browser:", "FFmpeg:", "Hardware Encoder:", "Terminal:"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("doctor stdout missing %q:\n%s", want, out)
 		}
