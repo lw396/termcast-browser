@@ -16,6 +16,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/lw396/termcast-browser/internal/chrome"
+	"github.com/lw396/termcast-browser/internal/protocol"
 )
 
 type fakeCDPMessage struct {
@@ -116,17 +117,34 @@ func (f *fakeCDPServer) respond(ctx context.Context, conn *websocket.Conn, req f
 
 func (f *fakeCDPServer) sendScreencastFrame(t *testing.T, ctx context.Context, seq int64, c color.RGBA) {
 	t.Helper()
-	pngData := encodeSolidPNG(t, image.Pt(16, 16), c)
+	f.sendSizedScreencastFrame(t, ctx, fakeScreencastSpec{
+		seq:       seq,
+		imgSize:   image.Pt(16, 16),
+		metaSize:  image.Pt(16, 16),
+		fillColor: c,
+	})
+}
+
+type fakeScreencastSpec struct {
+	seq       int64
+	imgSize   image.Point
+	metaSize  image.Point
+	fillColor color.RGBA
+}
+
+func (f *fakeCDPServer) sendSizedScreencastFrame(t *testing.T, ctx context.Context, spec fakeScreencastSpec) {
+	t.Helper()
+	pngData := encodeSolidPNG(t, spec.imgSize, spec.fillColor)
 	evt := fakeCDPMessage{
 		Method:    "Page.screencastFrame",
 		SessionID: "session-1",
 		Params: map[string]any{
 			"data":      base64.StdEncoding.EncodeToString(pngData),
-			"sessionId": seq,
+			"sessionId": spec.seq,
 			"metadata": map[string]any{
-				"deviceWidth":  16,
-				"deviceHeight": 16,
-				"timestamp":    float64(seq),
+				"deviceWidth":  spec.metaSize.X,
+				"deviceHeight": spec.metaSize.Y,
+				"timestamp":    float64(spec.seq),
 			},
 		},
 	}
@@ -341,5 +359,243 @@ func waitForChannelColor(t *testing.T, frames <-chan chrome.CapturedFrame, match
 		case <-deadline:
 			t.Fatal("timed out waiting for expected color on capture stream")
 		}
+	}
+}
+
+func TestScreencastDropsStaleMismatchedFrameAndFallsBack(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	fake := newFakeCDPServer(t, color.RGBA{R: 20, G: 210, B: 60, A: 255})
+	fake.screenshotPNG = encodeSolidPNG(t, image.Pt(64, 48), color.RGBA{R: 20, G: 210, B: 60, A: 255})
+
+	client := chrome.NewClient(fake.srv.URL)
+	t.Cleanup(func() { _ = client.Close() })
+	if err := client.Connect(ctx); err != nil {
+		t.Fatalf("Connect() error = %v", err)
+	}
+	if err := client.SetViewport(ctx, protocol.ResizeEvent{Width: 64, Height: 48, DeviceScaleFactor: 1}); err != nil {
+		t.Fatalf("SetViewport() error = %v", err)
+	}
+
+	frames, err := client.StartCaptureWithOptions(ctx, chrome.CaptureOptions{
+		Format:             "png",
+		FirstFrameFallback: 60 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("StartCaptureWithOptions() error = %v", err)
+	}
+	<-fake.startCh
+
+	fake.sendSizedScreencastFrame(t, ctx, fakeScreencastSpec{
+		seq:       1,
+		imgSize:   image.Pt(32, 24),
+		metaSize:  image.Pt(32, 24),
+		fillColor: color.RGBA{R: 220, G: 20, B: 20, A: 255},
+	})
+	select {
+	case ack := <-fake.ackCh:
+		if ack != 1 {
+			t.Fatalf("ack = %d, want 1", ack)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for ack on stale screencast frame")
+	}
+
+	select {
+	case frame := <-frames:
+		if frame.Width != 64 || frame.Height != 48 {
+			t.Fatalf("first published frame = %dx%d, want 64x48 fallback", frame.Width, frame.Height)
+		}
+		got := sampleCenterColor(frame)
+		if got.R != 20 || got.G != 210 || got.B != 60 {
+			t.Fatalf("fallback color = (%d,%d,%d), want green (20,210,60)", got.R, got.G, got.B)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for fallback frame after stale screencast")
+	}
+}
+
+func TestCaptureLargeViewportUncroppedAcrossAttachPreemptAndTabSwitchRealChromium(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real Chrome large-viewport capture test in short mode")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		if r.URL.Path == "/green" {
+			_, _ = w.Write([]byte(`<!doctype html><html><body style="margin:0;background:rgb(0,255,0)"></body></html>`))
+			return
+		}
+		_, _ = w.Write([]byte(`<!doctype html><html><body style="margin:0;background:white">
+			<div style="width:200px;height:100px;margin:100px auto;background:rgb(255,0,0)"></div>
+			<div style="position:fixed;right:0;bottom:0;width:50px;height:50px;background:rgb(0,0,255)"></div>
+		</body></html>`))
+	}))
+	defer srv.Close()
+
+	proc := chrome.NewProcess(chrome.ProcessConfig{
+		CDPAddr:     "127.0.0.1:0",
+		UserDataDir: t.TempDir(),
+		InitialURL:  srv.URL + "/page",
+	})
+	if err := proc.Start(ctx); err != nil {
+		t.Fatalf("Process.Start() error = %v", err)
+	}
+	t.Cleanup(func() { _ = proc.Close() })
+
+	wantVP := protocol.ResizeEvent{Width: 2200, Height: 1200, DeviceScaleFactor: 1}
+	tab1 := verifyAttachAndTabSwitchViewport(t, ctx, attachViewportCheck{
+		wsURL:    proc.BrowserWSURL(),
+		greenURL: srv.URL + "/green",
+		vp:       wantVP,
+	})
+	runReconnectViewportCheck(t, ctx, reconnectViewportCheck{wsURL: proc.BrowserWSURL(), target: tab1, vp: wantVP})
+}
+
+type attachViewportCheck struct {
+	wsURL    string
+	greenURL string
+	vp       protocol.ResizeEvent
+}
+
+func verifyAttachAndTabSwitchViewport(t *testing.T, ctx context.Context, cfg attachViewportCheck) string {
+	t.Helper()
+	client := chrome.NewClient(cfg.wsURL)
+	if err := client.Connect(ctx); err != nil {
+		t.Fatalf("Connect() error = %v", err)
+	}
+	defer client.Close()
+
+	if err := client.SetViewport(ctx, cfg.vp); err != nil {
+		t.Fatalf("SetViewport() error = %v", err)
+	}
+	tab1 := client.FocusedPageID()
+	frames, err := client.StartCapture(ctx)
+	if err != nil {
+		t.Fatalf("StartCapture() error = %v", err)
+	}
+
+	assertUncroppedLargeFrame(t, "initial attach", largeFrameExpect{frame: nextCapturedFrame(t, frames), vp: cfg.vp})
+	if _, err := client.NewTab(ctx, cfg.greenURL); err != nil {
+		t.Fatalf("NewTab() error = %v", err)
+	}
+	waitForGreenLargeFrame(t, frames, cfg.vp)
+
+	if err := client.SelectPage(ctx, tab1); err != nil {
+		t.Fatalf("SelectPage(tab1) error = %v", err)
+	}
+	assertEveryFrameMatchesViewportUntilRedBlue(t, frames, cfg.vp)
+	return tab1
+}
+
+func waitForGreenLargeFrame(t *testing.T, frames <-chan chrome.CapturedFrame, vp protocol.ResizeEvent) {
+	t.Helper()
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case f, ok := <-frames:
+			if !ok {
+				t.Fatal("frames closed waiting for green tab")
+			}
+			if f.Width != vp.Width || f.Height != vp.Height {
+				t.Fatalf("NewTab frame = %dx%d, want %dx%d", f.Width, f.Height, vp.Width, vp.Height)
+			}
+			c := sampleCenterColor(f)
+			if c.G > 180 && c.R < 70 && c.B < 70 {
+				return
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for green NewTab frame")
+		}
+	}
+}
+
+func assertEveryFrameMatchesViewportUntilRedBlue(t *testing.T, frames <-chan chrome.CapturedFrame, vp protocol.ResizeEvent) {
+	t.Helper()
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case f, ok := <-frames:
+			if !ok {
+				t.Fatal("frames closed waiting for tab1 after SelectPage")
+			}
+			if f.Width != vp.Width || f.Height != vp.Height {
+				t.Fatalf("tab switch frame = %dx%d, want %dx%d", f.Width, f.Height, vp.Width, vp.Height)
+			}
+			c := sampleCenterColor(f)
+			if c.G > 180 && c.R < 70 && c.B < 70 {
+				continue
+			}
+			assertUncroppedLargeFrame(t, "tab switch back to tab1", largeFrameExpect{frame: f, vp: vp})
+			return
+		case <-deadline:
+			t.Fatal("timed out waiting for uncropped tab1 frame after SelectPage")
+		}
+	}
+}
+
+type reconnectViewportCheck struct {
+	wsURL  string
+	target string
+	vp     protocol.ResizeEvent
+}
+
+type largeFrameExpect struct {
+	frame chrome.CapturedFrame
+	vp    protocol.ResizeEvent
+}
+
+func runReconnectViewportCheck(t *testing.T, ctx context.Context, cfg reconnectViewportCheck) {
+	t.Helper()
+	client := chrome.NewClient(cfg.wsURL)
+	client.SetPreferredInitialFocus(cfg.target)
+	if err := client.Connect(ctx); err != nil {
+		t.Fatalf("reconnect Connect() error = %v", err)
+	}
+	defer client.Close()
+
+	if err := client.SetViewport(ctx, cfg.vp); err != nil {
+		t.Fatalf("reconnect SetViewport() error = %v", err)
+	}
+	frames, err := client.StartCapture(ctx)
+	if err != nil {
+		t.Fatalf("reconnect StartCapture() error = %v", err)
+	}
+	assertUncroppedLargeFrame(t, "immediate reconnect", largeFrameExpect{frame: nextCapturedFrame(t, frames), vp: cfg.vp})
+}
+
+func nextCapturedFrame(t *testing.T, frames <-chan chrome.CapturedFrame) chrome.CapturedFrame {
+	t.Helper()
+	select {
+	case frame, ok := <-frames:
+		if !ok {
+			t.Fatal("frames channel closed before receiving frame")
+		}
+		return frame
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for captured frame")
+		return chrome.CapturedFrame{}
+	}
+}
+
+func assertUncroppedLargeFrame(t *testing.T, stage string, want largeFrameExpect) {
+	t.Helper()
+	f, vp := want.frame, want.vp
+	if f.Width != vp.Width || f.Height != vp.Height {
+		t.Fatalf("%s: frame dims = %dx%d, want %dx%d", stage, f.Width, f.Height, vp.Width, vp.Height)
+	}
+	centerOff := (150*f.Width + (f.Width / 2)) * 4
+	if f.Data[centerOff] < 180 || f.Data[centerOff+1] > 70 || f.Data[centerOff+2] > 70 {
+		t.Fatalf("%s: center box pixel = (%d,%d,%d), want red (page may be cropped/shifted)",
+			stage, f.Data[centerOff], f.Data[centerOff+1], f.Data[centerOff+2])
+	}
+	brOff := ((f.Height-10)*f.Width + (f.Width - 10)) * 4
+	if f.Data[brOff+2] < 180 || f.Data[brOff] > 70 || f.Data[brOff+1] > 70 {
+		t.Fatalf("%s: bottom-right pixel = (%d,%d,%d), want blue (viewport cropped)",
+			stage, f.Data[brOff], f.Data[brOff+1], f.Data[brOff+2])
 	}
 }

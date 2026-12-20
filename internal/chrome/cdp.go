@@ -108,6 +108,7 @@ type Client struct {
 	preferredInitialFocus string
 	stateWatchers         map[int64]chan protocol.WorkspaceState
 	focusWatchers         map[int64]chan string
+	viewportWatchers      map[int64]chan struct{}
 
 	done      chan struct{}
 	readDone  chan struct{}
@@ -120,8 +121,9 @@ func NewClient(cdpAddr string) *Client {
 		pending:       make(map[int64]chan cdpResponse),
 		pages:         make(map[string]*managedPage),
 		sessionToPage: make(map[string]string),
-		stateWatchers: make(map[int64]chan protocol.WorkspaceState),
-		focusWatchers: make(map[int64]chan string),
+		stateWatchers:    make(map[int64]chan protocol.WorkspaceState),
+		focusWatchers:    make(map[int64]chan string),
+		viewportWatchers: make(map[int64]chan struct{}),
 		done:          make(chan struct{}),
 	}
 }
@@ -284,15 +286,15 @@ func (c *Client) NewTab(ctx context.Context, targetURL string) (string, error) {
 	c.sessionID = sessionID
 	c.mu.Unlock()
 
+	_, _ = c.call(ctx, cdpRequest{
+		Method: "Target.activateTarget",
+		Params: map[string]any{"targetId": targetID},
+	})
 	if vp.Width > 0 && vp.Height > 0 {
 		if err := c.applyViewportToSession(ctx, sessionID, vp); err == nil {
 			c.setPageMetrics(targetID, vp.Width, vp.Height)
 		}
 	}
-	_, _ = c.call(ctx, cdpRequest{
-		Method: "Target.activateTarget",
-		Params: map[string]any{"targetId": targetID},
-	})
 	if targetURL != "about:blank" {
 		if _, err := c.call(ctx, cdpRequest{
 			Method:    "Page.navigate",
@@ -339,7 +341,16 @@ func (c *Client) snapshotForSelect(pageID string) (selectPageSnapshot, error) {
 func (c *Client) resolveSelectedMetrics(ctx context.Context, sessionID string, snap selectPageSnapshot) pageMetrics {
 	next := pageMetrics{width: snap.curW, height: snap.curH}
 	if snap.kind == protocol.WorkspaceUser {
-		if snap.vp.Width > 0 && snap.vp.Height > 0 && (snap.curW != snap.vp.Width || snap.curH != snap.vp.Height) {
+		if snap.vp.Width > 0 && snap.vp.Height > 0 {
+			// Re-activating a tab in --headless=new resets RenderWidgetHostView to the
+			// browser window size; clearing first prevents EmulationHandler from
+			// short-circuiting an identical override.
+			if snap.sessionID != "" {
+				_, _ = c.call(ctx, cdpRequest{
+					Method:    "Emulation.clearDeviceMetricsOverride",
+					SessionID: sessionID,
+				})
+			}
 			if err := c.applyViewportToSession(ctx, sessionID, snap.vp); err == nil {
 				return pageMetrics{width: snap.vp.Width, height: snap.vp.Height}
 			}
@@ -384,13 +395,13 @@ func (c *Client) SelectPage(ctx context.Context, pageID string) error {
 		}
 	}
 
-	metrics := c.resolveSelectedMetrics(ctx, sessionID, snap)
 	if _, err := c.call(ctx, cdpRequest{
 		Method: "Target.activateTarget",
 		Params: map[string]any{"targetId": pageID},
 	}); err != nil {
 		return fmt.Errorf("chrome: activate target %s: %w", pageID, err)
 	}
+	metrics := c.resolveSelectedMetrics(ctx, sessionID, snap)
 
 	c.commitSelectedPage(pageID, sessionID, metrics)
 	c.notifyFocus(sessionID)
@@ -513,6 +524,48 @@ func (c *Client) watchFocus() (<-chan string, func()) {
 	}
 }
 
+func (c *Client) watchViewport() (<-chan struct{}, func()) {
+	id := c.nextID.Add(1)
+	ch := make(chan struct{}, 1)
+
+	c.mu.Lock()
+	c.viewportWatchers[id] = ch
+	c.mu.Unlock()
+
+	return ch, func() {
+		c.mu.Lock()
+		delete(c.viewportWatchers, id)
+		c.mu.Unlock()
+	}
+}
+
+func (c *Client) notifyViewport() {
+	c.mu.Lock()
+	watchers := make([]chan struct{}, 0, len(c.viewportWatchers))
+	for _, ch := range c.viewportWatchers {
+		watchers = append(watchers, ch)
+	}
+	c.mu.Unlock()
+
+	for _, ch := range watchers {
+		publishLatest(ch, struct{}{})
+	}
+}
+
+func (c *Client) expectedUserViewport(sessionID string) (int, int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.lastViewport.Width <= 0 || c.lastViewport.Height <= 0 {
+		return 0, 0
+	}
+	pageID := c.sessionToPage[sessionID]
+	page := c.pages[pageID]
+	if page == nil || page.kind != protocol.WorkspaceUser {
+		return 0, 0
+	}
+	return c.lastViewport.Width, c.lastViewport.Height
+}
+
 func (c *Client) recordViewport(evt protocol.ResizeEvent) {
 	c.mu.Lock()
 	c.lastViewport = evt
@@ -521,6 +574,7 @@ func (c *Client) recordViewport(evt protocol.ResizeEvent) {
 		page.height = evt.Height
 	}
 	c.mu.Unlock()
+	c.notifyViewport()
 }
 
 func (c *Client) stepHistory(ctx context.Context, delta int) error {

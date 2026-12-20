@@ -14,7 +14,6 @@ import (
 	_ "image/png"
 	"math"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -23,6 +22,7 @@ const (
 	defaultScreencastQuality = 85
 	defaultEveryNthFrame     = 1
 	defaultFallbackDelay     = 150 * time.Millisecond
+	viewportMatchTolerancePx = 2
 )
 
 type CapturedFrame struct {
@@ -42,9 +42,22 @@ type CaptureOptions struct {
 	FirstFrameFallback time.Duration
 }
 
+type frameDims struct {
+	width  int
+	height int
+}
+
 type rawScreencastFrame struct {
+	sessionID  string
+	gen        uint64
 	dataBase64 string
+	meta       frameDims
 	timestamp  time.Duration
+}
+
+type captureSignals struct {
+	focus    <-chan string
+	viewport <-chan struct{}
 }
 
 type latestFrameBox struct {
@@ -83,13 +96,20 @@ func (b *latestFrameBox) take() (rawScreencastFrame, bool) {
 }
 
 type captureRunner struct {
-	client   *Client
-	mu       sync.Mutex
-	session  string
-	opts     CaptureOptions
-	box      *latestFrameBox
-	out      chan CapturedFrame
-	received atomic.Bool
+	client      *Client
+	mu          sync.Mutex
+	session     string
+	gen         uint64
+	receivedGen uint64
+	opts        CaptureOptions
+	box         *latestFrameBox
+	out         chan CapturedFrame
+}
+
+func (r *captureRunner) currentSession() (string, uint64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.session, r.gen
 }
 
 func (r *captureRunner) currentSessionID() string {
@@ -98,12 +118,48 @@ func (r *captureRunner) currentSessionID() string {
 	return r.session
 }
 
-func (r *captureRunner) swapSessionID(next string) string {
+func (r *captureRunner) swapSession(next string) (string, uint64) {
 	r.mu.Lock()
 	prev := r.session
 	r.session = next
+	r.gen++
+	gen := r.gen
 	r.mu.Unlock()
-	return prev
+	return prev, gen
+}
+
+func (r *captureRunner) bumpGeneration() uint64 {
+	r.mu.Lock()
+	r.gen++
+	gen := r.gen
+	r.mu.Unlock()
+	return gen
+}
+
+func (r *captureRunner) markReceived(sessionID string, gen uint64) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.session != sessionID || r.gen != gen {
+		return false
+	}
+	r.receivedGen = gen
+	return true
+}
+
+func (r *captureRunner) markFallbackReceived(sessionID string, gen uint64) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.session != sessionID || r.gen != gen || r.receivedGen == gen {
+		return false
+	}
+	r.receivedGen = gen
+	return true
+}
+
+func (r *captureRunner) isCurrentReceived() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.receivedGen == r.gen
 }
 
 func (c *Client) StartCapture(ctx context.Context) (<-chan CapturedFrame, error) {
@@ -119,6 +175,7 @@ func (c *Client) StartCaptureWithOptions(ctx context.Context, opts CaptureOption
 	runner := &captureRunner{
 		client:  c,
 		session: sessionID,
+		gen:     1,
 		opts:    normalizeCaptureOptions(opts),
 		box:     newLatestFrameBox(),
 		out:     make(chan CapturedFrame, 1),
@@ -126,7 +183,9 @@ func (c *Client) StartCaptureWithOptions(ctx context.Context, opts CaptureOption
 
 	unsub := c.subscribe("Page.screencastFrame", runner.handleEvent)
 	focusCh, unsubFocus := c.watchFocus()
+	viewportCh, unsubViewport := c.watchViewport()
 	if err := c.startScreencastCommand(ctx, sessionID, runner.opts); err != nil {
+		unsubViewport()
 		unsubFocus()
 		unsub()
 		return nil, err
@@ -135,7 +194,12 @@ func (c *Client) StartCaptureWithOptions(ctx context.Context, opts CaptureOption
 	captureCtx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
 	wg.Go(func() { runner.decodeLoop(captureCtx) })
-	wg.Go(func() { runner.focusAndFallbackLoop(captureCtx, focusCh) })
+	wg.Go(func() {
+		runner.focusAndFallbackLoop(captureCtx, captureSignals{
+			focus:    focusCh,
+			viewport: viewportCh,
+		})
+	})
 
 	go func() {
 		select {
@@ -143,6 +207,7 @@ func (c *Client) StartCaptureWithOptions(ctx context.Context, opts CaptureOption
 		case <-c.done:
 		}
 		cancel()
+		unsubViewport()
 		unsubFocus()
 		unsub()
 		c.stopScreencastBestEffort(runner.currentSessionID())
@@ -154,7 +219,7 @@ func (c *Client) StartCaptureWithOptions(ctx context.Context, opts CaptureOption
 }
 
 func (r *captureRunner) handleEvent(evt cdpEvent) {
-	curSession := r.currentSessionID()
+	curSession, curGen := r.currentSession()
 	if evt.sessionID != curSession {
 		return
 	}
@@ -181,16 +246,21 @@ func (r *captureRunner) handleEvent(evt cdpEvent) {
 	})
 	cancel()
 
-	if w, h := int(math.Round(payload.Metadata.DeviceWidth)), int(math.Round(payload.Metadata.DeviceHeight)); w > 0 && h > 0 {
-		r.client.updateSessionMetrics(curSession, w, h)
+	meta := frameDims{
+		width:  int(math.Round(payload.Metadata.DeviceWidth)),
+		height: int(math.Round(payload.Metadata.DeviceHeight)),
 	}
-
-	r.received.Store(true)
 	ts := time.Duration(payload.Metadata.Timestamp * float64(time.Second))
 	if ts <= 0 {
 		ts = time.Duration(time.Now().UnixNano())
 	}
-	r.box.put(rawScreencastFrame{dataBase64: payload.Data, timestamp: ts})
+	r.box.put(rawScreencastFrame{
+		sessionID:  curSession,
+		gen:        curGen,
+		dataBase64: payload.Data,
+		meta:       meta,
+		timestamp:  ts,
+	})
 }
 
 func (r *captureRunner) decodeLoop(ctx context.Context) {
@@ -205,16 +275,72 @@ func (r *captureRunner) decodeLoop(ctx context.Context) {
 			if !ok {
 				continue
 			}
-			frame, err := decodeBase64Frame(raw.dataBase64, raw.timestamp)
-			if err != nil {
+			curSession, curGen := r.currentSession()
+			if raw.sessionID != curSession || raw.gen != curGen {
 				continue
+			}
+			frame, err := decodeBase64Frame(raw.dataBase64, raw.timestamp)
+			if err != nil || r.isStaleFrame(raw, frame) {
+				continue
+			}
+			if !r.markReceived(raw.sessionID, raw.gen) {
+				continue
+			}
+			if raw.meta.width > 0 && raw.meta.height > 0 {
+				r.client.updateSessionMetrics(raw.sessionID, raw.meta.width, raw.meta.height)
 			}
 			publishLatestFrame(r.out, frame)
 		}
 	}
 }
 
-func (r *captureRunner) focusAndFallbackLoop(ctx context.Context, focusCh <-chan string) {
+func (r *captureRunner) isStaleFrame(raw rawScreencastFrame, frame CapturedFrame) bool {
+	got := frameDims{width: frame.Width, height: frame.Height}
+	if expW, expH := r.client.expectedUserViewport(raw.sessionID); expW > 0 && expH > 0 {
+		exp := frameDims{width: expW, height: expH}
+		if raw.meta.width > 0 && raw.meta.height > 0 && !dimsNear(raw.meta, exp) {
+			return true
+		}
+		if r.opts.MaxWidth == 0 && r.opts.MaxHeight == 0 && !dimsNear(got, exp) {
+			return true
+		}
+	}
+	if raw.meta.width <= 0 || raw.meta.height <= 0 {
+		return false
+	}
+	return !dimsNear(got, expectedScreencastDims(raw.meta, r.opts))
+}
+
+func expectedScreencastDims(meta frameDims, opts CaptureOptions) frameDims {
+	if opts.MaxWidth <= 0 && opts.MaxHeight <= 0 {
+		return meta
+	}
+	scale := 1.0
+	if opts.MaxWidth > 0 && meta.width > opts.MaxWidth {
+		scale = min(scale, float64(opts.MaxWidth)/float64(meta.width))
+	}
+	if opts.MaxHeight > 0 && meta.height > opts.MaxHeight {
+		scale = min(scale, float64(opts.MaxHeight)/float64(meta.height))
+	}
+	return frameDims{
+		width:  max(1, int(math.Round(float64(meta.width)*scale))),
+		height: max(1, int(math.Round(float64(meta.height)*scale))),
+	}
+}
+
+func dimsNear(got, want frameDims) bool {
+	dw := got.width - want.width
+	if dw < 0 {
+		dw = -dw
+	}
+	dh := got.height - want.height
+	if dh < 0 {
+		dh = -dh
+	}
+	return dw <= viewportMatchTolerancePx && dh <= viewportMatchTolerancePx
+}
+
+func (r *captureRunner) focusAndFallbackLoop(ctx context.Context, sig captureSignals) {
 	timer := time.NewTimer(r.opts.FirstFrameFallback)
 	defer timer.Stop()
 
@@ -224,22 +350,24 @@ func (r *captureRunner) focusAndFallbackLoop(ctx context.Context, focusCh <-chan
 			return
 		case <-r.client.done:
 			return
-		case nextSession := <-focusCh:
+		case nextSession := <-sig.focus:
 			if nextSession == "" || nextSession == r.currentSessionID() {
 				continue
 			}
-			prevSession := r.swapSessionID(nextSession)
+			prevSession, _ := r.swapSession(nextSession)
 			r.client.stopScreencastBestEffort(prevSession)
-			r.received.Store(false)
 			_ = r.client.startScreencastCommand(ctx, nextSession, r.opts)
 			timer.Reset(r.opts.FirstFrameFallback)
+		case <-sig.viewport:
+			r.bumpGeneration()
+			timer.Reset(r.opts.FirstFrameFallback)
 		case <-timer.C:
-			if r.received.Load() {
+			if r.isCurrentReceived() {
 				continue
 			}
-			sessionID := r.currentSessionID()
+			sessionID, gen := r.currentSession()
 			frame, err := r.client.captureScreenshotForSession(ctx, sessionID)
-			if err != nil || r.received.Load() || sessionID != r.currentSessionID() {
+			if err != nil || !r.markFallbackReceived(sessionID, gen) {
 				continue
 			}
 			publishLatestFrame(r.out, frame)
