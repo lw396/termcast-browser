@@ -38,6 +38,7 @@ func runWithIO(ctx context.Context, args []string, streams appIO) error {
 			attachCommand(),
 			setupCommand(),
 			doctorCommand(),
+			pluginCommand(),
 		},
 	}
 	return app.RunContext(ctx, args)
