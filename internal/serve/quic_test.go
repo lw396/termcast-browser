@@ -397,8 +397,55 @@ func assertSessionDrainsToClose(t *testing.T, ctx context.Context, sess transpor
 	readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	for {
-		if _, err := sess.RecvControl(readCtx); err != nil {
+		msg, err := sess.RecvControl(readCtx)
+		if err != nil {
 			return
 		}
+		if msg.Type == protocol.MessageTypeSessionPreempted {
+			t.Fatal("unexpected session_preempted on non-preempted session")
+		}
 	}
+}
+
+func TestDaemonPreemptionOverQUICSendsSessionPreempted(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	sockPath := filepath.Join(t.TempDir(), "quic-preempt.sock")
+	startQUICTestDaemon(t, ctx, DaemonConfig{
+		SocketPath: sockPath,
+		QUICAddr:   "127.0.0.1:0",
+		OnSession:  echoControlSession,
+	})
+
+	conn1, hello1 := dialQUICCapable(t, ctx, sockPath, true)
+	defer conn1.Close()
+	sshSess1 := transport.NewStreamSession(conn1)
+	defer sshSess1.Close()
+
+	pending, err := transport.DialQUIC(ctx, transport.QUICDialConfig{
+		Addr:       hello1.QUIC.Addrs[0],
+		SPKISHA256: hello1.QUIC.SPKISHA256,
+		Token:      hello1.QUIC.Token,
+	})
+	if err != nil {
+		t.Fatalf("DialQUIC() error = %v", err)
+	}
+	quicSess1, err := pending.Commit(ctx)
+	if err != nil {
+		t.Fatalf("Commit() error = %v", err)
+	}
+	defer quicSess1.Close()
+
+	assertSessionClosed(t, ctx, sshSess1)
+	assertResizeEcho(t, ctx, quicSess1, protocol.ResizeEvent{Width: 800, Height: 600})
+
+	// Second viewer preempts the QUIC-upgraded first viewer.
+	conn2, _ := dialQUICCapable(t, ctx, sockPath, false)
+	defer conn2.Close()
+	sess2 := transport.NewStreamSession(conn2)
+	defer sess2.Close()
+
+	assertSessionPreempted(t, ctx, quicSess1)
+	assertResizeEcho(t, ctx, sess2, protocol.ResizeEvent{Width: 1024, Height: 768})
 }

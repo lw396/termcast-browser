@@ -70,7 +70,7 @@ func TestDaemonSessionPreemptionAndSurvivalAfterDisconnect(t *testing.T) {
 
 	sess2, _ := dialAndHandshake(t, ctx, sockPath)
 	assertFocusedPage(t, ctx, sess2, "session-2")
-	assertSessionClosed(t, ctx, sess1)
+	assertSessionPreempted(t, ctx, sess1)
 	_ = sess1.Close()
 
 	if err := sess2.Close(); err != nil {
@@ -450,9 +450,64 @@ func assertSessionClosed(t *testing.T, ctx context.Context, sess transport.Sessi
 	t.Helper()
 	readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	if _, err := sess.RecvControl(readCtx); err == nil {
-		t.Fatal("RecvControl() succeeded on preempted session, want error")
+	msg, err := sess.RecvControl(readCtx)
+	if err == nil {
+		t.Fatalf("RecvControl() = %+v on closed session, want error", msg)
 	}
+}
+
+func assertSessionPreempted(t *testing.T, ctx context.Context, sess transport.Session) {
+	t.Helper()
+	readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	msg, err := sess.RecvControl(readCtx)
+	if err != nil {
+		t.Fatalf("RecvControl() on preempted session error = %v, want %q", err, protocol.MessageTypeSessionPreempted)
+	}
+	if msg.Type != protocol.MessageTypeSessionPreempted {
+		t.Fatalf("RecvControl() on preempted session = %q, want %q", msg.Type, protocol.MessageTypeSessionPreempted)
+	}
+	if msg2, err := sess.RecvControl(readCtx); err == nil {
+		t.Fatalf("expected session close after session_preempted, got %+v", msg2)
+	}
+}
+
+func TestDaemonShutdownDoesNotSendSessionPreempted(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	sockPath := filepath.Join(t.TempDir(), "shutdown.sock")
+	daemon, err := NewDaemon(DaemonConfig{
+		SocketPath: sockPath,
+		OnSession: func(sessCtx context.Context, vs *ViewingSession) error {
+			if err := vs.Session.SendControl(sessCtx, protocol.ControlMessage{
+				Type:           protocol.MessageTypeWorkspaceState,
+				WorkspaceState: &protocol.WorkspaceState{FocusedPageID: "p1"},
+			}); err != nil {
+				return err
+			}
+			<-sessCtx.Done()
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewDaemon() error = %v", err)
+	}
+
+	dCtx, dCancel := context.WithCancel(ctx)
+	dDone := make(chan error, 1)
+	go func() { dDone <- daemon.Run(dCtx) }()
+	waitReady(t, daemon.Ready(), dDone)
+
+	sess, _ := dialAndHandshake(t, ctx, sockPath)
+	defer sess.Close()
+	assertFocusedPage(t, ctx, sess, "p1")
+
+	dCancel()
+	if err := <-dDone; err != nil {
+		t.Fatalf("daemon.Run() shutdown error = %v", err)
+	}
+	assertSessionClosed(t, ctx, sess)
 }
 
 func assertResizeEcho(t *testing.T, ctx context.Context, sess transport.Session, want protocol.ResizeEvent) {

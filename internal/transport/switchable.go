@@ -55,6 +55,10 @@ func (s *SwitchableSession) VideoDrops() <-chan struct{} {
 	return s.videoDrops
 }
 
+func (s *SwitchableSession) Done() <-chan struct{} {
+	return s.done
+}
+
 func (s *SwitchableSession) SendVideo(ctx context.Context, pkt VideoPacket) error {
 	return s.sendWithRetry(ctx, func(sess Session) error {
 		return sess.SendVideo(ctx, pkt)
@@ -182,6 +186,11 @@ func (s *SwitchableSession) pumpControl(ctx context.Context, slot *sessionSlot) 
 		if err != nil {
 			s.handleSlotErr(slot, err)
 			return
+		}
+		select {
+		case s.ctrlIn <- msg:
+			continue
+		default:
 		}
 		select {
 		case s.ctrlIn <- msg:

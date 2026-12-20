@@ -26,27 +26,32 @@ const (
 )
 
 type viewerRuntime struct {
-	sess          transport.Session
-	dec           media.Decoder
-	renderer      *term.Renderer
-	topBar        *term.TopBar
-	parser        *term.InputParser
-	in            io.Reader
-	out           io.Writer
-	winSrc        WinSizeSource
-	dprOverride   float64
-	quicUpgrade   func(context.Context)
-	exitRequested atomic.Bool
+	sess            transport.Session
+	dec             media.Decoder
+	renderer        *term.Renderer
+	topBar          *term.TopBar
+	parser          *term.InputParser
+	inputChunks     <-chan inputChunk
+	resizeCh        <-chan term.WinSize
+	out             io.Writer
+	dprOverride     float64
+	quicUpgrade     func(context.Context)
+	sessCancel      context.CancelFunc
+	reconnect       reconnectFunc
+	reconnectPolicy ReconnectPolicy
+	exitRequested   atomic.Bool
+	preempted       atomic.Bool
 
-	stateMu     sync.Mutex
-	canvasW     int
-	canvasH     int
-	viewport    protocol.Viewport
-	lastZoom    float64
-	workspace   protocol.WorkspaceState
-	focusedPage protocol.PageSummary
-	lastFrame   *media.Frame
-	renderMu    sync.Mutex
+	stateMu              sync.Mutex
+	canvasW              int
+	canvasH              int
+	viewport             protocol.Viewport
+	lastZoom             float64
+	workspace            protocol.WorkspaceState
+	focusedPage          protocol.PageSummary
+	pendingRestorePageID string
+	lastFrame            *media.Frame
+	renderMu             sync.Mutex
 
 	pliMu   sync.Mutex
 	lastPLI time.Time
@@ -59,33 +64,37 @@ type viewerRuntime struct {
 	toastStopped   bool
 }
 
+func (v *viewerRuntime) closeDecoder() {
+	if v.dec != nil {
+		_ = v.dec.Close()
+		v.dec = nil
+	}
+}
+
 func (v *viewerRuntime) workspaceSnapshot() protocol.WorkspaceState {
 	v.stateMu.Lock()
 	defer v.stateMu.Unlock()
 	return v.workspace
 }
 
-func (v *viewerRuntime) run(ctx context.Context) error {
+func (v *viewerRuntime) runSession(ctx context.Context) (sessionEndKind, error) {
 	loopCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	defer v.stopToast()
-
-	_ = v.topBar.Render()
 
 	videoErrCh := make(chan error, 1)
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		err := v.renderVideoStream(loopCtx)
 		videoErrCh <- err
-		if err != nil {
+		if err != nil && !errors.Is(err, errTransportClosed) {
 			cancel()
 		}
 	})
 
-	if v.winSrc != nil {
+	if v.resizeCh != nil {
 		wg.Go(func() { v.watchResize(loopCtx) })
 	}
-	if v.in != nil {
+	if v.inputChunks != nil {
 		wg.Go(func() { v.pumpInput(loopCtx, cancel) })
 	}
 	if v.quicUpgrade != nil {
@@ -100,16 +109,19 @@ func (v *viewerRuntime) run(ctx context.Context) error {
 	_ = v.sess.Close()
 	wg.Wait()
 
-	if v.exitRequested.Load() {
-		return nil
+	if v.exitRequested.Load() || ctx.Err() != nil {
+		return sessionEndExit, nil
 	}
-	if videoErr := <-videoErrCh; videoErr != nil && !isExpectedClose(ctx, videoErr) {
-		return videoErr
+	if v.preempted.Load() {
+		return sessionEndPreempted, nil
 	}
-	if isExpectedClose(ctx, ctrlErr) {
-		return nil
+	if videoErr := <-videoErrCh; videoErr != nil && !errors.Is(videoErr, errTransportClosed) && !isExpectedClose(ctx, videoErr) {
+		return sessionEndFatal, videoErr
 	}
-	return ctrlErr
+	if ctrlErr == nil {
+		return sessionEndExit, nil
+	}
+	return sessionEndDisconnected, nil
 }
 
 func (v *viewerRuntime) pumpControlFromServer(ctx context.Context) error {
@@ -119,9 +131,13 @@ func (v *viewerRuntime) pumpControlFromServer(ctx context.Context) error {
 			return err
 		}
 		switch msg.Type {
+		case protocol.MessageTypeSessionPreempted:
+			v.preempted.Store(true)
+			return nil
 		case protocol.MessageTypeWorkspaceState:
 			if msg.WorkspaceState != nil {
 				v.applyWorkspaceState(*msg.WorkspaceState)
+				v.maybeRestoreFocusedPage(ctx, *msg.WorkspaceState)
 			}
 		case protocol.MessageTypeClipboard:
 			if msg.Clipboard != nil && msg.Clipboard.Text != "" {
@@ -217,35 +233,39 @@ func (v *viewerRuntime) currentTransformLocked(srcW, srcH int) term.CanvasTransf
 }
 
 func (v *viewerRuntime) watchResize(ctx context.Context) {
-	ch, err := v.winSrc.Watch(ctx)
-	if err != nil {
-		return
-	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case ws, ok := <-ch:
+		case ws, ok := <-v.resizeCh:
 			if !ok {
+				v.resizeCh = nil
 				return
 			}
-			v.topBar.SetWidth(ws.Cols)
-			v.parser.SetWinSize(ws)
-			cols, rows := ws.CanvasCells(term.TopBarRows)
-			v.renderer.SetCanvasCells(cols, rows)
-			_ = v.topBar.Render()
-			physW, physH := ws.CanvasPhysicalSize(term.TopBarRows)
-			vp := ws.CanvasViewportWithDPR(term.TopBarRows, v.dprOverride)
+			vp := v.applyWinSize(ws)
 			if vp.Width <= 0 || vp.Height <= 0 {
 				continue
 			}
-			v.handleCanvasResize(physW, physH, vp)
 			_ = v.sess.SendControl(ctx, protocol.ControlMessage{
 				Type:   protocol.MessageTypeResize,
 				Resize: &vp,
 			})
 		}
 	}
+}
+
+func (v *viewerRuntime) applyWinSize(ws term.WinSize) protocol.Viewport {
+	v.topBar.SetWidth(ws.Cols)
+	v.parser.SetWinSize(ws)
+	cols, rows := ws.CanvasCells(term.TopBarRows)
+	v.renderer.SetCanvasCells(cols, rows)
+	_ = v.topBar.Render()
+	physW, physH := ws.CanvasPhysicalSize(term.TopBarRows)
+	vp := ws.CanvasViewportWithDPR(term.TopBarRows, v.dprOverride)
+	if vp.Width > 0 && vp.Height > 0 {
+		v.handleCanvasResize(physW, physH, vp)
+	}
+	return vp
 }
 
 func (v *viewerRuntime) handleCanvasResize(physW, physH int, vp protocol.Viewport) {
@@ -381,7 +401,7 @@ func (v *viewerRuntime) renderVideoStream(ctx context.Context) error {
 	for {
 		pkt, err := v.sess.RecvVideo(ctx)
 		if err != nil {
-			return err
+			return errTransportClosed
 		}
 		frame, err := v.dec.Decode(&media.EncodedPacket{
 			Codec:     media.Codec(pkt.Codec),

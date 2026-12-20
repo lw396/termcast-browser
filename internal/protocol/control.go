@@ -18,8 +18,9 @@ const (
 	MessageTypeWorkspaceState  MessageType = "workspace_state"
 	MessageTypePaste           MessageType = "paste"
 	MessageTypeClipboard       MessageType = "clipboard"
-	MessageTypeZoom            MessageType = "zoom"
-	MessageTypeRequestKeyFrame MessageType = "request_keyframe"
+	MessageTypeZoom             MessageType = "zoom"
+	MessageTypeRequestKeyFrame  MessageType = "request_keyframe"
+	MessageTypeSessionPreempted MessageType = "session_preempted"
 )
 
 type Modifiers uint8

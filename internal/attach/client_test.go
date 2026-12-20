@@ -862,8 +862,15 @@ func assertClientPreempted(t *testing.T, ctx context.Context, client *attach.Cli
 	t.Helper()
 	readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	if _, err := client.Session().RecvControl(readCtx); err == nil {
-		t.Fatal("RecvControl() succeeded on preempted client, want error")
+	msg, err := client.Session().RecvControl(readCtx)
+	if err != nil {
+		t.Fatalf("RecvControl() on preempted client error = %v, want %q", err, protocol.MessageTypeSessionPreempted)
+	}
+	if msg.Type != protocol.MessageTypeSessionPreempted {
+		t.Fatalf("RecvControl() on preempted client = %q, want %q", msg.Type, protocol.MessageTypeSessionPreempted)
+	}
+	if msg2, err := client.Session().RecvControl(readCtx); err == nil {
+		t.Fatalf("expected session close after session_preempted, got %+v", msg2)
 	}
 }
 

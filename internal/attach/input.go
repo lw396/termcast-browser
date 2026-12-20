@@ -12,22 +12,20 @@ import (
 )
 
 func (v *viewerRuntime) pumpInput(ctx context.Context, cancel context.CancelFunc) {
-	if v.in == nil {
-		return
-	}
-	chunks := startInputReader(ctx, v.in)
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case chunk, ok := <-chunks:
+		case chunk, ok := <-v.inputChunks:
 			if !ok {
+				v.inputChunks = nil
 				return
 			}
 			if len(chunk.data) > 0 && v.handleInputBytes(ctx, chunk.data, cancel) {
 				return
 			}
 			if chunk.err != nil {
+				v.inputChunks = nil
 				return
 			}
 		}
