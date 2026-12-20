@@ -1,7 +1,11 @@
 package cli
 
 import (
+	"bytes"
 	"context"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -35,5 +39,39 @@ func TestCLIAttachRejectsInvalidCodec(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "unsupported codec") {
 		t.Fatalf("cli attach --codec invalid error = %q, want unsupported codec", err.Error())
+	}
+}
+
+func TestCLIAttachRemoteFlagsAcceptAutoUpgradeAndRemoteVersion(t *testing.T) {
+	remoteHome := t.TempDir()
+	shimPath := filepath.Join(t.TempDir(), "ssh-shim.sh")
+	script := fmt.Sprintf(`#!/bin/sh
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--" ]; then shift; break; fi
+  shift
+done
+shift
+export HOME=%q
+export PATH="/usr/bin:/bin"
+exec /bin/sh -c "exec $*"
+`, remoteHome)
+	if err := os.WriteFile(shimPath, []byte(script), 0o755); err != nil {
+		t.Fatalf("WriteFile(ssh-shim) error = %v", err)
+	}
+
+	var stderr bytes.Buffer
+	err := runWithIO(t.Context(), []string{
+		"termcast-browser", "attach",
+		"--ssh-bin", shimPath,
+		"--no-auto-install",
+		"--auto-upgrade",
+		"--remote-version", "v0.2.0",
+		"devbox",
+	}, appIO{stderr: &stderr})
+	if err == nil {
+		t.Fatal("cli attach with missing remote binary and --no-auto-install error = nil, want error")
+	}
+	if !strings.Contains(err.Error(), "--no-auto-install") {
+		t.Fatalf("cli attach error = %q, want --no-auto-install", err.Error())
 	}
 }
