@@ -196,3 +196,95 @@ func startMouseCaptureDaemon(t *testing.T, ctx context.Context, sockPath string,
 		t.Fatal("timed out waiting for mouse capture daemon")
 	}
 }
+
+func TestAttachBracketedPasteSendsSinglePasteMessageAndKeepsAddressBarLocal(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping subprocess build test in short mode")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	ctrlCh := make(chan protocol.ControlMessage, 16)
+	env := newAttachTestEnv(t, ctx)
+	startRawControlCaptureDaemon(t, ctx, env.sockPath, ctrlCh)
+
+	inR, inW := io.Pipe()
+	t.Cleanup(func() { _ = inW.Close(); _ = inR.Close() })
+	var out syncBuffer
+
+	client := attach.NewClient(attach.Config{
+		Host:       "paste-host",
+		SSHBin:     env.sshHelper,
+		RemoteBin:  env.binPath,
+		SocketPath: env.sockPath,
+		Stdin:      inR,
+		Stdout:     &out,
+		WinSize:    newFakeWinSizeSource(term.WinSize{Cols: 80, Rows: 24, WidthPx: 800, HeightPx: 480}),
+	})
+	t.Cleanup(func() { _ = client.Close() })
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	runDone := make(chan error, 1)
+	go func() { runDone <- client.Run(runCtx) }()
+
+	waitForProbeOutput(t, &out)
+
+	rawCanvasPaste := "hello\r\n世界 <>&\"'\rline3"
+	wantCanvasPaste := "hello\n世界 <>&\"'\nline3"
+	_, _ = io.WriteString(inW, "\x1b[200~"+rawCanvasPaste+"\x1b[201~")
+	select {
+	case got := <-ctrlCh:
+		if got.Type != protocol.MessageTypePaste || got.Paste == nil || got.Paste.Text != wantCanvasPaste {
+			t.Fatalf("canvas paste control = %+v, want MessageTypePaste %q", got, wantCanvasPaste)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for canvas paste control message")
+	}
+
+	_, _ = io.WriteString(inW, "\x1b[108;6u\x1b[200~https://example.test/pasted\x1b[201~\r")
+	select {
+	case got := <-ctrlCh:
+		if got.Type != protocol.MessageTypeNavigate || got.Navigate == nil || got.Navigate.URL != "https://example.test/pasted" {
+			t.Fatalf("address bar paste submit = %+v, want NavigateURL https://example.test/pasted", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for address bar navigate control message")
+	}
+
+	runCancel()
+	if err := <-runDone; err != nil {
+		t.Fatalf("client.Run() error = %v", err)
+	}
+}
+
+func startRawControlCaptureDaemon(t *testing.T, ctx context.Context, sockPath string, ctrlCh chan<- protocol.ControlMessage) {
+	t.Helper()
+	daemon, err := serve.NewDaemon(serve.DaemonConfig{
+		SocketPath: sockPath,
+		OnSession: func(sessCtx context.Context, vs *serve.ViewingSession) error {
+			for {
+				msg, err := vs.Session.RecvControl(sessCtx)
+				if err != nil {
+					return err
+				}
+				ctrlCh <- msg
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewDaemon() error = %v", err)
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- daemon.Run(runCtx) }()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	select {
+	case <-daemon.Ready():
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for control capture daemon")
+	}
+}

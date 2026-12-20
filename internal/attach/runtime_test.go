@@ -470,3 +470,111 @@ func TestClientCtrlCShowsQuitToastAndCtrlQExitsCleanly(t *testing.T) {
 	default:
 	}
 }
+
+func TestClientClipboardEmitsOSC52CopiedToastAndPreservesEmptyCtrlCHint(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping subprocess build test in short mode")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	env := newAttachTestEnv(t, ctx)
+	startFakeClipboardDaemon(t, ctx, env.sockPath)
+
+	inR, inW := io.Pipe()
+	t.Cleanup(func() { _ = inW.Close(); _ = inR.Close() })
+	var out syncBuffer
+
+	client := attach.NewClient(attach.Config{
+		Host:       "clip-host",
+		SSHBin:     env.sshHelper,
+		RemoteBin:  env.binPath,
+		SocketPath: env.sockPath,
+		Stdin:      inR,
+		Stdout:     &out,
+		WinSize:    newFakeWinSizeSource(term.WinSize{Cols: 90, Rows: 24, WidthPx: 900, HeightPx: 480}),
+	})
+	t.Cleanup(func() { _ = client.Close() })
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	runDone := make(chan error, 1)
+	go func() { runDone <- client.Run(runCtx) }()
+
+	waitForProbeOutput(t, &out)
+
+	beforeFirstCopy := out.Len()
+	_, _ = inW.Write([]byte{0x03})
+	waitForOutputAfter(t, outputExpect{
+		out:    &out,
+		offset: beforeFirstCopy,
+		wants:  []string{"\x1b]52;c;Y29waWVkIOS4reaWhw==\x07", "Copied"},
+	})
+	time.Sleep(250 * time.Millisecond)
+	if strings.Contains(out.String()[beforeFirstCopy:], "Ctrl+Q to quit") {
+		t.Fatalf("Ctrl+C copy unexpectedly showed quit hint toast")
+	}
+
+	beforeEmptyCtrlC := out.Len()
+	_, _ = inW.Write([]byte{0x03})
+	waitForOutputAfter(t, outputExpect{
+		out:    &out,
+		offset: beforeEmptyCtrlC,
+		wants:  []string{"Ctrl+Q to quit"},
+	})
+	if strings.Contains(out.String()[beforeEmptyCtrlC:], "\x1b]52;c;") {
+		t.Fatalf("empty Ctrl+C unexpectedly emitted OSC 52")
+	}
+
+	beforeButtonCopy := out.Len()
+	_, _ = io.WriteString(inW, "\x1b[<0;10;5M\x1b[<0;10;5m")
+	waitForOutputAfter(t, outputExpect{
+		out:    &out,
+		offset: beforeButtonCopy,
+		wants:  []string{"\x1b]52;c;YnRuIHRleHQ=\x07", "Copied"},
+	})
+
+	runCancel()
+	if err := <-runDone; err != nil {
+		t.Fatalf("client.Run() error = %v", err)
+	}
+}
+
+func startFakeClipboardDaemon(t *testing.T, ctx context.Context, sockPath string) {
+	t.Helper()
+	daemon, err := serve.NewDaemon(serve.DaemonConfig{
+		SocketPath: sockPath,
+		OnSession: func(sessCtx context.Context, vs *serve.ViewingSession) error {
+			ctrlCCount := 0
+			for {
+				msg, err := vs.Session.RecvControl(sessCtx)
+				if err != nil {
+					return err
+				}
+				if msg.Type == protocol.MessageTypeKey && msg.Key != nil && msg.Key.Key == "c" && msg.Key.Modifiers == protocol.ModCtrl {
+					ctrlCCount++
+					if ctrlCCount == 1 {
+						_ = vs.Session.SendControl(sessCtx, protocol.ControlMessage{
+							Type:      protocol.MessageTypeClipboard,
+							Clipboard: &protocol.ClipboardEvent{Text: "copied 中文"},
+						})
+					}
+				}
+				if msg.Type == protocol.MessageTypeMouse && msg.Mouse != nil && msg.Mouse.Action == protocol.MouseUp {
+					_ = vs.Session.SendControl(sessCtx, protocol.ControlMessage{
+						Type:      protocol.MessageTypeClipboard,
+						Clipboard: &protocol.ClipboardEvent{Text: "btn text"},
+					})
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewDaemon() error = %v", err)
+	}
+	dCtx, dCancel := context.WithCancel(ctx)
+	dDone := make(chan error, 1)
+	go func() { dDone <- daemon.Run(dCtx) }()
+	t.Cleanup(func() { dCancel(); <-dDone })
+	<-daemon.Ready()
+}

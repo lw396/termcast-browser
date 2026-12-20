@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -147,6 +150,49 @@ func TestRunConnectAutostartDetachedAndDoesNotHoldStdio(t *testing.T) {
 	verifyHandshakeAndWorkspaceState(t, ctx, proc)
 	verifyCleanDisconnectWithoutFDLeak(t, proc)
 	verifyDaemonSurvivedDisconnect(t, ctx, sockPath)
+}
+
+func TestRunConnectAutostartIsolatedWhenDefaultCDPPortOccupied(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping subprocess build test in short mode")
+	}
+
+	occupyDefaultCDPPort(t)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	tmpDir := t.TempDir()
+	xdgData := filepath.Join(tmpDir, "xdg-data")
+	t.Setenv("XDG_DATA_HOME", xdgData)
+	t.Setenv("TERMCAST_CDP_ADDR", "127.0.0.1:0")
+
+	binPath := buildServeBinary(t, ctx, tmpDir)
+	sockPath := filepath.Join(tmpDir, "isolated.sock")
+	t.Cleanup(func() { killDaemonAtSocket(sockPath) })
+
+	proc := startConnectSubprocess(t, ctx, binPath, sockPath)
+	verifyHandshakeAndWorkspaceState(t, ctx, proc)
+	verifyCleanDisconnectWithoutFDLeak(t, proc)
+	verifyDaemonSurvivedDisconnect(t, ctx, sockPath)
+
+	profileDir := filepath.Join(xdgData, "termcast-browser", "profile")
+	if info, err := os.Stat(profileDir); err != nil || !info.IsDir() {
+		t.Fatalf("expected isolated profile dir %s to exist, err=%v", profileDir, err)
+	}
+}
+
+func occupyDefaultCDPPort(t *testing.T) {
+	t.Helper()
+	ln, err := net.Listen("tcp", DefaultCDPProxyAddr)
+	if err != nil {
+		if errors.Is(err, syscall.EADDRINUSE) {
+			t.Logf("%s already occupied externally", DefaultCDPProxyAddr)
+			return
+		}
+		t.Fatalf("net.Listen(%s) unexpected error = %v", DefaultCDPProxyAddr, err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
 }
 
 type connectSubprocess struct {
