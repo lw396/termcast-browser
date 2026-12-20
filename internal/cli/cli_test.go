@@ -1,9 +1,12 @@
 package cli
 
 import (
+	"bytes"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/lw396/termcast-browser/internal/version"
 )
 
 func TestCLIConnectNoAutostart(t *testing.T) {
@@ -24,5 +27,31 @@ func TestCLIRejectsUnknownRootArgument(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "attach unknown-cmd") {
 		t.Fatalf("cli unknown-cmd error = %q, want hint for attach", err.Error())
+	}
+}
+
+func TestCLIVersionFlagsOutputInjectedVersion(t *testing.T) {
+	origVersion, origCommit, origDate := version.Version, version.Commit, version.Date
+	t.Cleanup(func() {
+		version.Version = origVersion
+		version.Commit = origCommit
+		version.Date = origDate
+	})
+
+	version.Version = "v0.2.0"
+	version.Commit = "abc1234"
+	version.Date = "2026-01-02T03:04:05Z"
+
+	want := "termcast-browser version v0.2.0 (commit abc1234, built 2026-01-02T03:04:05Z)\n"
+	for _, flag := range []string{"--version", "-v"} {
+		t.Run(flag, func(t *testing.T) {
+			var out bytes.Buffer
+			if err := RunWithWriter(t.Context(), []string{"termcast-browser", flag}, &out); err != nil {
+				t.Fatalf("RunWithWriter(%s) error = %v", flag, err)
+			}
+			if got := out.String(); got != want {
+				t.Fatalf("RunWithWriter(%s) output = %q, want %q", flag, got, want)
+			}
+		})
 	}
 }

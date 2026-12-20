@@ -1,0 +1,71 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Verify code
+        run: go vet ./...
+
+      - name: Build release binaries
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME}"
+          COMMIT="${GITHUB_SHA::12}"
+          DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          LDFLAGS="-s -w -X github.com/lw396/termcast-browser/internal/version.Version=${VERSION} -X github.com/lw396/termcast-browser/internal/version.Commit=${COMMIT} -X github.com/lw396/termcast-browser/internal/version.Date=${DATE}"
+
+          mkdir -p dist
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            OUT="dist/termcast-browser-${GOOS}-${GOARCH}"
+            echo "Building ${OUT} (${VERSION} ${COMMIT})..."
+            CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" \
+              go build -trimpath -ldflags "${LDFLAGS}" -o "${OUT}" .
+          done
+
+          ./dist/termcast-browser-linux-amd64 --version
+
+          (
+            cd dist
+            sha256sum \
+              termcast-browser-darwin-amd64 \
+              termcast-browser-darwin-arm64 \
+              termcast-browser-linux-amd64 \
+              termcast-browser-linux-arm64 \
+              > checksums.txt
+          )
+          cat dist/checksums.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            dist/termcast-browser-linux-amd64 \
+            dist/termcast-browser-linux-arm64 \
+            dist/termcast-browser-darwin-amd64 \
+            dist/termcast-browser-darwin-arm64 \
+            dist/checksums.txt \
+            --verify-tag \
+            --generate-notes \
+            --title "${GITHUB_REF_NAME}"
