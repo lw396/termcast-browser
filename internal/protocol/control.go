@@ -9,15 +9,17 @@ import (
 type MessageType string
 
 const (
-	MessageTypeMouse          MessageType = "mouse"
-	MessageTypeKey            MessageType = "key"
-	MessageTypeResize         MessageType = "resize"
-	MessageTypeNavigate       MessageType = "navigate"
-	MessageTypeTab            MessageType = "tab"
-	MessageTypeTakeover       MessageType = "takeover"
-	MessageTypeWorkspaceState MessageType = "workspace_state"
-	MessageTypePaste          MessageType = "paste"
-	MessageTypeClipboard      MessageType = "clipboard"
+	MessageTypeMouse           MessageType = "mouse"
+	MessageTypeKey             MessageType = "key"
+	MessageTypeResize          MessageType = "resize"
+	MessageTypeNavigate        MessageType = "navigate"
+	MessageTypeTab             MessageType = "tab"
+	MessageTypeTakeover        MessageType = "takeover"
+	MessageTypeWorkspaceState  MessageType = "workspace_state"
+	MessageTypePaste           MessageType = "paste"
+	MessageTypeClipboard       MessageType = "clipboard"
+	MessageTypeZoom            MessageType = "zoom"
+	MessageTypeRequestKeyFrame MessageType = "request_keyframe"
 )
 
 type Modifiers uint8
@@ -116,6 +118,22 @@ type ClipboardEvent struct {
 	Text string `json:"text"`
 }
 
+type ZoomAction string
+
+const (
+	ZoomIn    ZoomAction = "in"
+	ZoomOut   ZoomAction = "out"
+	ZoomReset ZoomAction = "reset"
+)
+
+type ZoomEvent struct {
+	Action ZoomAction `json:"action"`
+}
+
+type KeyFrameRequest struct {
+	Reason string `json:"reason,omitempty"`
+}
+
 type WorkspaceKind string
 
 const (
@@ -135,6 +153,7 @@ type PageSummary struct {
 	AgentPaused bool          `json:"agent_paused,omitzero"`
 	Width       int           `json:"width,omitzero"`
 	Height      int           `json:"height,omitzero"`
+	Zoom        float64       `json:"zoom,omitzero"`
 }
 
 func (p PageSummary) EffectiveSpace() string {
@@ -201,16 +220,18 @@ func (s WorkspaceState) AgentPages() []PageSummary {
 }
 
 type ControlMessage struct {
-	Type           MessageType     `json:"type"`
-	Mouse          *MouseEvent     `json:"mouse,omitzero"`
-	Key            *KeyEvent       `json:"key,omitzero"`
-	Resize         *ResizeEvent    `json:"resize,omitzero"`
-	Navigate       *NavigateEvent  `json:"navigate,omitzero"`
-	Tab            *TabEvent       `json:"tab,omitzero"`
-	Takeover       *TakeoverEvent  `json:"takeover,omitzero"`
-	WorkspaceState *WorkspaceState `json:"workspace_state,omitzero"`
-	Paste          *PasteEvent     `json:"paste,omitzero"`
-	Clipboard      *ClipboardEvent `json:"clipboard,omitzero"`
+	Type            MessageType      `json:"type"`
+	Mouse           *MouseEvent      `json:"mouse,omitzero"`
+	Key             *KeyEvent        `json:"key,omitzero"`
+	Resize          *ResizeEvent     `json:"resize,omitzero"`
+	Navigate        *NavigateEvent   `json:"navigate,omitzero"`
+	Tab             *TabEvent        `json:"tab,omitzero"`
+	Takeover        *TakeoverEvent   `json:"takeover,omitzero"`
+	WorkspaceState  *WorkspaceState  `json:"workspace_state,omitzero"`
+	Paste           *PasteEvent      `json:"paste,omitzero"`
+	Clipboard       *ClipboardEvent  `json:"clipboard,omitzero"`
+	Zoom            *ZoomEvent       `json:"zoom,omitzero"`
+	RequestKeyFrame *KeyFrameRequest `json:"request_keyframe,omitzero"`
 }
 
 func (m ControlMessage) Marshal() ([]byte, error) {

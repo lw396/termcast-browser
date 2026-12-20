@@ -106,6 +106,17 @@ func TestInputParserLocalShortcutsAndSwallowedReleases(t *testing.T) {
 		{name: "ctrl+tab modifyOtherKeys", raw: "\x1b[27;5;9~", want: term.ShortcutNextTab},
 		{name: "ctrl+shift+tab kitty", raw: "\x1b[9;6u", want: term.ShortcutPrevTab},
 		{name: "ctrl+shift+tab csi Z", raw: "\x1b[1;6Z", want: term.ShortcutPrevTab},
+		{name: "ctrl+= kitty", raw: "\x1b[61;5u", want: term.ShortcutZoomIn},
+		{name: "ctrl+= modifyOtherKeys", raw: "\x1b[27;5;61~", want: term.ShortcutZoomIn},
+		{name: "ctrl+shift+= kitty", raw: "\x1b[61:43;6u", want: term.ShortcutZoomIn},
+		{name: "ctrl++ kitty", raw: "\x1b[43;5u", want: term.ShortcutZoomIn},
+		{name: "ctrl+kp_add kitty", raw: "\x1b[57413;5u", want: term.ShortcutZoomIn},
+		{name: "ctrl+- kitty", raw: "\x1b[45;5u", want: term.ShortcutZoomOut},
+		{name: "ctrl+- modifyOtherKeys", raw: "\x1b[27;5;45~", want: term.ShortcutZoomOut},
+		{name: "ctrl+kp_subtract kitty", raw: "\x1b[57412;5u", want: term.ShortcutZoomOut},
+		{name: "ctrl+0 kitty", raw: "\x1b[48;5u", want: term.ShortcutZoomReset},
+		{name: "ctrl+0 modifyOtherKeys", raw: "\x1b[27;5;48~", want: term.ShortcutZoomReset},
+		{name: "ctrl+kp_0 kitty", raw: "\x1b[57399;5u", want: term.ShortcutZoomReset},
 	}
 
 	for _, tc := range tests {
@@ -125,7 +136,7 @@ func TestInputParserLocalShortcutsAndSwallowedReleases(t *testing.T) {
 	}
 
 	p := term.NewInputParser()
-	events, err := p.FeedEvents([]byte("\x1b[108;6:3u\x1b[116;6:2u\x1b[9;5:3u"))
+	events, err := p.FeedEvents([]byte("\x1b[108;6:3u\x1b[116;6:2u\x1b[9;5:3u\x1b[61;5:3u\x1b[45;5:3u\x1b[48;5:3u"))
 	if err != nil {
 		t.Fatalf("FeedEvents(releases) error = %v", err)
 	}

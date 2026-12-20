@@ -116,6 +116,10 @@ func (c *Client) NewTab(ctx context.Context, targetURL string) (string, error) {
 	c.mu.Lock()
 	c.upsertPageLocked(cdpTargetInfo{TargetID: targetID, Type: "page", URL: targetURL}, sessionID)
 	vp := c.lastViewport
+	zoom := c.zoomFactor
+	if page, ok := c.pages[targetID]; ok && zoom > 0 {
+		page.zoom = zoom
+	}
 	c.focusedPageID = targetID
 	c.sessionID = sessionID
 	c.mu.Unlock()
@@ -125,8 +129,9 @@ func (c *Client) NewTab(ctx context.Context, targetURL string) (string, error) {
 		Params: map[string]any{"targetId": targetID},
 	})
 	if vp.Width > 0 && vp.Height > 0 {
-		if err := c.applyViewportToSession(ctx, sessionID, vp); err == nil {
-			c.updatePageMetrics(targetID, vp.Width, vp.Height)
+		eff := effectiveViewport(vp, zoom)
+		if err := c.applyViewportToSession(ctx, sessionID, eff); err == nil {
+			c.updatePageMetrics(targetID, eff.Width, eff.Height)
 		}
 	}
 	if targetURL != aboutBlankURL {
@@ -150,6 +155,7 @@ type selectPageSnapshot struct {
 	curW      int
 	curH      int
 	vp        protocol.ResizeEvent
+	zoom      float64
 	already   bool
 }
 
@@ -169,6 +175,7 @@ func (c *Client) snapshotForSelect(pageID string) (selectPageSnapshot, error) {
 		curW:      page.width,
 		curH:      page.height,
 		vp:        c.lastViewport,
+		zoom:      c.zoomFactor,
 	}, nil
 }
 
@@ -185,8 +192,9 @@ func (c *Client) resolveSelectedMetrics(ctx context.Context, sessionID string, s
 					SessionID: sessionID,
 				})
 			}
-			if err := c.applyViewportToSession(ctx, sessionID, snap.vp); err == nil {
-				return pageMetrics{width: snap.vp.Width, height: snap.vp.Height}
+			eff := effectiveViewport(snap.vp, snap.zoom)
+			if err := c.applyViewportToSession(ctx, sessionID, eff); err == nil {
+				return pageMetrics{width: eff.Width, height: eff.Height}
 			}
 		}
 		return next
@@ -204,6 +212,9 @@ func (c *Client) commitSelectedPage(pageID, sessionID string, metrics pageMetric
 		if metrics.width > 0 && metrics.height > 0 {
 			p.width = metrics.width
 			p.height = metrics.height
+		}
+		if p.kind == protocol.WorkspaceUser && c.zoomFactor > 0 {
+			p.zoom = c.zoomFactor
 		}
 		c.sessionToPage[sessionID] = pageID
 		c.focusedPageID = pageID

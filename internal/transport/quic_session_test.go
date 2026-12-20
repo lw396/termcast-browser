@@ -1,0 +1,214 @@
+package transport
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net"
+	"testing"
+	"time"
+
+	"github.com/lw396/termcast-browser/internal/protocol"
+	"github.com/quic-go/quic-go"
+)
+
+func TestQUICSessionControlAndIndependentVideoStreams(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	client, server := newQUICSessionPair(t, nil, nil)
+
+	// Reliable ordered control messages on persistent bidi stream.
+	for i := range 10 {
+		msg := protocol.ControlMessage{
+			Type:   protocol.MessageTypeResize,
+			Resize: &protocol.ResizeEvent{Width: 640 + i, Height: 480},
+		}
+		if err := client.SendControl(ctx, msg); err != nil {
+			t.Fatalf("SendControl(%d) error = %v", i, err)
+		}
+	}
+	for i := range 10 {
+		got, err := server.RecvControl(ctx)
+		if err != nil {
+			t.Fatalf("RecvControl(%d) error = %v", i, err)
+		}
+		if got.Resize == nil || got.Resize.Width != 640+i {
+			t.Fatalf("control[%d] = %+v, want width=%d", i, got, 640+i)
+		}
+	}
+
+	// Video frames over independent uni streams.
+	payload := bytes.Repeat([]byte{0xab}, 64<<10)
+	if err := server.SendVideo(ctx, VideoPacket{
+		Codec:     "h264",
+		Data:      payload,
+		Timestamp: 42 * time.Millisecond,
+		KeyFrame:  true,
+	}); err != nil {
+		t.Fatalf("SendVideo() error = %v", err)
+	}
+
+	gotPkt, err := client.RecvVideo(ctx)
+	if err != nil {
+		t.Fatalf("RecvVideo() error = %v", err)
+	}
+	if gotPkt.Codec != "h264" || !gotPkt.KeyFrame || gotPkt.Timestamp != 42*time.Millisecond || !bytes.Equal(gotPkt.Data, payload) {
+		t.Fatalf("got VideoPacket codec=%q key=%v ts=%v len=%d", gotPkt.Codec, gotPkt.KeyFrame, gotPkt.Timestamp, len(gotPkt.Data))
+	}
+}
+
+func TestQUICSessionCancelsSupersededStaleVideoWithoutBlockingControl(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	// Constrain client's stream flow-control window so large frames stall in-flight
+	// when a newer frame arrives, exercising CancelWrite on the superseded uni stream.
+	clientCfg := DefaultQUICConfig()
+	clientCfg.InitialStreamReceiveWindow = 1024
+	clientCfg.MaxStreamReceiveWindow = 1024
+	clientCfg.InitialConnectionReceiveWindow = 2048
+	clientCfg.MaxConnectionReceiveWindow = 2048
+
+	client, server := newQUICSessionPair(t, clientCfg, nil)
+
+	largeStale := bytes.Repeat([]byte{0x11}, 512<<10)
+	// Blast several stale non-keyframes followed by a fresh compact keyframe.
+	for i := range 5 {
+		if err := server.SendVideo(ctx, VideoPacket{
+			Codec:     "h264",
+			Data:      largeStale,
+			Timestamp: time.Duration(i+1) * time.Millisecond,
+			KeyFrame:  false,
+		}); err != nil {
+			t.Fatalf("SendVideo(stale %d) error = %v", i, err)
+		}
+	}
+
+	freshKey := []byte("fresh-keyframe-payload")
+	if err := server.SendVideo(ctx, VideoPacket{
+		Codec:     "h264",
+		Data:      freshKey,
+		Timestamp: 999 * time.Millisecond,
+		KeyFrame:  true,
+	}); err != nil {
+		t.Fatalf("SendVideo(fresh) error = %v", err)
+	}
+
+	// Control stream must stay completely unblocked despite video backpressure/cancellation.
+	if err := client.SendControl(ctx, protocol.ControlMessage{
+		Type:            protocol.MessageTypeRequestKeyFrame,
+		RequestKeyFrame: &protocol.KeyFrameRequest{Reason: "test"},
+	}); err != nil {
+		t.Fatalf("SendControl(PLI) error = %v", err)
+	}
+	gotCtrl, err := server.RecvControl(ctx)
+	if err != nil || gotCtrl.Type != protocol.MessageTypeRequestKeyFrame {
+		t.Fatalf("server.RecvControl() = (%+v, %v), want request_keyframe", gotCtrl, err)
+	}
+
+	// Client must receive the fresh keyframe and a video-drop notification from the canceled stream.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		readCtx, readCancel := context.WithTimeout(ctx, 2*time.Second)
+		pkt, err := client.RecvVideo(readCtx)
+		readCancel()
+		if err != nil {
+			t.Fatalf("client.RecvVideo() error = %v", err)
+		}
+		if pkt.KeyFrame && bytes.Equal(pkt.Data, freshKey) {
+			select {
+			case <-client.VideoDrops():
+			case <-time.After(1 * time.Second):
+				t.Fatal("expected VideoDrops() notification after stale stream cancellation")
+			}
+			return
+		}
+	}
+	t.Fatal("timed out waiting for fresh keyframe after canceling superseded stale frames")
+}
+
+func TestQUICSessionPeerCloseNormalizesToEOF(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	client, server := newQUICSessionPair(t, nil, nil)
+	if err := server.Close(); err != nil {
+		t.Fatalf("server.Close() error = %v", err)
+	}
+
+	_, err := client.RecvControl(ctx)
+	if !errors.Is(err, io.EOF) {
+		t.Fatalf("client.RecvControl() after peer Close() = %v, want io.EOF", err)
+	}
+}
+
+func newQUICSessionPair(t *testing.T, clientCfg, serverCfg *quic.Config) (*QUICSession, *QUICSession) {
+	t.Helper()
+	cert, err := GenerateQUICCertificate()
+	if err != nil {
+		t.Fatalf("GenerateQUICCertificate() error = %v", err)
+	}
+	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP() error = %v", err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+
+	if serverCfg == nil {
+		serverCfg = DefaultQUICConfig()
+	}
+	listener, err := quic.Listen(pc, ServerQUICTLSConfig(cert.TLSCert), serverCfg)
+	if err != nil {
+		t.Fatalf("quic.Listen() error = %v", err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	serverSessCh := make(chan *QUICSession, 1)
+	serverErrCh := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept(ctx)
+		if err != nil {
+			serverErrCh <- err
+			return
+		}
+		if err := AcceptQUICAuth(ctx, conn, func(string) (func(*QUICSession) error, error) {
+			return func(sess *QUICSession) error {
+				serverSessCh <- sess
+				return nil
+			}, nil
+		}); err != nil {
+			serverErrCh <- err
+		}
+	}()
+
+	pending, err := DialQUIC(ctx, QUICDialConfig{
+		Addr:       pc.LocalAddr().String(),
+		SPKISHA256: cert.SPKISHA256,
+		Token:      "pair-token",
+		QUICConfig: clientCfg,
+	})
+	if err != nil {
+		t.Fatalf("DialQUIC() error = %v", err)
+	}
+	clientSess, err := pending.Commit(ctx)
+	if err != nil {
+		t.Fatalf("Commit() error = %v", err)
+	}
+	t.Cleanup(func() { _ = clientSess.Close() })
+
+	select {
+	case err := <-serverErrCh:
+		t.Fatalf("server AcceptQUICAuth() error = %v", err)
+	case serverSess := <-serverSessCh:
+		t.Cleanup(func() { _ = serverSess.Close() })
+		return clientSess, serverSess
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for server QUICSession")
+	}
+	return nil, nil
+}

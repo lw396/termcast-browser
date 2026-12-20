@@ -54,6 +54,7 @@ func pageSummaryFromManaged(p *managedPage) protocol.PageSummary {
 		AgentPaused: p.agentPaused,
 		Width:       p.width,
 		Height:      p.height,
+		Zoom:        p.zoom,
 	}
 }
 

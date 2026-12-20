@@ -15,11 +15,14 @@ import (
 	"github.com/lw396/termcast-browser/internal/transport"
 )
 
+const minPLIInterval = 150 * time.Millisecond
+
 type sessionStream struct {
-	sess          transport.Session
-	client        *chrome.Client
-	enc           media.Encoder
-	captureFormat chrome.ScreencastFormat
+	sess             transport.Session
+	client           *chrome.Client
+	enc              media.Encoder
+	captureFormat    chrome.ScreencastFormat
+	keyFrameRequests <-chan struct{}
 }
 
 func (d *Daemon) serveBrowserSession(ctx context.Context, vs *ViewingSession) error {
@@ -71,10 +74,11 @@ func (d *Daemon) attachAndStream(ctx context.Context, vs *ViewingSession, cdpAdd
 		captureFormat = chrome.ScreencastFormatPNG
 	}
 	return d.streamSession(ctx, sessionStream{
-		sess:          vs.Session,
-		client:        client,
-		enc:           enc,
-		captureFormat: captureFormat,
+		sess:             vs.Session,
+		client:           client,
+		enc:              enc,
+		captureFormat:    captureFormat,
+		keyFrameRequests: vs.KeyFrameRequests,
 	})
 }
 
@@ -122,6 +126,7 @@ func (d *Daemon) streamSession(ctx context.Context, stream sessionStream) error 
 	stateCh, unsubState := stream.client.WatchState()
 	defer unsubState()
 
+	pliCh := make(chan struct{}, 1)
 	var browserDropped atomic.Bool
 	var wg sync.WaitGroup
 	wg.Go(func() { watchBrowserDrop(streamCtx, stream.client.Done(), &browserDropped, cancel) })
@@ -130,14 +135,20 @@ func (d *Daemon) streamSession(ctx context.Context, stream sessionStream) error 
 
 	videoErrCh := make(chan error, 1)
 	wg.Go(func() {
-		err := pumpCapturedFrames(streamCtx, stream.sess, frames, stream.enc)
+		err := pumpCapturedFrames(streamCtx, framePump{
+			sess:             stream.sess,
+			frames:           frames,
+			enc:              stream.enc,
+			keyFrameRequests: stream.keyFrameRequests,
+			pliRequests:      pliCh,
+		})
 		videoErrCh <- err
 		if err != nil {
 			cancel()
 		}
 	})
 
-	ctrlErr := d.pumpControlMessages(streamCtx, stream.sess, stream.client)
+	ctrlErr := d.pumpControlMessages(streamCtx, stream.sess, stream.client, pliCh)
 	cancel()
 	wg.Wait()
 
@@ -159,45 +170,84 @@ func watchBrowserDrop(ctx context.Context, done <-chan struct{}, dropped *atomic
 	}
 }
 
-func pumpCapturedFrames(ctx context.Context, sess transport.Session, frames <-chan chrome.CapturedFrame, enc media.Encoder) error {
+type framePump struct {
+	sess             transport.Session
+	frames           <-chan chrome.CapturedFrame
+	enc              media.Encoder
+	keyFrameRequests <-chan struct{}
+	pliRequests      <-chan struct{}
+}
+
+func pumpCapturedFrames(ctx context.Context, p framePump) error {
+	var lastFrame *chrome.CapturedFrame
+	var lastPLI time.Time
+
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
-		case captured, ok := <-frames:
+		case <-p.keyFrameRequests:
+			if err := forceAndReencodeKeyFrame(ctx, p.sess, p.enc, lastFrame); err != nil {
+				return err
+			}
+		case <-p.pliRequests:
+			if time.Since(lastPLI) < minPLIInterval {
+				continue
+			}
+			lastPLI = time.Now()
+			if err := forceAndReencodeKeyFrame(ctx, p.sess, p.enc, lastFrame); err != nil {
+				return err
+			}
+		case captured, ok := <-p.frames:
 			if !ok {
 				return nil
 			}
-			pkt, err := enc.Encode(&media.Frame{
-				Width:     captured.Width,
-				Height:    captured.Height,
-				Stride:    captured.Width * 4,
-				Format:    media.PixelFormatRGBA,
-				Data:      captured.Data,
-				Timestamp: captured.Timestamp,
-			})
-			if err != nil {
-				return err
-			}
-			if err := sess.SendVideo(ctx, transport.VideoPacket{
-				Codec:     string(pkt.Codec),
-				Data:      pkt.Data,
-				Timestamp: pkt.Timestamp,
-				KeyFrame:  pkt.KeyFrame,
-			}); err != nil {
+			frameCopy := captured
+			lastFrame = &frameCopy
+			if err := encodeAndSendFrame(ctx, p.sess, p.enc, captured); err != nil {
 				return err
 			}
 		}
 	}
 }
 
-func (d *Daemon) pumpControlMessages(ctx context.Context, sess transport.Session, client *chrome.Client) error {
+func forceAndReencodeKeyFrame(ctx context.Context, sess transport.Session, enc media.Encoder, lastFrame *chrome.CapturedFrame) error {
+	if req, ok := enc.(media.KeyFrameRequester); ok {
+		req.RequestKeyFrame()
+	}
+	if lastFrame == nil {
+		return nil
+	}
+	return encodeAndSendFrame(ctx, sess, enc, *lastFrame)
+}
+
+func encodeAndSendFrame(ctx context.Context, sess transport.Session, enc media.Encoder, captured chrome.CapturedFrame) error {
+	pkt, err := enc.Encode(&media.Frame{
+		Width:     captured.Width,
+		Height:    captured.Height,
+		Stride:    captured.Width * 4,
+		Format:    media.PixelFormatRGBA,
+		Data:      captured.Data,
+		Timestamp: captured.Timestamp,
+	})
+	if err != nil {
+		return err
+	}
+	return sess.SendVideo(ctx, transport.VideoPacket{
+		Codec:     string(pkt.Codec),
+		Data:      pkt.Data,
+		Timestamp: pkt.Timestamp,
+		KeyFrame:  pkt.KeyFrame,
+	})
+}
+
+func (d *Daemon) pumpControlMessages(ctx context.Context, sess transport.Session, client *chrome.Client, pliCh chan<- struct{}) error {
 	for {
 		msg, err := sess.RecvControl(ctx)
 		if err != nil {
 			return err
 		}
-		if err := d.handleControlMessage(ctx, msg, client); err != nil {
+		if err := d.handleControlMessage(ctx, msg, client, pliCh); err != nil {
 			if errors.Is(err, chrome.ErrClientClosed) {
 				return fmt.Errorf("%w: %v", errBrowserDisconnected, err)
 			}
@@ -208,7 +258,7 @@ func (d *Daemon) pumpControlMessages(ctx context.Context, sess transport.Session
 	}
 }
 
-func (d *Daemon) handleControlMessage(ctx context.Context, msg protocol.ControlMessage, client *chrome.Client) error {
+func (d *Daemon) handleControlMessage(ctx context.Context, msg protocol.ControlMessage, client *chrome.Client, pliCh chan<- struct{}) error {
 	switch msg.Type {
 	case protocol.MessageTypeMouse:
 		if msg.Mouse == nil {
@@ -245,6 +295,17 @@ func (d *Daemon) handleControlMessage(ctx context.Context, msg protocol.ControlM
 			return nil
 		}
 		return client.InsertText(ctx, msg.Paste.Text)
+	case protocol.MessageTypeZoom:
+		if msg.Zoom == nil {
+			return nil
+		}
+		return client.Zoom(ctx, msg.Zoom.Action)
+	case protocol.MessageTypeRequestKeyFrame:
+		select {
+		case pliCh <- struct{}{}:
+		default:
+		}
+		return nil
 	default:
 		return nil
 	}

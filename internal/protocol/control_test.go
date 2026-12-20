@@ -141,3 +141,78 @@ func TestControlMessagePasteAndClipboardRoundTrip(t *testing.T) {
 		t.Fatalf("clipboard round-trip = %+v, want %+v", gotClip, clipMsg)
 	}
 }
+
+func TestControlMessageZoomRoundTripAndPageSummaryZoom(t *testing.T) {
+	for _, action := range []ZoomAction{ZoomIn, ZoomOut, ZoomReset} {
+		orig := ControlMessage{
+			Type: MessageTypeZoom,
+			Zoom: &ZoomEvent{Action: action},
+		}
+		raw, err := orig.Marshal()
+		if err != nil {
+			t.Fatalf("Marshal(zoom %q) error = %v", action, err)
+		}
+		got, err := UnmarshalControlMessage(raw)
+		if err != nil {
+			t.Fatalf("UnmarshalControlMessage(zoom %q) error = %v", action, err)
+		}
+		if got.Type != MessageTypeZoom || got.Zoom == nil || got.Zoom.Action != action {
+			t.Fatalf("round-trip zoom = %+v, want action %q", got, action)
+		}
+	}
+
+	stateMsg := ControlMessage{
+		Type: MessageTypeWorkspaceState,
+		WorkspaceState: &WorkspaceState{
+			FocusedPageID: "u1",
+			Pages: []PageSummary{
+				{PageID: "u1", Kind: WorkspaceUser, Width: 400, Height: 220, Zoom: 1.25},
+				{PageID: "a1", Kind: WorkspaceAgent, Width: 1200, Height: 600},
+			},
+		},
+	}
+	raw, err := stateMsg.Marshal()
+	if err != nil {
+		t.Fatalf("Marshal(state) error = %v", err)
+	}
+	if !strings.Contains(string(raw), `"zoom":1.25`) {
+		t.Fatalf("wire JSON %s missing zoom:1.25", string(raw))
+	}
+	got, err := UnmarshalControlMessage(raw)
+	if err != nil {
+		t.Fatalf("UnmarshalControlMessage(state) error = %v", err)
+	}
+	if got.WorkspaceState.Pages[0].Zoom != 1.25 || got.WorkspaceState.Pages[1].Zoom != 0 {
+		t.Fatalf("round-trip page zoom = %+v, want [1.25, 0]", got.WorkspaceState.Pages)
+	}
+}
+
+func TestRequestKeyFrameControlMessageRoundTrip(t *testing.T) {
+	orig := ControlMessage{
+		Type:            MessageTypeRequestKeyFrame,
+		RequestKeyFrame: &KeyFrameRequest{Reason: "stream_reset"},
+	}
+	raw, err := orig.Marshal()
+	if err != nil {
+		t.Fatalf("Marshal() error = %v", err)
+	}
+	wire := string(raw)
+	if !strings.Contains(wire, `"type":"request_keyframe"`) || !strings.Contains(wire, `"reason":"stream_reset"`) {
+		t.Fatalf("unexpected wire JSON: %s", wire)
+	}
+	got, err := UnmarshalControlMessage(raw)
+	if err != nil {
+		t.Fatalf("UnmarshalControlMessage() error = %v", err)
+	}
+	if got.Type != MessageTypeRequestKeyFrame || got.RequestKeyFrame == nil || got.RequestKeyFrame.Reason != "stream_reset" {
+		t.Fatalf("got = %+v, want %+v", got, orig)
+	}
+
+	minimal, err := UnmarshalControlMessage([]byte(`{"type":"request_keyframe"}`))
+	if err != nil {
+		t.Fatalf("UnmarshalControlMessage(minimal) error = %v", err)
+	}
+	if minimal.Type != MessageTypeRequestKeyFrame || minimal.RequestKeyFrame != nil {
+		t.Fatalf("minimal = %+v, want type=request_keyframe and nil payload", minimal)
+	}
+}

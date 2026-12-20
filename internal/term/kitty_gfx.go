@@ -48,6 +48,8 @@ type Renderer struct {
 	probeTimeout  time.Duration
 	originRow     int
 	originCol     int
+	canvasCols    int
+	canvasRows    int
 	cursorRestore func() string
 	activeImageID int
 	nextImageID   int
@@ -94,6 +96,18 @@ func (r *Renderer) SetOrigin(row, col int) {
 	defer r.mu.Unlock()
 	r.originRow = max(1, row)
 	r.originCol = max(1, col)
+}
+
+func (r *Renderer) SetCanvasCells(cols, rows int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if cols <= 0 || rows <= 0 {
+		r.canvasCols = 0
+		r.canvasRows = 0
+		return
+	}
+	r.canvasCols = cols
+	r.canvasRows = rows
 }
 
 func (r *Renderer) SetCursorRestore(fn func() string) {
@@ -230,8 +244,8 @@ func (r *Renderer) writeSHMFrameLocked(frame frameSpec) error {
 	encodedName := base64.StdEncoding.EncodeToString([]byte(shmName))
 	fmt.Fprintf(
 		&r.frameBuf,
-		"%sa=T,f=32,s=%d,v=%d,t=s,i=%d,p=1,C=1,q=2;%s%s",
-		kittyAPCPrefix, frame.width, frame.height, frame.imageID, encodedName, kittyAPCSuffix,
+		"%sa=T,f=32,s=%d,v=%d%s,t=s,i=%d,p=1,C=1,q=2;%s%s",
+		kittyAPCPrefix, frame.width, frame.height, r.placementCellsParamLocked(), frame.imageID, encodedName, kittyAPCSuffix,
 	)
 	return nil
 }
@@ -261,8 +275,8 @@ func (r *Renderer) writeFileFrameLocked(frame frameSpec) error {
 	encodedPath := base64.StdEncoding.EncodeToString([]byte(filePath))
 	fmt.Fprintf(
 		&r.frameBuf,
-		"%sa=T,f=32,s=%d,v=%d,t=f,i=%d,p=1,C=1,q=2;%s%s",
-		kittyAPCPrefix, frame.width, frame.height, frame.imageID, encodedPath, kittyAPCSuffix,
+		"%sa=T,f=32,s=%d,v=%d%s,t=f,i=%d,p=1,C=1,q=2;%s%s",
+		kittyAPCPrefix, frame.width, frame.height, r.placementCellsParamLocked(), frame.imageID, encodedPath, kittyAPCSuffix,
 	)
 	return nil
 }
@@ -310,8 +324,8 @@ func (r *Renderer) writeInlineChunksLocked(frame frameSpec, encoded string) {
 		if offset == 0 {
 			fmt.Fprintf(
 				&r.frameBuf,
-				"a=T,f=32,s=%d,v=%d,t=d,o=z,i=%d,p=1,C=1,q=2,m=%d;",
-				frame.width, frame.height, frame.imageID, more,
+				"a=T,f=32,s=%d,v=%d%s,t=d,o=z,i=%d,p=1,C=1,q=2,m=%d;",
+				frame.width, frame.height, r.placementCellsParamLocked(), frame.imageID, more,
 			)
 		} else {
 			fmt.Fprintf(&r.frameBuf, "m=%d;", more)
@@ -319,6 +333,13 @@ func (r *Renderer) writeInlineChunksLocked(frame frameSpec, encoded string) {
 		r.frameBuf.WriteString(encoded[offset:end])
 		r.frameBuf.WriteString(kittyAPCSuffix)
 	}
+}
+
+func (r *Renderer) placementCellsParamLocked() string {
+	if r.canvasCols <= 0 || r.canvasRows <= 0 {
+		return ""
+	}
+	return fmt.Sprintf(",c=%d,r=%d", r.canvasCols, r.canvasRows)
 }
 
 func alternateImageID(current int) int {
