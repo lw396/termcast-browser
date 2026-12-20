@@ -257,11 +257,12 @@ local function normalize_bin(bin)
 end
 
 local function resolve_split_label(label, host)
+  local target = host ~= "" and host or "local"
   if type(label) == "function" then
-    label = label(host)
+    label = label(host ~= "" and host or nil)
   end
   if type(label) ~= "string" or trim(label) == "" then
-    return "browser:" .. host
+    return "browser:" .. target
   end
   return label
 end
@@ -276,7 +277,9 @@ local function append_attach_argv(argv, spec, host)
       argv[#argv + 1] = tostring(extra)
     end
   end
-  argv[#argv + 1] = host
+  if host ~= "" then
+    argv[#argv + 1] = host
+  end
 end
 
 function M.build_split_command(spec)
@@ -286,9 +289,6 @@ function M.build_split_command(spec)
     error("termcast-browser: block_id is required to open a Rex split", 0)
   end
   local host = trim(spec.host)
-  if host == "" then
-    error("termcast-browser: SSH host is required to open a Rex split", 0)
-  end
 
   local rex_bin = trim(spec.rex_bin)
   if rex_bin == "" then rex_bin = DEFAULT_REX_BIN end
@@ -499,15 +499,10 @@ local function resolve_target_host(run)
   if run.opts.prompt_on_missing == true then
     local prompted, handled = prompt_for_host()
     if handled then
-      return prompted, prompted == nil
+      return prompted or "", prompted == nil
     end
   end
-  error(
-    "termcast-browser: no active SSH host detected in Rex pane "
-      .. run.block_id
-      .. ". Connect with `ssh <host>` first or invoke with host=<ssh-host>.",
-    0
-  )
+  return "", false
 end
 
 function M.open(ctx, args, opts)
@@ -528,11 +523,18 @@ function M.open(ctx, args, opts)
   })
   local res = run.exec_fn(split_argv, { timeout = 15 })
   if type(res) ~= "table" or not res.ok then
+    local target = host ~= "" and host or "local"
     local why = type(res) == "table" and trim(res.stderr) or "rex split failed"
     if why == "" then why = "rex split exited with code " .. tostring(type(res) == "table" and res.code or "?") end
-    error("termcast-browser: couldn't open right split for " .. host .. ": " .. why, 0)
+    error("termcast-browser: couldn't open right split for " .. target .. ": " .. why, 0)
   end
-  return { block_id = run.block_id, host = host, argv = split_argv }
+  local mode = host ~= "" and "remote" or "local"
+  return {
+    block_id = run.block_id,
+    host = host ~= "" and host or nil,
+    mode = mode,
+    argv = split_argv,
+  }
 end
 
 function M.setup(opts)
@@ -543,7 +545,7 @@ function M.setup(opts)
   rex.action({
     name = action_name,
     title = "Termcast Browser: Open Personal Browser",
-    description = "Inspect the active Rex pane's SSH host and open the remote Personal Browser in a right split.",
+    description = "Inspect the active Rex pane's SSH host and open the Personal Browser (remote over SSH, or local mode if no SSH session is active) in a right split.",
     category = "Termcast Browser",
     keywords = "termcast browser ssh personal browser viewer split",
     args = {
