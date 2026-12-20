@@ -3,8 +3,10 @@ package attach
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"strings"
 	"sync"
@@ -37,6 +39,10 @@ func (s ttyWinSizeSource) Watch(ctx context.Context) (<-chan term.WinSize, error
 	return term.WatchResize(ctx, s.fd)
 }
 
+type stderrProvider interface {
+	Stderr() string
+}
+
 type Config struct {
 	Host       string
 	SSHBin     string
@@ -48,6 +54,7 @@ type Config struct {
 	Stdin      io.Reader
 	Stdout     io.Writer
 	WinSize    WinSizeSource
+	DialLocal  func(ctx context.Context) (io.ReadWriteCloser, error)
 }
 
 type Client struct {
@@ -55,7 +62,7 @@ type Client struct {
 	sshCfg ssh.ConnectConfig
 
 	mu          sync.Mutex
-	pipe        *ssh.Pipe
+	conn        io.ReadWriteCloser
 	session     transport.Session
 	serverHello protocol.ServerHello
 }
@@ -72,28 +79,46 @@ func NewClient(cfg Config) *Client {
 	}
 }
 
+func (c *Client) isLocal() bool {
+	return c.cfg.Host == ""
+}
+
 func (c *Client) Connect(ctx context.Context) (protocol.ServerHello, error) {
 	if c.cfg.Codec != "" && !media.IsSupportedCodec(c.cfg.Codec) {
 		return protocol.ServerHello{}, fmt.Errorf("attach: unsupported codec %q", c.cfg.Codec)
 	}
-	pipe, err := ssh.Connect(ctx, c.sshCfg)
+	conn, err := c.dial(ctx)
 	if err != nil {
 		return protocol.ServerHello{}, err
 	}
 
-	hello, err := c.performHandshake(ctx, pipe)
+	hello, err := c.performHandshake(ctx, conn)
 	if err != nil {
 		return protocol.ServerHello{}, err
 	}
 
-	sess := transport.NewStreamSession(pipe)
+	sess := transport.NewStreamSession(conn)
 
 	c.mu.Lock()
-	c.pipe = pipe
+	c.conn = conn
 	c.session = sess
 	c.serverHello = hello
 	c.mu.Unlock()
 	return hello, nil
+}
+
+func (c *Client) dial(ctx context.Context) (io.ReadWriteCloser, error) {
+	if !c.isLocal() {
+		return ssh.Connect(ctx, c.sshCfg)
+	}
+	if c.cfg.DialLocal != nil {
+		return c.cfg.DialLocal(ctx)
+	}
+	if c.cfg.SocketPath != "" {
+		var d net.Dialer
+		return d.DialContext(ctx, "unix", c.cfg.SocketPath)
+	}
+	return nil, errors.New("attach: local mode requires DialLocal or SocketPath")
 }
 
 func (c *Client) Session() transport.Session {
@@ -176,23 +201,23 @@ func (c *Client) initRenderer(ctx context.Context, out io.Writer) (*term.Rendere
 func (c *Client) Close() error {
 	c.mu.Lock()
 	sess := c.session
-	pipe := c.pipe
+	conn := c.conn
 	c.session = nil
-	c.pipe = nil
+	c.conn = nil
 	c.mu.Unlock()
 
 	if sess != nil {
 		return sess.Close()
 	}
-	if pipe != nil {
-		return pipe.Close()
+	if conn != nil {
+		return conn.Close()
 	}
 	return nil
 }
 
 func (c *Client) newDecoder() (media.Decoder, error) {
 	codec := media.Codec(cmp.Or(c.negotiatedCodec(), string(c.cfg.Codec)))
-	return media.NewFFmpegDecoder(media.DecoderConfig{
+	return media.NewDecoder(media.DecoderConfig{
 		Codec:     codec,
 		FFmpegBin: c.cfg.FFmpegBin,
 	})
@@ -234,27 +259,40 @@ func (c *Client) negotiatedCodec() string {
 	return c.serverHello.Codec
 }
 
-func (c *Client) performHandshake(ctx context.Context, pipe *ssh.Pipe) (protocol.ServerHello, error) {
+func (c *Client) preferredCodecs() []string {
+	if c.cfg.Codec != "" {
+		return media.PreferredCodecs(c.cfg.Codec)
+	}
+	if c.isLocal() {
+		return media.PreferredCodecs(media.CodecRaw)
+	}
+	return media.PreferredCodecs(media.DefaultCodec)
+}
+
+func (c *Client) performHandshake(ctx context.Context, conn io.ReadWriteCloser) (protocol.ServerHello, error) {
 	stopCancel := context.AfterFunc(ctx, func() {
-		_ = pipe.Close()
+		_ = conn.Close()
 	})
 	defer stopCancel()
 
 	req := protocol.ClientHello{
 		Version:  protocol.Version,
 		Viewport: c.cfg.Viewport,
-		Codecs:   media.PreferredCodecs(c.cfg.Codec),
+		Codecs:   c.preferredCodecs(),
 	}
-	hello, err := transport.ClientHandshake(ctx, pipe, req)
+	hello, err := transport.ClientHandshake(ctx, conn, req)
 	if err != nil {
-		_ = pipe.Close()
+		_ = conn.Close()
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return protocol.ServerHello{}, ctxErr
 		}
-		if stderr := strings.TrimSpace(pipe.Stderr()); stderr != "" {
-			return protocol.ServerHello{}, fmt.Errorf("handshake with %s failed: %w (ssh stderr: %s)", c.cfg.Host, err, stderr)
+		target := cmp.Or(c.cfg.Host, "local host daemon")
+		if sp, ok := conn.(stderrProvider); ok {
+			if stderr := strings.TrimSpace(sp.Stderr()); stderr != "" {
+				return protocol.ServerHello{}, fmt.Errorf("handshake with %s failed: %w (ssh stderr: %s)", target, err, stderr)
+			}
 		}
-		return protocol.ServerHello{}, fmt.Errorf("handshake with %s failed: %w", c.cfg.Host, err)
+		return protocol.ServerHello{}, fmt.Errorf("handshake with %s failed: %w", target, err)
 	}
 	return hello, nil
 }

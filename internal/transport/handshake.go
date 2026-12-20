@@ -18,7 +18,7 @@ const (
 	frameTypeVideo       byte = 4
 
 	frameHeaderSize     = 5
-	maxFramePayloadSize = 16 << 20
+	maxFramePayloadSize = 64 << 20
 )
 
 type rawFrame struct {

@@ -26,6 +26,149 @@ import (
 	"github.com/lw396/termcast-browser/internal/transport"
 )
 
+func TestAttachLocalModeNegotiatesRawWithoutSSHOrFFmpeg(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	sockPath := filepath.Join(t.TempDir(), "local.sock")
+	startRawSolidBlueDaemon(t, ctx, sockPath)
+
+	out := &syncBuffer{}
+	runCtx, runCancel := context.WithCancel(ctx)
+	client := attach.NewClient(attach.Config{
+		SSHBin:     "/nonexistent-ssh-must-not-run",
+		SocketPath: sockPath,
+		FFmpegBin:  "/nonexistent-ffmpeg-must-not-run",
+		Stdout:     out,
+		DialLocal: func(dialCtx context.Context) (io.ReadWriteCloser, error) {
+			return serve.DialSocket(dialCtx, sockPath)
+		},
+	})
+	t.Cleanup(func() { _ = client.Close() })
+
+	hello, err := client.Connect(ctx)
+	if err != nil {
+		t.Fatalf("local client.Connect() error = %v", err)
+	}
+	if hello.Version != protocol.Version || hello.Codec != string(media.CodecRaw) {
+		t.Fatalf("local ServerHello = %+v, want version=%d codec=raw", hello, protocol.Version)
+	}
+
+	runDone := make(chan error, 1)
+	go func() { runDone <- client.Run(runCtx) }()
+
+	waitForMatchingKittyBlueFrame(t, out)
+	runCancel()
+	if err := <-runDone; err != nil {
+		t.Fatalf("local client.Run() shutdown error = %v", err)
+	}
+}
+
+func startRawSolidBlueDaemon(t *testing.T, ctx context.Context, sockPath string) {
+	t.Helper()
+	daemon, err := serve.NewDaemon(serve.DaemonConfig{
+		SocketPath: sockPath,
+		OnSession: func(sessCtx context.Context, vs *serve.ViewingSession) error {
+			enc, err := media.NewEncoder(media.EncoderConfig{
+				Codec:     media.Codec(vs.ServerHello.Codec),
+				FFmpegBin: "/nonexistent-ffmpeg-must-not-run",
+			})
+			if err != nil {
+				return err
+			}
+			defer enc.Close()
+
+			rgba := makeSolidBlueRGBA(64, 48)
+			pkt, err := enc.Encode(&media.Frame{
+				Width: 64, Height: 48, Stride: 64 * 4, Format: media.PixelFormatRGBA,
+				Data: rgba, Timestamp: 16 * time.Millisecond,
+			})
+			if err != nil {
+				return err
+			}
+			if err := vs.Session.SendVideo(sessCtx, transport.VideoPacket{
+				Codec: string(pkt.Codec), Data: pkt.Data, Timestamp: pkt.Timestamp, KeyFrame: pkt.KeyFrame,
+			}); err != nil {
+				return err
+			}
+			<-sessCtx.Done()
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewDaemon() error = %v", err)
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- daemon.Run(runCtx) }()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	select {
+	case <-daemon.Ready():
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for raw test daemon")
+	}
+}
+
+func TestAttachRemoteModeDefaultCodecStaysH264(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping subprocess build test in short mode")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	env := newAttachTestEnv(t, ctx)
+	startTestDaemon(t, ctx, env.sockPath)
+
+	client := attach.NewClient(attach.Config{
+		Host:       "local-test-host",
+		SSHBin:     env.sshHelper,
+		RemoteBin:  env.binPath,
+		SocketPath: env.sockPath,
+	})
+	t.Cleanup(func() { _ = client.Close() })
+
+	hello, err := client.Connect(ctx)
+	if err != nil {
+		t.Fatalf("remote client.Connect() error = %v", err)
+	}
+	if hello.Version != protocol.Version || hello.Codec != string(media.CodecH264) {
+		t.Fatalf("remote ServerHello = %+v, want version=%d codec=h264", hello, protocol.Version)
+	}
+}
+
+func TestAttachLocalModePreemptsPreviousSession(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	sockPath := filepath.Join(t.TempDir(), "preempt.sock")
+	startTestDaemon(t, ctx, sockPath)
+
+	c1 := attach.NewClient(attach.Config{SocketPath: sockPath})
+	t.Cleanup(func() { _ = c1.Close() })
+	hello1, err := c1.Connect(ctx)
+	if err != nil {
+		t.Fatalf("c1.Connect() error = %v", err)
+	}
+	if hello1.Codec != string(media.CodecRaw) {
+		t.Fatalf("c1 ServerHello.Codec = %q, want raw", hello1.Codec)
+	}
+	assertInitialStateAndVideo(t, ctx, c1, initialExpect{pageID: "page-1", codec: "raw", seq: 1})
+
+	c2 := attach.NewClient(attach.Config{SocketPath: sockPath})
+	t.Cleanup(func() { _ = c2.Close() })
+	if _, err := c2.Connect(ctx); err != nil {
+		t.Fatalf("c2.Connect() error = %v", err)
+	}
+	assertInitialStateAndVideo(t, ctx, c2, initialExpect{pageID: "page-2", codec: "raw", seq: 2})
+	assertClientPreempted(t, ctx, c1)
+}
+
 func TestAttachEndToEndWithSSHBinSeam(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping subprocess build test in short mode")

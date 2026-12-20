@@ -1,11 +1,15 @@
 package cli
 
 import (
+	"cmp"
+	"context"
 	"fmt"
+	"io"
 	"os"
 
 	"github.com/lw396/termcast-browser/internal/attach"
 	"github.com/lw396/termcast-browser/internal/media"
+	"github.com/lw396/termcast-browser/internal/serve"
 	"github.com/lw396/termcast-browser/internal/ssh"
 	"github.com/urfave/cli/v2"
 )
@@ -13,15 +17,28 @@ import (
 func attachCommand() *cli.Command {
 	return &cli.Command{
 		Name:      "attach",
-		Usage:     "Open the remote Personal Browser in this terminal over SSH",
-		ArgsUsage: "<ssh-host>",
+		Usage:     "Open the Personal Browser in this terminal (local by default, or over SSH when <ssh-host> is given)",
+		ArgsUsage: "[ssh-host]",
 		Flags:     attachFlags(),
 		Action:    runAttach,
 	}
 }
 
-func attachFlags() []cli.Flag {
+func localAttachFlags() []cli.Flag {
 	return []cli.Flag{
+		&cli.StringFlag{
+			Name:  "socket",
+			Usage: "Override Unix Domain Socket path of the Host Daemon",
+		},
+		&cli.StringFlag{
+			Name:  "codec",
+			Usage: "Preferred video codec (default: raw locally, h264 over SSH; options: raw, h264, vp8)",
+		},
+	}
+}
+
+func attachFlags() []cli.Flag {
+	flags := []cli.Flag{
 		&cli.StringFlag{
 			Name:  "ssh-bin",
 			Usage: "SSH executable used to connect to the remote host",
@@ -32,22 +49,25 @@ func attachFlags() []cli.Flag {
 			Usage: "Path to termcast-browser binary on the remote host",
 			Value: ssh.DefaultRemoteBin,
 		},
-		&cli.StringFlag{
-			Name:  "socket",
-			Usage: "Override remote Unix Domain Socket path passed to connect",
-		},
-		&cli.StringFlag{
-			Name:  "codec",
-			Usage: "Preferred video codec (h264 or vp8)",
-			Value: string(media.DefaultCodec),
-		},
 	}
+	return append(flags, localAttachFlags()...)
+}
+
+func runDefaultAttach(c *cli.Context) error {
+	if c.Args().Present() {
+		arg := c.Args().First()
+		return fmt.Errorf("unknown command %q (use `termcast-browser attach %s` for remote SSH)", arg, arg)
+	}
+	return runLocalAttach(c)
 }
 
 func runAttach(c *cli.Context) error {
+	if c.NArg() > 1 {
+		return fmt.Errorf("too many arguments: expected at most one <ssh-host>")
+	}
 	host := c.Args().First()
 	if host == "" {
-		return fmt.Errorf("missing required <ssh-host> argument")
+		return runLocalAttach(c)
 	}
 
 	return attach.Run(c.Context, attach.Config{
@@ -58,5 +78,21 @@ func runAttach(c *cli.Context) error {
 		Codec:      media.Codec(c.String("codec")),
 		Stdin:      os.Stdin,
 		Stdout:     os.Stdout,
+	})
+}
+
+func runLocalAttach(c *cli.Context) error {
+	socketPath := cmp.Or(c.String("socket"), serve.DefaultSocketPath())
+	return attach.Run(c.Context, attach.Config{
+		SocketPath: socketPath,
+		Codec:      media.Codec(c.String("codec")),
+		Stdin:      os.Stdin,
+		Stdout:     os.Stdout,
+		DialLocal: func(ctx context.Context) (io.ReadWriteCloser, error) {
+			return serve.DialOrStartDaemon(ctx, serve.ConnectConfig{
+				SocketPath: socketPath,
+				AutoStart:  true,
+			})
+		},
 	})
 }

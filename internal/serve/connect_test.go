@@ -14,6 +14,34 @@ import (
 	"github.com/lw396/termcast-browser/internal/transport"
 )
 
+func TestDialOrStartDaemonConnectsExistingDaemon(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	sockPath := filepath.Join(t.TempDir(), "existing.sock")
+	startEchoDaemon(t, ctx, sockPath)
+
+	conn, err := DialOrStartDaemon(ctx, ConnectConfig{
+		SocketPath: sockPath,
+		AutoStart:  false,
+	})
+	if err != nil {
+		t.Fatalf("DialOrStartDaemon() error = %v", err)
+	}
+	defer conn.Close()
+
+	hello, err := transport.ClientHandshake(ctx, conn, protocol.ClientHello{
+		Version: protocol.Version,
+		Codecs:  []string{"raw", "h264", "vp8"},
+	})
+	if err != nil {
+		t.Fatalf("ClientHandshake() error = %v", err)
+	}
+	if hello.Codec != "raw" {
+		t.Fatalf("ServerHello.Codec = %q, want raw", hello.Codec)
+	}
+}
+
 func TestRunConnectNoAutostartFailsFast(t *testing.T) {
 	sockPath := filepath.Join(t.TempDir(), "missing.sock")
 

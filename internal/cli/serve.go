@@ -47,7 +47,7 @@ func serveFlags() []cli.Flag {
 		},
 		&cli.StringFlag{
 			Name:  "codec",
-			Usage: "Video codec (h264 or vp8)",
+			Usage: "Default video codec (h264, vp8, or raw)",
 			Value: string(media.DefaultCodec),
 		},
 	}

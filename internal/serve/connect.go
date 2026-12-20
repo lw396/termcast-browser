@@ -27,10 +27,7 @@ type ConnectConfig struct {
 }
 
 func RunConnect(ctx context.Context, cfg ConnectConfig) error {
-	cfg.SocketPath = cmp.Or(cfg.SocketPath, DefaultSocketPath())
-	cfg.StartTimeout = cmp.Or(cfg.StartTimeout, defaultStartTimeout)
-
-	conn, err := dialOrStartDaemon(ctx, cfg)
+	conn, err := DialOrStartDaemon(ctx, cfg)
 	if err != nil {
 		return err
 	}
@@ -39,7 +36,10 @@ func RunConnect(ctx context.Context, cfg ConnectConfig) error {
 	return bridgeStdio(ctx, conn, cfg)
 }
 
-func dialOrStartDaemon(ctx context.Context, cfg ConnectConfig) (net.Conn, error) {
+func DialOrStartDaemon(ctx context.Context, cfg ConnectConfig) (net.Conn, error) {
+	cfg.SocketPath = cmp.Or(cfg.SocketPath, DefaultSocketPath())
+	cfg.StartTimeout = cmp.Or(cfg.StartTimeout, defaultStartTimeout)
+
 	conn, err := DialSocket(ctx, cfg.SocketPath)
 	if err == nil {
 		return conn, nil

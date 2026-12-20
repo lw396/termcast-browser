@@ -10,14 +10,20 @@ import (
 )
 
 func TestCodecNegotiationAndPreferences(t *testing.T) {
-	if !media.IsSupportedCodec(media.CodecH264) || !media.IsSupportedCodec(media.CodecVP8) || media.IsSupportedCodec("av1") {
+	if !media.IsSupportedCodec(media.CodecRaw) || !media.IsSupportedCodec(media.CodecH264) || !media.IsSupportedCodec(media.CodecVP8) || media.IsSupportedCodec("av1") {
 		t.Fatal("unexpected IsSupportedCodec results")
+	}
+	if got := media.PreferredCodecs(media.CodecRaw); !slices.Equal(got, []string{"raw", "h264", "vp8"}) {
+		t.Fatalf("PreferredCodecs(raw) = %v, want [raw h264 vp8]", got)
 	}
 	if got := media.PreferredCodecs(media.CodecVP8); !slices.Equal(got, []string{"vp8", "h264"}) {
 		t.Fatalf("PreferredCodecs(vp8) = %v, want [vp8 h264]", got)
 	}
 	if got := media.PreferredCodecs(""); !slices.Equal(got, []string{"h264", "vp8"}) {
 		t.Fatalf("PreferredCodecs(\"\") = %v, want [h264 vp8]", got)
+	}
+	if got := media.NegotiateCodec([]string{"raw", "h264", "vp8"}, media.CodecH264); got != media.CodecRaw {
+		t.Fatalf("NegotiateCodec([raw h264 vp8], h264) = %q, want raw", got)
 	}
 	if got := media.NegotiateCodec([]string{"av1", "vp8"}, media.CodecH264); got != media.CodecVP8 {
 		t.Fatalf("NegotiateCodec([av1 vp8], h264) = %q, want vp8", got)

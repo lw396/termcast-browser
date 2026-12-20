@@ -298,7 +298,20 @@ func (d *Daemon) attachAndStream(ctx context.Context, vs *ViewingSession, cdpAdd
 	}
 	defer enc.Close()
 
-	return d.streamSession(ctx, vs.Session, client, enc)
+	var captureFormat string
+	if d.negotiatedCodec(vs) == media.CodecRaw {
+		captureFormat = "png"
+	}
+	return d.streamSession(ctx, sessionStream{
+		sess:          vs.Session,
+		client:        client,
+		enc:           enc,
+		captureFormat: captureFormat,
+	})
+}
+
+func (d *Daemon) negotiatedCodec(vs *ViewingSession) media.Codec {
+	return media.Codec(cmp.Or(vs.ServerHello.Codec, string(d.cfg.Codec)))
 }
 
 func (d *Daemon) newSessionEncoder(vs *ViewingSession, client *chrome.Client) (media.Encoder, error) {
@@ -307,9 +320,8 @@ func (d *Daemon) newSessionEncoder(vs *ViewingSession, client *chrome.Client) (m
 	if focused, ok := client.FocusedPage(); ok && focused.Width > 0 && focused.Height > 0 {
 		width, height = focused.Width, focused.Height
 	}
-	codec := media.Codec(cmp.Or(vs.ServerHello.Codec, string(d.cfg.Codec)))
-	return media.NewFFmpegEncoder(media.EncoderConfig{
-		Codec:     codec,
+	return media.NewEncoder(media.EncoderConfig{
+		Codec:     d.negotiatedCodec(vs),
 		Width:     width,
 		Height:    height,
 		FFmpegBin: d.cfg.FFmpegBin,
@@ -323,33 +335,42 @@ func applyInitialViewport(ctx context.Context, client *chrome.Client, vp protoco
 	return client.SetViewport(ctx, vp)
 }
 
-func (d *Daemon) streamSession(ctx context.Context, sess transport.Session, client *chrome.Client, enc media.Encoder) error {
+type sessionStream struct {
+	sess          transport.Session
+	client        *chrome.Client
+	enc           media.Encoder
+	captureFormat string
+}
+
+func (d *Daemon) streamSession(ctx context.Context, stream sessionStream) error {
 	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	frames, err := client.StartCapture(streamCtx)
+	frames, err := stream.client.StartCaptureWithOptions(streamCtx, chrome.CaptureOptions{
+		Format: stream.captureFormat,
+	})
 	if err != nil {
 		return fmt.Errorf("%w: %v", errBrowserDisconnected, err)
 	}
 
-	stateCh, unsubState := client.WatchState()
+	stateCh, unsubState := stream.client.WatchState()
 	defer unsubState()
 
 	var browserDropped atomic.Bool
 	var wg sync.WaitGroup
-	wg.Go(func() { watchBrowserDrop(streamCtx, client.Done(), &browserDropped, cancel) })
-	wg.Go(func() { d.pumpWorkspaceStates(streamCtx, sess, stateCh) })
+	wg.Go(func() { watchBrowserDrop(streamCtx, stream.client.Done(), &browserDropped, cancel) })
+	wg.Go(func() { d.pumpWorkspaceStates(streamCtx, stream.sess, stateCh) })
 
 	videoErrCh := make(chan error, 1)
 	wg.Go(func() {
-		err := pumpCapturedFrames(streamCtx, sess, frames, enc)
+		err := pumpCapturedFrames(streamCtx, stream.sess, frames, stream.enc)
 		videoErrCh <- err
 		if err != nil {
 			cancel()
 		}
 	})
 
-	ctrlErr := d.pumpControlMessages(streamCtx, sess, client)
+	ctrlErr := d.pumpControlMessages(streamCtx, stream.sess, stream.client)
 	cancel()
 	wg.Wait()
 

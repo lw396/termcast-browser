@@ -23,6 +23,7 @@ const (
 type Codec string
 
 const (
+	CodecRaw     Codec = "raw"
 	CodecH264    Codec = "h264"
 	CodecVP8     Codec = "vp8"
 	DefaultCodec Codec = CodecH264
@@ -49,6 +50,9 @@ var supportedCodecs = map[Codec]codecSpec{
 }
 
 func IsSupportedCodec(codec Codec) bool {
+	if codec == CodecRaw {
+		return true
+	}
 	_, ok := supportedCodecs[codec]
 	return ok
 }

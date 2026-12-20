@@ -34,6 +34,7 @@ type fakeCDPServer struct {
 	conn          *websocket.Conn
 	ackCh         chan int64
 	startCh       chan struct{}
+	startParams   chan map[string]any
 	screenshotPNG []byte
 }
 
@@ -42,6 +43,7 @@ func newFakeCDPServer(t *testing.T, screenshotColor color.RGBA) *fakeCDPServer {
 	f := &fakeCDPServer{
 		ackCh:         make(chan int64, 32),
 		startCh:       make(chan struct{}, 1),
+		startParams:   make(chan map[string]any, 4),
 		screenshotPNG: encodeSolidPNG(t, image.Pt(16, 16), screenshotColor),
 	}
 
@@ -95,6 +97,10 @@ func (f *fakeCDPServer) respond(ctx context.Context, conn *websocket.Conn, req f
 		result = map[string]any{}
 		select {
 		case f.startCh <- struct{}{}:
+		default:
+		}
+		select {
+		case f.startParams <- req.Params:
 		default:
 		}
 	case "Page.screencastFrameAck":
@@ -160,6 +166,37 @@ func (f *fakeCDPServer) sendSizedScreencastFrame(t *testing.T, ctx context.Conte
 	f.mu.Unlock()
 	if err != nil {
 		t.Fatalf("write screencast event error = %v", err)
+	}
+}
+
+func TestScreencastUsesPNGFormatWhenRequested(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	fake := newFakeCDPServer(t, color.RGBA{R: 224, G: 32, B: 32, A: 255})
+	client := chrome.NewClient(fake.srv.URL)
+	t.Cleanup(func() { _ = client.Close() })
+	if err := client.Connect(ctx); err != nil {
+		t.Fatalf("Connect() error = %v", err)
+	}
+
+	if _, err := client.StartCaptureWithOptions(ctx, chrome.CaptureOptions{
+		Format:             "png",
+		FirstFrameFallback: time.Second,
+	}); err != nil {
+		t.Fatalf("StartCaptureWithOptions(png) error = %v", err)
+	}
+
+	select {
+	case params := <-fake.startParams:
+		if got, _ := params["format"].(string); got != "png" {
+			t.Fatalf("Page.startScreencast format = %q, want png", got)
+		}
+		if _, hasQuality := params["quality"]; hasQuality {
+			t.Fatalf("Page.startScreencast png unexpectedly set quality: %+v", params)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Page.startScreencast params")
 	}
 }
 

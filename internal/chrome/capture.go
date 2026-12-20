@@ -34,6 +34,7 @@ type CapturedFrame struct {
 
 type CaptureOptions struct {
 	FirstFrameFallback time.Duration
+	Format             string
 }
 
 type rawScreencastFrame struct {
@@ -194,7 +195,7 @@ func (c *Client) StartCaptureWithOptions(ctx context.Context, opts CaptureOption
 	unsub := c.subscribe("Page.screencastFrame", runner.handleEvent)
 	focusCh, unsubFocus := c.watchFocus()
 	viewportCh, unsubViewport := c.watchViewport()
-	if err := c.startScreencastCommand(ctx, sessionID); err != nil {
+	if err := c.startScreencastCommand(ctx, sessionID, runner.opts.Format); err != nil {
 		unsubViewport()
 		unsubFocus()
 		unsub()
@@ -351,7 +352,7 @@ func (r *captureRunner) focusAndFallbackLoop(ctx context.Context, sig captureSig
 			}
 			prevSession, _ := r.swapSession(nextSession)
 			r.client.stopScreencastBestEffort(prevSession)
-			_ = r.client.startScreencastCommand(ctx, nextSession)
+			_ = r.client.startScreencastCommand(ctx, nextSession, r.opts.Format)
 			timer.Reset(r.opts.FirstFrameFallback)
 		case <-sig.viewport:
 			r.bumpGeneration()
@@ -370,15 +371,19 @@ func (r *captureRunner) focusAndFallbackLoop(ctx context.Context, sig captureSig
 	}
 }
 
-func (c *Client) startScreencastCommand(ctx context.Context, sessionID string) error {
+func (c *Client) startScreencastCommand(ctx context.Context, sessionID, format string) error {
+	format = cmp.Or(format, defaultScreencastFormat)
+	params := map[string]any{
+		"format":        format,
+		"everyNthFrame": defaultEveryNthFrame,
+	}
+	if format == defaultScreencastFormat {
+		params["quality"] = defaultScreencastQuality
+	}
 	_, err := c.call(ctx, cdpRequest{
 		Method:    "Page.startScreencast",
 		SessionID: sessionID,
-		Params: map[string]any{
-			"format":        defaultScreencastFormat,
-			"quality":       defaultScreencastQuality,
-			"everyNthFrame": defaultEveryNthFrame,
-		},
+		Params:    params,
 	})
 	if err != nil {
 		return fmt.Errorf("chrome: Page.startScreencast: %w", err)
@@ -397,6 +402,7 @@ func (c *Client) stopScreencastBestEffort(sessionID string) {
 
 func normalizeCaptureOptions(opts CaptureOptions) CaptureOptions {
 	opts.FirstFrameFallback = cmp.Or(opts.FirstFrameFallback, defaultFallbackDelay)
+	opts.Format = cmp.Or(opts.Format, defaultScreencastFormat)
 	return opts
 }
 

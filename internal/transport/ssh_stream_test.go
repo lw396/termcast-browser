@@ -183,6 +183,35 @@ func TestStreamSessionSlowWriterDropsOldVideoAndPrioritizesControl(t *testing.T)
 	}
 }
 
+func TestStreamSessionLargeRawVideoPacket(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	clientSess, serverSess := newHandshakedSessions(t, ctx)
+
+	// Exceeds legacy 16 MiB limit to ensure 4K/HiDPI raw RGBA frames transfer cleanly.
+	payload := make([]byte, 20<<20)
+	payload[0] = 0xAA
+	payload[len(payload)-1] = 0x55
+
+	if err := serverSess.SendVideo(ctx, VideoPacket{
+		Codec:     "raw",
+		Data:      payload,
+		Timestamp: 16 * time.Millisecond,
+		KeyFrame:  true,
+	}); err != nil {
+		t.Fatalf("SendVideo(large raw) error = %v", err)
+	}
+
+	got, err := clientSess.RecvVideo(ctx)
+	if err != nil {
+		t.Fatalf("RecvVideo(large raw) error = %v", err)
+	}
+	if got.Codec != "raw" || len(got.Data) != len(payload) || got.Data[0] != 0xAA || got.Data[len(got.Data)-1] != 0x55 {
+		t.Fatalf("RecvVideo(large raw) = codec:%q len:%d, want codec:raw len:%d", got.Codec, len(got.Data), len(payload))
+	}
+}
+
 func TestStreamSessionSendVideoFailsWhenClosed(t *testing.T) {
 	clientConn, serverConn := newPipePair(t)
 	sess := NewStreamSession(clientConn)

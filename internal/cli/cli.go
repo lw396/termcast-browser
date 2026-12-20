@@ -10,8 +10,10 @@ import (
 func Run(ctx context.Context, args []string) error {
 	app := &cli.App{
 		Name:   "termcast-browser",
-		Usage:  "Remote personal browser shared by human and AI agents inside your terminal",
+		Usage:  "Personal browser shared by human and AI agents inside your terminal",
 		Writer: os.Stdout,
+		Flags:  localAttachFlags(),
+		Action: runDefaultAttach,
 		Commands: []*cli.Command{
 			serveCommand(),
 			connectCommand(),
