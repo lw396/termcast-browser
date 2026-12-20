@@ -89,6 +89,7 @@ type managedPage struct {
 	agentPaused bool
 	width       int
 	height      int
+	zoom        float64
 }
 
 type cdpTargetInfo struct {
@@ -124,6 +125,7 @@ type Client struct {
 	pageOrder        []string
 	sessionToPage    map[string]string
 	lastViewport     protocol.ResizeEvent
+	zoomFactor       float64
 	stateWatchers    map[int64]chan protocol.WorkspaceState
 	focusWatchers    map[int64]chan string
 	viewportWatchers map[int64]chan struct{}

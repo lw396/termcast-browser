@@ -307,29 +307,39 @@ func (c *Client) updateSessionMetrics(sessionID string, width, height int) {
 	c.updatePageMetrics(pageID, width, height)
 }
 
-func (c *Client) expectedUserViewport(sessionID string) (int, int) {
+type expectedViewport struct {
+	css  pageMetrics
+	phys pageMetrics
+}
+
+func (c *Client) expectedUserViewport(sessionID string) expectedViewport {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.lastViewport.Width <= 0 || c.lastViewport.Height <= 0 {
-		return 0, 0
+		return expectedViewport{}
 	}
 	pageID := c.sessionToPage[sessionID]
 	page := c.pages[pageID]
 	if page == nil || page.kind != protocol.WorkspaceUser {
-		return 0, 0
+		return expectedViewport{}
 	}
-	return c.lastViewport.Width, c.lastViewport.Height
+	eff := effectiveViewport(c.lastViewport, c.zoomFactor)
+	return expectedViewport{
+		css:  pageMetrics{width: eff.Width, height: eff.Height},
+		phys: physicalViewportSize(eff),
+	}
 }
 
-func (c *Client) recordViewport(evt protocol.ResizeEvent) {
+func (c *Client) recordViewport(base, eff protocol.ResizeEvent) {
 	c.mu.Lock()
-	c.lastViewport = evt
+	c.lastViewport = base
 	if page, ok := c.pages[c.focusedPageID]; ok {
-		page.width = evt.Width
-		page.height = evt.Height
+		page.width = eff.Width
+		page.height = eff.Height
 	}
 	c.mu.Unlock()
 	c.notifyViewport()
+	c.notifyState()
 }
 
 func (c *Client) notifyViewport() {

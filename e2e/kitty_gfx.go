@@ -25,6 +25,8 @@ type CapturedKittyFrame struct {
 	Medium       string
 	Width        int
 	Height       int
+	Cols         int
+	Rows         int
 	RGBA         []byte
 	ResourcePath string
 }
@@ -37,6 +39,8 @@ type VirtualKittyTerminal struct {
 	inlineActive  bool
 	inlineWidth   int
 	inlineHeight  int
+	inlineCols    int
+	inlineRows    int
 	inlinePayload strings.Builder
 	Frames        []CapturedKittyFrame
 	QueriesSeen   []string
@@ -135,6 +139,8 @@ func (v *VirtualKittyTerminal) handleQuery(params map[string]string, payload str
 type kittyTransmitMeta struct {
 	width  int
 	height int
+	cols   int
+	rows   int
 }
 
 func (v *VirtualKittyTerminal) handleTransmitStart(params map[string]string, payload string) {
@@ -143,7 +149,9 @@ func (v *VirtualKittyTerminal) handleTransmitStart(params map[string]string, pay
 	if w <= 0 || h <= 0 {
 		return
 	}
-	meta := kittyTransmitMeta{width: w, height: h}
+	cols, _ := strconv.Atoi(params["c"])
+	rows, _ := strconv.Atoi(params["r"])
+	meta := kittyTransmitMeta{width: w, height: h, cols: cols, rows: rows}
 
 	switch params["t"] {
 	case "s":
@@ -157,6 +165,8 @@ func (v *VirtualKittyTerminal) handleTransmitStart(params map[string]string, pay
 		v.inlineActive = true
 		v.inlineWidth = w
 		v.inlineHeight = h
+		v.inlineCols = cols
+		v.inlineRows = rows
 		v.inlinePayload.Reset()
 		v.inlinePayload.WriteString(payload)
 		if params["m"] == "0" || params["m"] == "" {
@@ -179,6 +189,8 @@ func (v *VirtualKittyTerminal) captureSHMFrame(meta kittyTransmitMeta, payload s
 		Medium:       "s",
 		Width:        meta.width,
 		Height:       meta.height,
+		Cols:         meta.cols,
+		Rows:         meta.rows,
 		RGBA:         rgba,
 		ResourcePath: shmPath,
 	})
@@ -198,6 +210,8 @@ func (v *VirtualKittyTerminal) captureFileFrame(meta kittyTransmitMeta, payload 
 		Medium:       "f",
 		Width:        meta.width,
 		Height:       meta.height,
+		Cols:         meta.cols,
+		Rows:         meta.rows,
 		RGBA:         rgba,
 		ResourcePath: filePath,
 	})
@@ -213,6 +227,8 @@ func (v *VirtualKittyTerminal) finishInlineFrame() {
 		Medium: "d",
 		Width:  v.inlineWidth,
 		Height: v.inlineHeight,
+		Cols:   v.inlineCols,
+		Rows:   v.inlineRows,
 		RGBA:   rgba,
 	})
 }
@@ -249,7 +265,7 @@ func (f CapturedKittyFrame) SamplePixel(pt image.Point) color.RGBA {
 func ExtractInlineKittyFrames(stream string) []CapturedKittyFrame {
 	var frames []CapturedKittyFrame
 	rest := stream
-	var w, h int
+	var w, h, cols, rows int
 	var b64 strings.Builder
 	inFrame := false
 
@@ -269,6 +285,8 @@ func ExtractInlineKittyFrames(stream string) []CapturedKittyFrame {
 		if params["a"] == "T" && params["f"] == "32" && params["t"] == "d" && params["o"] == "z" {
 			w, _ = strconv.Atoi(params["s"])
 			h, _ = strconv.Atoi(params["v"])
+			cols, _ = strconv.Atoi(params["c"])
+			rows, _ = strconv.Atoi(params["r"])
 			b64.Reset()
 			inFrame = true
 		}
@@ -280,7 +298,7 @@ func ExtractInlineKittyFrames(stream string) []CapturedKittyFrame {
 			inFrame = false
 			rgba, err := inflateZlibBase64(b64.String())
 			if err == nil && w > 0 && h > 0 && len(rgba) == w*h*4 {
-				frames = append(frames, CapturedKittyFrame{Medium: "d", Width: w, Height: h, RGBA: rgba})
+				frames = append(frames, CapturedKittyFrame{Medium: "d", Width: w, Height: h, Cols: cols, Rows: rows, RGBA: rgba})
 			}
 		}
 	}

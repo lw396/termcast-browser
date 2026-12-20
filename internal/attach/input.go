@@ -192,6 +192,12 @@ func (v *viewerRuntime) handleShortcut(ctx context.Context, sc term.ShortcutKind
 			Space:  focused.EffectiveSpace(),
 			Paused: !focused.AgentPaused,
 		})
+	case term.ShortcutZoomIn:
+		return v.sendZoom(ctx, ws, protocol.ZoomIn)
+	case term.ShortcutZoomOut:
+		return v.sendZoom(ctx, ws, protocol.ZoomOut)
+	case term.ShortcutZoomReset:
+		return v.sendZoom(ctx, ws, protocol.ZoomReset)
 	}
 	return nil
 }
@@ -281,6 +287,16 @@ func (v *viewerRuntime) sendTakeover(ctx context.Context, evt protocol.TakeoverE
 	return v.sess.SendControl(ctx, protocol.ControlMessage{
 		Type:     protocol.MessageTypeTakeover,
 		Takeover: &evt,
+	})
+}
+
+func (v *viewerRuntime) sendZoom(ctx context.Context, ws protocol.WorkspaceState, action protocol.ZoomAction) error {
+	if focused, ok := ws.FocusedPage(); ok && focused.Kind != protocol.WorkspaceUser {
+		return nil
+	}
+	return v.sess.SendControl(ctx, protocol.ControlMessage{
+		Type: protocol.MessageTypeZoom,
+		Zoom: &protocol.ZoomEvent{Action: action},
 	})
 }
 

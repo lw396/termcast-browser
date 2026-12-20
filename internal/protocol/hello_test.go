@@ -1,10 +1,17 @@
 package protocol
 
-import "testing"
+import (
+	json "encoding/json/v2"
+	"slices"
+	"strings"
+	"testing"
+)
 
 func TestHelloRoundTrip(t *testing.T) {
 	t.Run("ClientHello", testClientHelloRoundTrip)
 	t.Run("ServerHello", testServerHelloRoundTrip)
+	t.Run("QUICBootstrap", testQUICBootstrapRoundTrip)
+	t.Run("Phase1Compatibility", testPhase1HelloCompatibility)
 }
 
 func testClientHelloRoundTrip(t *testing.T) {
@@ -17,14 +24,17 @@ func testClientHelloRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Marshal() error = %v", err)
 	}
+	if strings.Contains(string(raw), `"quic"`) {
+		t.Fatalf("expected quic=false to be omitted from %s", raw)
+	}
 	got, err := UnmarshalClientHello(raw)
 	if err != nil {
 		t.Fatalf("UnmarshalClientHello() error = %v", err)
 	}
-	if got.Version != orig.Version || got.Viewport != orig.Viewport {
+	if got.Version != orig.Version || got.Viewport != orig.Viewport || got.QUIC != orig.QUIC {
 		t.Fatalf("got = %+v, want %+v", got, orig)
 	}
-	if len(got.Codecs) != 2 || got.Codecs[0] != "h264" || got.Codecs[1] != "vp8" {
+	if !slices.Equal(got.Codecs, orig.Codecs) {
 		t.Fatalf("Codecs = %v, want %v", got.Codecs, orig.Codecs)
 	}
 }
@@ -38,11 +48,102 @@ func testServerHelloRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Marshal() error = %v", err)
 	}
+	if strings.Contains(string(raw), `"quic"`) {
+		t.Fatalf("expected nil quic bootstrap to be omitted from %s", raw)
+	}
 	got, err := UnmarshalServerHello(raw)
 	if err != nil {
 		t.Fatalf("UnmarshalServerHello() error = %v", err)
 	}
 	if got != orig {
 		t.Fatalf("got = %+v, want %+v", got, orig)
+	}
+}
+
+func testQUICBootstrapRoundTrip(t *testing.T) {
+	client := ClientHello{
+		Version: Version,
+		Codecs:  []string{"h264"},
+		QUIC:    true,
+	}
+	rawClient, err := client.Marshal()
+	if err != nil {
+		t.Fatalf("ClientHello.Marshal() error = %v", err)
+	}
+	gotClient, err := UnmarshalClientHello(rawClient)
+	if err != nil {
+		t.Fatalf("UnmarshalClientHello() error = %v", err)
+	}
+	if !gotClient.QUIC {
+		t.Fatalf("got ClientHello.QUIC = false, want true")
+	}
+
+	server := ServerHello{
+		Version: Version,
+		Codec:   "h264",
+		QUIC: &QUICBootstrap{
+			Addrs:      []string{"100.64.0.10:9223", "192.168.1.5:9223"},
+			Port:       9223,
+			SPKISHA256: "abcdef0123456789",
+			Token:      "one-time-token",
+		},
+	}
+	rawServer, err := server.Marshal()
+	if err != nil {
+		t.Fatalf("ServerHello.Marshal() error = %v", err)
+	}
+	gotServer, err := UnmarshalServerHello(rawServer)
+	if err != nil {
+		t.Fatalf("UnmarshalServerHello() error = %v", err)
+	}
+	if gotServer.QUIC == nil {
+		t.Fatalf("got ServerHello.QUIC = nil, want %+v", server.QUIC)
+	}
+	if !slices.Equal(gotServer.QUIC.Addrs, server.QUIC.Addrs) ||
+		gotServer.QUIC.Port != server.QUIC.Port ||
+		gotServer.QUIC.SPKISHA256 != server.QUIC.SPKISHA256 ||
+		gotServer.QUIC.Token != server.QUIC.Token {
+		t.Fatalf("got ServerHello.QUIC = %+v, want %+v", gotServer.QUIC, server.QUIC)
+	}
+}
+
+func testPhase1HelloCompatibility(t *testing.T) {
+	type phase1ClientHello struct {
+		Version  int      `json:"version"`
+		Viewport Viewport `json:"viewport,omitzero"`
+		Codecs   []string `json:"codecs,omitempty"`
+	}
+	type phase1ServerHello struct {
+		Version int    `json:"version"`
+		Codec   string `json:"codec,omitempty"`
+		Error   string `json:"error,omitempty"`
+	}
+
+	p2ClientRaw, err := (ClientHello{Version: Version, Codecs: []string{"h264"}, QUIC: true}).Marshal()
+	if err != nil {
+		t.Fatalf("Marshal() error = %v", err)
+	}
+	var p1Client phase1ClientHello
+	if err := json.Unmarshal(p2ClientRaw, &p1Client); err != nil {
+		t.Fatalf("Phase 1 unmarshal of Phase 2 ClientHello failed: %v", err)
+	}
+	if p1Client.Version != Version || !slices.Equal(p1Client.Codecs, []string{"h264"}) {
+		t.Fatalf("p1Client = %+v", p1Client)
+	}
+
+	p2ServerRaw, err := (ServerHello{
+		Version: Version,
+		Codec:   "h264",
+		QUIC:    &QUICBootstrap{Addrs: []string{"127.0.0.1:9223"}, Port: 9223, SPKISHA256: "abc", Token: "tok"},
+	}).Marshal()
+	if err != nil {
+		t.Fatalf("Marshal() error = %v", err)
+	}
+	var p1Server phase1ServerHello
+	if err := json.Unmarshal(p2ServerRaw, &p1Server); err != nil {
+		t.Fatalf("Phase 1 unmarshal of Phase 2 ServerHello failed: %v", err)
+	}
+	if p1Server.Version != Version || p1Server.Codec != "h264" {
+		t.Fatalf("p1Server = %+v", p1Server)
 	}
 }

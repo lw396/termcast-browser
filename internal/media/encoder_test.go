@@ -85,6 +85,68 @@ func TestFFmpegEncoderReconfigureResolution(t *testing.T) {
 	assertFrameColor(t, out2, frameExpectation{size: large, color: blue})
 }
 
+func TestFFmpegEncoderRequestKeyFrame(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real ffmpeg keyframe test in short mode")
+	}
+
+	size := image.Pt(128, 96)
+	for _, codec := range []media.Codec{media.CodecH264, media.CodecVP8} {
+		t.Run(string(codec), func(t *testing.T) {
+			enc, err := media.NewFFmpegEncoder(media.EncoderConfig{
+				Codec:  codec,
+				Width:  size.X,
+				Height: size.Y,
+				FPS:    30,
+			})
+			if err != nil {
+				t.Fatalf("NewFFmpegEncoder(%s) error = %v", codec, err)
+			}
+			defer enc.Close()
+
+			var requester media.KeyFrameRequester = enc
+			red := color.RGBA{R: 220, G: 30, B: 40, A: 255}
+			if _, err := enc.Encode(makeSolidFrame(size, red, 0)); err != nil {
+				t.Fatalf("Encode(1) error = %v", err)
+			}
+
+			// Second frame is normally a delta frame; a fresh decoder awaits a keyframe.
+			delta, err := enc.Encode(makeSolidFrame(size, red, 33*time.Millisecond))
+			if err != nil {
+				t.Fatalf("Encode(2) error = %v", err)
+			}
+			freshDec, err := media.NewFFmpegDecoder(media.DecoderConfig{Codec: codec})
+			if err != nil {
+				t.Fatalf("NewFFmpegDecoder(%s) error = %v", codec, err)
+			}
+			defer freshDec.Close()
+
+			if !delta.KeyFrame {
+				if _, err := freshDec.Decode(delta); err == nil {
+					t.Fatal("fresh decoder decoded non-keyframe delta, want ErrAwaitingKeyFrame")
+				}
+			}
+
+			// RequestKeyFrame forces the next frame to be a self-contained keyframe with stream header.
+			requester.RequestKeyFrame()
+			green := color.RGBA{R: 30, G: 210, B: 50, A: 255}
+			forced, err := enc.Encode(makeSolidFrame(size, green, 66*time.Millisecond))
+			if err != nil {
+				t.Fatalf("Encode(forced keyframe) error = %v", err)
+			}
+			if !forced.KeyFrame {
+				t.Fatal("expected forced frame to be a keyframe")
+			}
+
+			out, err := freshDec.Decode(forced)
+			if err != nil {
+				t.Fatalf("fresh decoder Decode(forced keyframe) error = %v", err)
+			}
+			assertFrameColor(t, out, frameExpectation{size: size, color: green})
+		})
+	}
+}
+
 func newTestCodecPair(t *testing.T, codec media.Codec, size image.Point) (*media.FFmpegEncoder, *media.FFmpegDecoder) {
 	t.Helper()
 	enc, err := media.NewFFmpegEncoder(media.EncoderConfig{

@@ -187,6 +187,9 @@ func matchLocalShortcut(cps kittyCodepoints, mods protocol.Modifiers) ShortcutKi
 		}
 		return ShortcutNextTab
 	}
+	if sc := matchZoomShortcut(cps, mods); sc != ShortcutNone {
+		return sc
+	}
 	if mods&protocol.ModShift == 0 {
 		return ShortcutNone
 	}
@@ -206,6 +209,27 @@ func matchLocalShortcut(cps kittyCodepoints, mods protocol.Modifiers) ShortcutKi
 	default:
 		return ShortcutNone
 	}
+}
+
+func matchZoomShortcut(cps kittyCodepoints, mods protocol.Modifiers) ShortcutKind {
+	const (
+		kittyKP0        = 57399
+		kittyKPSubtract = 57412
+		kittyKPAdd      = 57413
+	)
+	if cps.key == '+' || cps.key == '=' || cps.shifted == '+' || cps.base == '=' || cps.key == kittyKPAdd {
+		return ShortcutZoomIn
+	}
+	if mods&protocol.ModShift != 0 {
+		return ShortcutNone
+	}
+	if cps.key == '-' || cps.base == '-' || cps.key == kittyKPSubtract {
+		return ShortcutZoomOut
+	}
+	if cps.key == '0' || cps.base == '0' || cps.key == kittyKP0 {
+		return ShortcutZoomReset
+	}
+	return ShortcutNone
 }
 
 func lowerASCIICodepoint(cp int) rune {

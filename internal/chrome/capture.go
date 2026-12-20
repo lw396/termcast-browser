@@ -313,19 +313,30 @@ func (r *captureRunner) decodeLoop(ctx context.Context) {
 
 func (r *captureRunner) isStaleFrame(raw rawScreencastFrame, frame CapturedFrame) bool {
 	got := pageMetrics{width: frame.Width, height: frame.Height}
-	if expW, expH := r.client.expectedUserViewport(raw.sessionID); expW > 0 && expH > 0 {
-		exp := pageMetrics{width: expW, height: expH}
-		if raw.meta.width > 0 && raw.meta.height > 0 && !dimsNear(raw.meta, exp) {
+	if exp := r.client.expectedUserViewport(raw.sessionID); exp.css.width > 0 && exp.css.height > 0 {
+		if raw.meta.width > 0 && raw.meta.height > 0 && !dimsNear(raw.meta, exp.css) {
 			return true
 		}
-		if !dimsNear(got, exp) {
-			return true
-		}
+		// Screencast frames arrive at physical pixels (css*dpr) on HiDPI displays
+		// and at CSS pixels on 1x headless displays; accept either matching pair.
+		return !dimsNear(got, exp.phys) && !dimsNear(got, exp.css)
 	}
 	if raw.meta.width <= 0 || raw.meta.height <= 0 {
 		return false
 	}
-	return !dimsNear(got, raw.meta)
+	if dimsNear(got, raw.meta) {
+		return false
+	}
+	return !dimsUniformlyScaled(got, raw.meta)
+}
+
+func dimsUniformlyScaled(got, meta pageMetrics) bool {
+	if got.width <= 0 || got.height <= 0 || meta.width <= 0 || meta.height <= 0 {
+		return false
+	}
+	sx := float64(got.width) / float64(meta.width)
+	sy := float64(got.height) / float64(meta.height)
+	return sx >= 0.5 && sx <= 4.0 && math.Abs(sx-sy) <= 0.05
 }
 
 func dimsNear(got, want pageMetrics) bool {

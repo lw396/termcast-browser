@@ -4,7 +4,9 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,6 +20,7 @@ import (
 const (
 	defaultToastDuration = 2500 * time.Millisecond
 	ctrlCQuitHintDelay   = 150 * time.Millisecond
+	minViewerPLIInterval = 200 * time.Millisecond
 	quitHintToastText    = "Ctrl+Q to quit"
 	copiedToastText      = "Copied"
 )
@@ -31,15 +34,22 @@ type viewerRuntime struct {
 	in            io.Reader
 	out           io.Writer
 	winSrc        WinSizeSource
+	dprOverride   float64
+	quicUpgrade   func(context.Context)
 	exitRequested atomic.Bool
 
 	stateMu     sync.Mutex
 	canvasW     int
 	canvasH     int
+	viewport    protocol.Viewport
+	lastZoom    float64
 	workspace   protocol.WorkspaceState
 	focusedPage protocol.PageSummary
 	lastFrame   *media.Frame
 	renderMu    sync.Mutex
+
+	pliMu   sync.Mutex
+	lastPLI time.Time
 
 	toastMu        sync.Mutex
 	toastTimer     *time.Timer
@@ -77,6 +87,12 @@ func (v *viewerRuntime) run(ctx context.Context) error {
 	}
 	if v.in != nil {
 		wg.Go(func() { v.pumpInput(loopCtx, cancel) })
+	}
+	if v.quicUpgrade != nil {
+		wg.Go(func() { v.quicUpgrade(loopCtx) })
+	}
+	if notifier, ok := v.sess.(transport.VideoDropNotifier); ok {
+		wg.Go(func() { v.watchVideoDrops(loopCtx, notifier.VideoDrops()) })
 	}
 
 	ctrlErr := v.pumpControlFromServer(loopCtx)
@@ -127,9 +143,11 @@ func (v *viewerRuntime) applyWorkspaceState(state protocol.WorkspaceState) {
 	nextFocused, _ := state.FocusedPage()
 
 	v.stateMu.Lock()
+	samePage := v.focusedPage.PageID == nextFocused.PageID && nextFocused.PageID != ""
 	if v.focusedPage.PageID != nextFocused.PageID {
 		v.lastFrame = nil
 	}
+	zoomToast := v.updateZoomToastLocked(nextFocused, samePage)
 	v.workspace = state
 	v.focusedPage = nextFocused
 	srcW, srcH := 0, 0
@@ -138,11 +156,50 @@ func (v *viewerRuntime) applyWorkspaceState(state protocol.WorkspaceState) {
 	}
 	v.parser.SetCanvasTransform(v.currentTransformLocked(srcW, srcH))
 	v.stateMu.Unlock()
+
+	if zoomToast != "" {
+		v.showToast(zoomToast, false)
+	}
+}
+
+func (v *viewerRuntime) updateZoomToastLocked(next protocol.PageSummary, samePage bool) string {
+	if next.Kind != protocol.WorkspaceUser {
+		v.lastZoom = 0
+		return ""
+	}
+	nextZoom := cmp.Or(next.Zoom, 1.0)
+	prevZoom := v.lastZoom
+	v.lastZoom = nextZoom
+	if samePage && prevZoom > 0 && math.Abs(nextZoom-prevZoom) > 1e-4 {
+		return fmt.Sprintf("Zoom %d%%", int(math.Round(nextZoom*100)))
+	}
+	return ""
+}
+
+func (v *viewerRuntime) syncInputTransform() {
+	v.stateMu.Lock()
+	v.parser.SetCanvasTransform(v.currentTransformLocked(0, 0))
+	v.stateMu.Unlock()
 }
 
 func (v *viewerRuntime) currentTransformLocked(srcW, srcH int) term.CanvasTransform {
-	if v.focusedPage.Kind != protocol.WorkspaceAgent || v.canvasW <= 0 || v.canvasH <= 0 {
+	if v.canvasW <= 0 || v.canvasH <= 0 {
 		return term.CanvasTransform{}
+	}
+	if v.focusedPage.Kind != protocol.WorkspaceAgent {
+		pageW := cmp.Or(v.focusedPage.Width, v.viewport.Width)
+		pageH := cmp.Or(v.focusedPage.Height, v.viewport.Height)
+		if pageW <= 0 || pageH <= 0 || (pageW == v.canvasW && pageH == v.canvasH) {
+			return term.CanvasTransform{}
+		}
+		return term.CanvasTransform{
+			CanvasWidth:  v.canvasW,
+			CanvasHeight: v.canvasH,
+			ContentW:     v.canvasW,
+			ContentH:     v.canvasH,
+			PageWidth:    pageW,
+			PageHeight:   pageH,
+		}
 	}
 	fw := cmp.Or(srcW, v.focusedPage.Width)
 	fh := cmp.Or(srcH, v.focusedPage.Height)
@@ -174,12 +231,15 @@ func (v *viewerRuntime) watchResize(ctx context.Context) {
 			}
 			v.topBar.SetWidth(ws.Cols)
 			v.parser.SetWinSize(ws)
+			cols, rows := ws.CanvasCells(term.TopBarRows)
+			v.renderer.SetCanvasCells(cols, rows)
 			_ = v.topBar.Render()
-			vp := ws.CanvasViewport(term.TopBarRows)
+			physW, physH := ws.CanvasPhysicalSize(term.TopBarRows)
+			vp := ws.CanvasViewportWithDPR(term.TopBarRows, v.dprOverride)
 			if vp.Width <= 0 || vp.Height <= 0 {
 				continue
 			}
-			v.handleCanvasResize(vp)
+			v.handleCanvasResize(physW, physH, vp)
 			_ = v.sess.SendControl(ctx, protocol.ControlMessage{
 				Type:   protocol.MessageTypeResize,
 				Resize: &vp,
@@ -188,18 +248,20 @@ func (v *viewerRuntime) watchResize(ctx context.Context) {
 	}
 }
 
-func (v *viewerRuntime) handleCanvasResize(vp protocol.Viewport) {
+func (v *viewerRuntime) handleCanvasResize(physW, physH int, vp protocol.Viewport) {
 	v.renderMu.Lock()
 	defer v.renderMu.Unlock()
 
 	v.stateMu.Lock()
-	v.canvasW = vp.Width
-	v.canvasH = vp.Height
+	v.canvasW = cmp.Or(physW, vp.Width)
+	v.canvasH = cmp.Or(physH, vp.Height)
+	v.viewport = vp
 	var rerender *media.Frame
 	srcW, srcH := 0, 0
+	isAgent := v.focusedPage.Kind == protocol.WorkspaceAgent
 	if v.lastFrame != nil {
 		srcW, srcH = v.lastFrame.Width, v.lastFrame.Height
-		if v.focusedPage.Kind == protocol.WorkspaceAgent {
+		if isAgent {
 			rerender = v.lastFrame
 		}
 	}
@@ -208,7 +270,7 @@ func (v *viewerRuntime) handleCanvasResize(vp protocol.Viewport) {
 	v.stateMu.Unlock()
 
 	if rerender != nil {
-		_ = v.renderFrameWithTransform(rerender, tr)
+		_ = v.renderFrameWithTransform(rerender, tr, isAgent)
 	}
 }
 
@@ -286,6 +348,35 @@ func (v *viewerRuntime) stopToast() {
 	v.toastMu.Unlock()
 }
 
+func (v *viewerRuntime) watchVideoDrops(ctx context.Context, drops <-chan struct{}) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case _, ok := <-drops:
+			if !ok {
+				return
+			}
+			v.maybeSendPLI(ctx, "stream_drop")
+		}
+	}
+}
+
+func (v *viewerRuntime) maybeSendPLI(ctx context.Context, reason string) {
+	v.pliMu.Lock()
+	if time.Since(v.lastPLI) < minViewerPLIInterval {
+		v.pliMu.Unlock()
+		return
+	}
+	v.lastPLI = time.Now()
+	v.pliMu.Unlock()
+
+	_ = v.sess.SendControl(ctx, protocol.ControlMessage{
+		Type:            protocol.MessageTypeRequestKeyFrame,
+		RequestKeyFrame: &protocol.KeyFrameRequest{Reason: reason},
+	})
+}
+
 func (v *viewerRuntime) renderVideoStream(ctx context.Context) error {
 	for {
 		pkt, err := v.sess.RecvVideo(ctx)
@@ -299,9 +390,14 @@ func (v *viewerRuntime) renderVideoStream(ctx context.Context) error {
 			KeyFrame:  pkt.KeyFrame,
 		})
 		if errors.Is(err, media.ErrAwaitingKeyFrame) {
+			v.maybeSendPLI(ctx, "awaiting_keyframe")
 			continue
 		}
 		if err != nil {
+			if media.Codec(pkt.Codec) != media.CodecRaw && ctx.Err() == nil {
+				v.maybeSendPLI(ctx, "decode_error")
+				continue
+			}
 			return err
 		}
 		if err := v.renderDecodedFrame(frame); err != nil {
@@ -316,16 +412,17 @@ func (v *viewerRuntime) renderDecodedFrame(frame *media.Frame) error {
 
 	v.stateMu.Lock()
 	v.lastFrame = frame
+	isAgent := v.focusedPage.Kind == protocol.WorkspaceAgent
 	tr := v.currentTransformLocked(frame.Width, frame.Height)
 	v.parser.SetCanvasTransform(tr)
 	v.stateMu.Unlock()
 
-	return v.renderFrameWithTransform(frame, tr)
+	return v.renderFrameWithTransform(frame, tr, isAgent)
 }
 
-func (v *viewerRuntime) renderFrameWithTransform(frame *media.Frame, tr term.CanvasTransform) error {
+func (v *viewerRuntime) renderFrameWithTransform(frame *media.Frame, tr term.CanvasTransform, scaleToFit bool) error {
 	width, height, data := frame.Width, frame.Height, frame.Data
-	if tr.Active() {
+	if scaleToFit && tr.Active() {
 		scaled := term.ScaleAspectFitRGBA(term.RGBAImage{
 			Width:  frame.Width,
 			Height: frame.Height,
