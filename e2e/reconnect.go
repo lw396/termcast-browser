@@ -28,9 +28,6 @@ func WriteControllableSSHShim(t *testing.T, dir string) ControllableSSHShim {
 	binPath := filepath.Join(dir, "ssh-ctrl-shim.sh")
 
 	script := fmt.Sprintf(`#!/bin/sh
-if [ -f %q ]; then
-  exit 1
-fi
 while [ "$#" -gt 0 ]; do
   if [ "$1" = "--" ]; then
     shift
@@ -39,10 +36,20 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 shift
-/bin/sh -c "echo \$\$ >> %q; exec $*"
-status=$?
-echo "$status" >> %q
-exit "$status"
+case "$*" in
+  *" connect"*)
+    if [ -f %q ]; then
+      exit 1
+    fi
+    /bin/sh -c "echo \$\$ >> %q; exec $*"
+    status=$?
+    echo "$status" >> %q
+    exit "$status"
+    ;;
+  *)
+    exec /bin/sh -c "exec $*"
+    ;;
+esac
 `, failFlag, pidLog, exitLog)
 
 	if err := os.WriteFile(binPath, []byte(script), 0o755); err != nil {
