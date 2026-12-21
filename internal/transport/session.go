@@ -40,6 +40,10 @@ type VideoSendStatsProvider interface {
 	VideoSendStats() VideoSendStats
 }
 
+type PendingVideoProvider interface {
+	PendingVideoFrames() int
+}
+
 type writeCloser interface {
 	CloseWrite() error
 }

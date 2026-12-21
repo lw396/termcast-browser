@@ -446,3 +446,78 @@ func assertAgentPreservedUserEmulations(t *testing.T, cmds []recordedCDPCommand)
 		t.Fatalf("second User Space emulation = %+v, want 500x300", userEmulations[1].Params)
 	}
 }
+
+func TestDispatchMouseMoveIsAsyncAndNonBlocking(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	gotMove := make(chan recordedCDPCommand, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/json/version" {
+			wsURL := "ws://" + r.Host + "/devtools/browser/fake"
+			_, _ = w.Write([]byte(`{"webSocketDebuggerUrl":"` + wsURL + `"}`))
+			return
+		}
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		for {
+			_, data, err := conn.Read(r.Context())
+			if err != nil {
+				return
+			}
+			var req struct {
+				ID        int64          `json:"id"`
+				Method    string         `json:"method"`
+				SessionID string         `json:"sessionId"`
+				Params    map[string]any `json:"params"`
+			}
+			if err := json.Unmarshal(data, &req); err != nil {
+				continue
+			}
+			if req.Method == "Input.dispatchMouseEvent" && req.Params["type"] == "mouseMoved" {
+				// Intentionally do NOT reply to prove MouseMove does not block waiting for a CDP response.
+				gotMove <- recordedCDPCommand{Method: req.Method, SessionID: req.SessionID, Params: req.Params}
+				continue
+			}
+			var res map[string]any
+			switch req.Method {
+			case "Target.getTargets":
+				res = map[string]any{"targetInfos": []map[string]any{{"targetId": "p1", "type": "page", "url": "about:blank"}}}
+			case "Target.attachToTarget":
+				res = map[string]any{"sessionId": "sess-1"}
+			default:
+				res = map[string]any{}
+			}
+			reply, _ := json.Marshal(map[string]any{"id": req.ID, "result": res})
+			_ = conn.Write(r.Context(), websocket.MessageText, reply)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	client := chrome.NewClient(srv.URL)
+	t.Cleanup(func() { _ = client.Close() })
+	if err := client.Connect(ctx); err != nil {
+		t.Fatalf("Connect() error = %v", err)
+	}
+
+	moveCtx, moveCancel := context.WithTimeout(ctx, 150*time.Millisecond)
+	defer moveCancel()
+	if err := client.DispatchMouse(moveCtx, protocol.MouseEvent{
+		Action: protocol.MouseMove, Button: protocol.MouseButtonLeft, X: 42, Y: 84,
+	}); err != nil {
+		t.Fatalf("DispatchMouse(MouseMove) error = %v", err)
+	}
+
+	select {
+	case cmd := <-gotMove:
+		if cmd.Params["x"] != float64(42) || cmd.Params["y"] != float64(84) {
+			t.Fatalf("mouseMoved params = %+v, want x=42 y=84", cmd.Params)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for async mouseMoved CDP command")
+	}
+}
+

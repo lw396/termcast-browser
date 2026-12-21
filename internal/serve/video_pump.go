@@ -82,6 +82,7 @@ type videoPumpState struct {
 	pump           framePump
 	tile           *tilePump
 	keyRequester   media.KeyFrameRequester
+	keyPrewarmer   media.KeyFramePrewarmer
 	restartCounter media.RestartCounter
 	statsProvider  transport.VideoSendStatsProvider
 	bitrateSetter  media.BitrateSetter
@@ -100,6 +101,9 @@ func newVideoPumpState(p framePump) *videoPumpState {
 	}
 	if req, ok := p.enc.(media.KeyFrameRequester); ok {
 		st.keyRequester = req
+	}
+	if pw, ok := p.enc.(media.KeyFramePrewarmer); ok {
+		st.keyPrewarmer = pw
 	}
 	if rc, ok := p.enc.(media.RestartCounter); ok {
 		st.restartCounter = rc
@@ -210,6 +214,9 @@ func (s *videoPumpState) sendCapturedFrame(ctx context.Context, captured chrome.
 			return frameSendOutcome{}, err
 		}
 		s.tile.onPNGAnchor(captured.PNG)
+		if s.tile != nil && s.keyPrewarmer != nil {
+			s.keyPrewarmer.PrewarmKeyFrame()
+		}
 		return outcome, nil
 	}
 

@@ -17,11 +17,16 @@ func (c *Client) DispatchMouse(ctx context.Context, evt protocol.MouseEvent) err
 	if err != nil {
 		return err
 	}
-	_, err = c.call(ctx, cdpRequest{
+	c.noteInteraction()
+	req := cdpRequest{
 		Method:    "Input.dispatchMouseEvent",
 		SessionID: sessionID,
 		Params:    params,
-	})
+	}
+	if evt.Action == protocol.MouseMove {
+		return c.sendAsync(ctx, req)
+	}
+	_, err = c.call(ctx, req)
 	return err
 }
 
@@ -35,6 +40,7 @@ func (c *Client) DispatchKey(ctx context.Context, evt protocol.KeyEvent) error {
 	if err != nil {
 		return err
 	}
+	c.noteInteraction()
 	_, err = c.call(ctx, cdpRequest{
 		Method:    "Input.dispatchKeyEvent",
 		SessionID: sessionID,

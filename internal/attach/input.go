@@ -12,16 +12,25 @@ import (
 )
 
 func (v *viewerRuntime) pumpInput(ctx context.Context, cancel context.CancelFunc) {
+	moves := newMouseMoveCoalescer(defaultMouseMoveInterval, nil)
+	defer moves.close()
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-moves.timerCh():
+			if msg, ok := moves.flush(); ok {
+				if v.sendCoalescedMove(ctx, msg, cancel) {
+					return
+				}
+			}
 		case chunk, ok := <-v.inputChunks:
 			if !ok {
 				v.inputChunks = nil
 				return
 			}
-			if len(chunk.data) > 0 && v.handleInputBytes(ctx, chunk.data, cancel) {
+			if len(chunk.data) > 0 && v.handleInputBytes(ctx, chunk.data, moves, cancel) {
 				return
 			}
 			if chunk.err != nil {
@@ -32,10 +41,22 @@ func (v *viewerRuntime) pumpInput(ctx context.Context, cancel context.CancelFunc
 	}
 }
 
-func (v *viewerRuntime) handleInputBytes(ctx context.Context, data []byte, cancel context.CancelFunc) bool {
+func (v *viewerRuntime) sendCoalescedMove(ctx context.Context, msg protocol.ControlMessage, cancel context.CancelFunc) bool {
+	if v.isSettingsOpen() {
+		return false
+	}
+	if err := v.handleControlInput(ctx, msg); err != nil {
+		cancel()
+		_ = v.sess.Close()
+		return true
+	}
+	return false
+}
+
+func (v *viewerRuntime) handleInputBytes(ctx context.Context, data []byte, moves *mouseMoveCoalescer, cancel context.CancelFunc) bool {
 	events, err := v.parser.FeedEvents(data)
 	for _, ev := range term.CoalesceInputEvents(events) {
-		if sendErr := v.handleInputEvent(ctx, ev); sendErr != nil {
+		if sendErr := v.dispatchInputEvent(ctx, ev, moves); sendErr != nil {
 			if errors.Is(err, term.ErrExitRequested) {
 				v.exitRequested.Store(true)
 			}
@@ -56,6 +77,22 @@ func (v *viewerRuntime) handleInputBytes(ctx context.Context, data []byte, cance
 		return true
 	}
 	return false
+}
+
+func (v *viewerRuntime) dispatchInputEvent(ctx context.Context, ev term.InputEvent, moves *mouseMoveCoalescer) error {
+	if ev.Kind == term.InputEventControl && !v.isSettingsOpen() && ev.Control != nil && isCanvasMouseMove(*ev.Control) {
+		msg, sendNow := moves.submitMove(*ev.Control)
+		if !sendNow {
+			return nil
+		}
+		return v.handleControlInput(ctx, msg)
+	}
+	if pending, ok := moves.flush(); ok && !v.isSettingsOpen() {
+		if err := v.handleControlInput(ctx, pending); err != nil {
+			return err
+		}
+	}
+	return v.handleInputEvent(ctx, ev)
 }
 
 func (v *viewerRuntime) handleInputEvent(ctx context.Context, ev term.InputEvent) error {

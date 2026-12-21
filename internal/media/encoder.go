@@ -47,6 +47,10 @@ type KeyFrameRequester interface {
 	RequestKeyFrame()
 }
 
+type KeyFramePrewarmer interface {
+	PrewarmKeyFrame()
+}
+
 type ActiveEncoderProvider interface {
 	ActiveEncoder() string
 }
@@ -124,9 +128,12 @@ type FFmpegEncoder struct {
 	activeBitrateKbps int
 	proc              *ffmpegProc
 	streamHeader      []byte
+	framesEncoded     uint64
 	forceKeyFrame     bool
 	policyDirty       bool
 	restarts          atomic.Uint64
+	prewarming        atomic.Bool
+	prewarmWg         sync.WaitGroup
 	closed            bool
 }
 
@@ -222,14 +229,17 @@ func (e *FFmpegEncoder) Encode(frame *Frame) (*EncodedPacket, error) {
 	}
 
 	wantW, wantH := e.targetDimsLocked(frame.Width, frame.Height)
+	needFreshKey := e.forceKeyFrame && e.framesEncoded > 0
 	needsRestart := e.proc == nil || e.width != wantW || e.height != wantH ||
-		e.forceKeyFrame || e.cfg.BitrateKbps != e.activeBitrateKbps || e.policyDirty
+		needFreshKey || e.cfg.BitrateKbps != e.activeBitrateKbps || e.policyDirty
 	if needsRestart {
 		if err := e.startWithFallbackLocked(wantW, wantH); err != nil {
 			return nil, err
 		}
 		e.forceKeyFrame = false
 		e.policyDirty = false
+	} else {
+		e.forceKeyFrame = false
 	}
 
 	rawRGBA, err := packEvenRGBA(frame, e.width, e.height)
@@ -282,6 +292,7 @@ func (e *FFmpegEncoder) writeAndReadFrameLocked(rawRGBA []byte) (codedFrame, err
 	if err != nil {
 		return codedFrame{}, e.proc.wrapError("read encoded packet", err)
 	}
+	e.framesEncoded++
 	return coded, nil
 }
 
@@ -301,6 +312,34 @@ func (e *FFmpegEncoder) RequestKeyFrame() {
 	e.mu.Lock()
 	e.forceKeyFrame = true
 	e.mu.Unlock()
+}
+
+func (e *FFmpegEncoder) PrewarmKeyFrame() {
+	if !e.prewarming.CompareAndSwap(false, true) {
+		return
+	}
+	e.mu.Lock()
+	if e.closed || e.framesEncoded == 0 || e.width <= 0 || e.height <= 0 {
+		e.mu.Unlock()
+		e.prewarming.Store(false)
+		return
+	}
+	e.prewarmWg.Add(1)
+	e.mu.Unlock()
+
+	go func() {
+		defer e.prewarmWg.Done()
+		defer e.prewarming.Store(false)
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		if e.closed || e.framesEncoded == 0 || e.width <= 0 || e.height <= 0 {
+			return
+		}
+		if err := e.startWithFallbackLocked(e.width, e.height); err == nil {
+			e.forceKeyFrame = false
+			e.policyDirty = false
+		}
+	}()
 }
 
 func (e *FFmpegEncoder) SetBitrate(kbps int) {
@@ -334,6 +373,7 @@ func (e *FFmpegEncoder) Close() error {
 		cancel()
 	}
 	proc.stop()
+	e.prewarmWg.Wait()
 	return nil
 }
 
@@ -362,6 +402,7 @@ func (e *FFmpegEncoder) startLocked(width, height int) error {
 	e.height = height
 	e.activeBitrateKbps = e.cfg.BitrateKbps
 	e.streamHeader = nil
+	e.framesEncoded = 0
 	e.restarts.Add(1)
 	return nil
 }

@@ -101,6 +101,10 @@ func (s *StreamSession) VideoSendStats() VideoSendStats {
 	}
 }
 
+func (s *StreamSession) PendingVideoFrames() int {
+	return len(s.videoIn)
+}
+
 func (s *StreamSession) RecvVideo(ctx context.Context) (VideoPacket, error) {
 	return recvFromChan(ctx, s.done, s.videoIn, s.errState.get)
 }

@@ -278,3 +278,52 @@ func absDiff(a, b uint8) int {
 	}
 	return int(b - a)
 }
+
+func TestFFmpegEncoderPrewarmAvoidsRestartOnNextKeyFrame(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real ffmpeg prewarm test in short mode")
+	}
+
+	size := image.Pt(128, 96)
+	enc, err := media.NewFFmpegEncoder(media.EncoderConfig{
+		Codec:       media.CodecH264,
+		Width:       size.X,
+		Height:      size.Y,
+		FPS:         30,
+		BitrateKbps: 2000,
+		HWAccel:     media.HWAccelOff,
+	})
+	if err != nil {
+		t.Fatalf("NewFFmpegEncoder() error = %v", err)
+	}
+	defer enc.Close()
+
+	red := color.RGBA{R: 220, G: 30, B: 40, A: 255}
+	green := color.RGBA{R: 30, G: 210, B: 60, A: 255}
+	if _, err := enc.Encode(makeSolidFrame(size, red, 0)); err != nil {
+		t.Fatalf("Encode(1) error = %v", err)
+	}
+
+	enc.PrewarmKeyFrame()
+	deadline := time.Now().Add(2 * time.Second)
+	for enc.RestartCount() < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := enc.RestartCount(); got != 2 {
+		t.Fatalf("RestartCount() after prewarm = %d, want 2", got)
+	}
+
+	// Requesting a keyframe after prewarm must reuse the ready process without restarting again.
+	enc.RequestKeyFrame()
+	pkt, err := enc.Encode(makeSolidFrame(size, green, 33*time.Millisecond))
+	if err != nil {
+		t.Fatalf("Encode(after prewarm) error = %v", err)
+	}
+	if !pkt.KeyFrame {
+		t.Fatal("expected prewarmed encode to emit a keyframe")
+	}
+	if got := enc.RestartCount(); got != 2 {
+		t.Fatalf("RestartCount() after prewarmed Encode = %d, want 2 (no extra restart)", got)
+	}
+}
+

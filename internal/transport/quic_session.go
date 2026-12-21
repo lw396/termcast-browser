@@ -82,6 +82,10 @@ func (s *QUICSession) VideoSendStats() VideoSendStats {
 	}
 }
 
+func (s *QUICSession) PendingVideoFrames() int {
+	return len(s.videoIn)
+}
+
 func (s *QUICSession) SendVideo(ctx context.Context, pkt VideoPacket) error {
 	cloned, err := cloneValidatedVideoPacket(pkt)
 	if err != nil {

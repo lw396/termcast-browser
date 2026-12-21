@@ -83,6 +83,19 @@ func (s *SwitchableSession) VideoSendStats() VideoSendStats {
 	return VideoSendStats{DroppedFrames: baseDropped}
 }
 
+func (s *SwitchableSession) PendingVideoFrames() int {
+	total := len(s.videoIn)
+	s.mu.Lock()
+	active := s.active
+	s.mu.Unlock()
+	if active != nil {
+		if provider, ok := active.sess.(PendingVideoProvider); ok {
+			total += provider.PendingVideoFrames()
+		}
+	}
+	return total
+}
+
 func (s *SwitchableSession) SendVideo(ctx context.Context, pkt VideoPacket) error {
 	for {
 		slot, err := s.acquireSendSlot(ctx, false)

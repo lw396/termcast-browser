@@ -169,6 +169,8 @@ type Client struct {
 	focusWatchers    watcherHub[string]
 	viewportWatchers watcherHub[struct{}]
 
+	interactionBoostUntil atomic.Int64
+
 	clientCtx    context.Context
 	clientCancel context.CancelFunc
 	done         chan struct{}

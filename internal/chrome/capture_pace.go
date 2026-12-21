@@ -6,18 +6,28 @@ import (
 	"time"
 )
 
-const defaultMinFrameInterval = 33 * time.Millisecond
+const (
+	defaultMinFrameInterval         = 33 * time.Millisecond
+	defaultInteractiveFrameInterval = 22 * time.Millisecond
+	defaultInteractiveBoostWindow   = 500 * time.Millisecond
+)
 
 type screencastAck struct {
 	sessionID string
 	frameID   int64
 }
 
+type ackPacerConfig struct {
+	intervalFn func(time.Time) time.Duration
+	now        func() time.Time
+	send       func(screencastAck)
+}
+
 type ackPacer struct {
-	minInterval time.Duration
-	now         func() time.Time
-	send        func(screencastAck)
-	wakeCh      chan struct{}
+	intervalFn func(time.Time) time.Duration
+	now        func() time.Time
+	send       func(screencastAck)
+	wakeCh     chan struct{}
 
 	mu        sync.Mutex
 	lastAckAt time.Time
@@ -25,31 +35,40 @@ type ackPacer struct {
 	stopped   bool
 }
 
-func newAckPacer(minInterval time.Duration, now func() time.Time, send func(screencastAck)) *ackPacer {
-	if now == nil {
-		now = time.Now
+func newAckPacer(cfg ackPacerConfig) *ackPacer {
+	nowFn := cfg.now
+	if nowFn == nil {
+		nowFn = time.Now
 	}
 	return &ackPacer{
-		minInterval: minInterval,
-		now:         now,
-		send:        send,
-		wakeCh:      make(chan struct{}, 1),
+		intervalFn: cfg.intervalFn,
+		now:        nowFn,
+		send:       cfg.send,
+		wakeCh:     make(chan struct{}, 1),
 	}
 }
 
+func (p *ackPacer) currentInterval(now time.Time) time.Duration {
+	if p.intervalFn == nil {
+		return 0
+	}
+	return p.intervalFn(now)
+}
+
 func (p *ackPacer) enqueue(ack screencastAck) {
-	if p.minInterval <= 0 {
+	now := p.now()
+	minInterval := p.currentInterval(now)
+	if minInterval <= 0 {
 		p.send(ack)
 		return
 	}
 
-	now := p.now()
 	p.mu.Lock()
 	if p.stopped {
 		p.mu.Unlock()
 		return
 	}
-	if len(p.queue) == 0 && (p.lastAckAt.IsZero() || now.Sub(p.lastAckAt) >= p.minInterval) {
+	if len(p.queue) == 0 && (p.lastAckAt.IsZero() || now.Sub(p.lastAckAt) >= minInterval) {
 		p.lastAckAt = now
 		p.mu.Unlock()
 		p.send(ack)
@@ -110,13 +129,15 @@ func (p *ackPacer) run(ctx context.Context) {
 
 func (p *ackPacer) armTimer(timer *time.Timer) bool {
 	stopTimer(timer)
+	now := p.now()
+	interval := p.currentInterval(now)
 	p.mu.Lock()
 	if len(p.queue) == 0 || p.stopped {
 		p.mu.Unlock()
 		return false
 	}
-	dueAt := p.lastAckAt.Add(p.minInterval)
-	wait := max(time.Duration(0), dueAt.Sub(p.now()))
+	dueAt := p.lastAckAt.Add(interval)
+	wait := max(time.Duration(0), dueAt.Sub(now))
 	p.mu.Unlock()
 	timer.Reset(wait)
 	return true
@@ -144,6 +165,32 @@ func stopTimer(t *time.Timer) {
 		default:
 		}
 	}
+}
+
+func (c *Client) noteInteraction() {
+	if c == nil {
+		return
+	}
+	c.interactionBoostUntil.Store(time.Now().Add(defaultInteractiveBoostWindow).UnixNano())
+}
+
+func (c *Client) inInteractionBoost(now time.Time) bool {
+	if c == nil {
+		return false
+	}
+	until := c.interactionBoostUntil.Load()
+	return until > 0 && now.UnixNano() < until
+}
+
+func (r *captureRunner) effectiveFrameInterval(now time.Time) time.Duration {
+	base := r.opts.MinFrameInterval
+	if base <= 0 {
+		return base
+	}
+	if r.client.inInteractionBoost(now) {
+		return min(base, defaultInteractiveFrameInterval)
+	}
+	return base
 }
 
 func (r *captureRunner) sendScreencastAck(ack screencastAck) {

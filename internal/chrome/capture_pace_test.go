@@ -7,6 +7,10 @@ import (
 	"time"
 )
 
+func fixedInterval(d time.Duration) func(time.Time) time.Duration {
+	return func(time.Time) time.Duration { return d }
+}
+
 func TestAckPacerImmediateFirstAndPacedSubsequent(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -17,12 +21,16 @@ func TestAckPacerImmediateFirstAndPacedSubsequent(t *testing.T) {
 		at   []time.Time
 	)
 	sentCh := make(chan screencastAck, 8)
-	pacer := newAckPacer(40*time.Millisecond, time.Now, func(ack screencastAck) {
-		mu.Lock()
-		sent = append(sent, ack)
-		at = append(at, time.Now())
-		mu.Unlock()
-		sentCh <- ack
+	pacer := newAckPacer(ackPacerConfig{
+		intervalFn: fixedInterval(40 * time.Millisecond),
+		now:        time.Now,
+		send: func(ack screencastAck) {
+			mu.Lock()
+			sent = append(sent, ack)
+			at = append(at, time.Now())
+			mu.Unlock()
+			sentCh <- ack
+		},
 	})
 	var wg sync.WaitGroup
 	wg.Go(func() { pacer.run(ctx) })
@@ -72,11 +80,15 @@ func TestAckPacerBurstEnqueuesFIFOAndPacesEveryFrame(t *testing.T) {
 		at []time.Time
 	)
 	sentCh := make(chan screencastAck, 8)
-	pacer := newAckPacer(35*time.Millisecond, time.Now, func(ack screencastAck) {
-		mu.Lock()
-		at = append(at, time.Now())
-		mu.Unlock()
-		sentCh <- ack
+	pacer := newAckPacer(ackPacerConfig{
+		intervalFn: fixedInterval(35 * time.Millisecond),
+		now:        time.Now,
+		send: func(ack screencastAck) {
+			mu.Lock()
+			at = append(at, time.Now())
+			mu.Unlock()
+			sentCh <- ack
+		},
 	})
 	var wg sync.WaitGroup
 	wg.Go(func() { pacer.run(ctx) })
@@ -85,7 +97,6 @@ func TestAckPacerBurstEnqueuesFIFOAndPacesEveryFrame(t *testing.T) {
 		wg.Wait()
 	}()
 
-	// Enqueue 3 frames back-to-back (simulating Chromium pipelining multiple unacked frames).
 	pacer.enqueue(screencastAck{sessionID: "s1", frameID: 1})
 	pacer.enqueue(screencastAck{sessionID: "s1", frameID: 2})
 	pacer.enqueue(screencastAck{sessionID: "s1", frameID: 3})
@@ -114,8 +125,12 @@ func TestAckPacerResetRestoresImmediateAck(t *testing.T) {
 	defer cancel()
 
 	sentCh := make(chan screencastAck, 8)
-	pacer := newAckPacer(200*time.Millisecond, time.Now, func(ack screencastAck) {
-		sentCh <- ack
+	pacer := newAckPacer(ackPacerConfig{
+		intervalFn: fixedInterval(200 * time.Millisecond),
+		now:        time.Now,
+		send: func(ack screencastAck) {
+			sentCh <- ack
+		},
 	})
 	var wg sync.WaitGroup
 	wg.Go(func() { pacer.run(ctx) })
@@ -146,8 +161,12 @@ func TestAckPacerResetRestoresImmediateAck(t *testing.T) {
 
 func TestAckPacerDisabledWhenNonPositive(t *testing.T) {
 	sentCh := make(chan screencastAck, 4)
-	pacer := newAckPacer(-1, time.Now, func(ack screencastAck) {
-		sentCh <- ack
+	pacer := newAckPacer(ackPacerConfig{
+		intervalFn: fixedInterval(-1),
+		now:        time.Now,
+		send: func(ack screencastAck) {
+			sentCh <- ack
+		},
 	})
 	pacer.enqueue(screencastAck{sessionID: "s1", frameID: 1})
 	pacer.enqueue(screencastAck{sessionID: "s1", frameID: 2})
@@ -156,5 +175,28 @@ func TestAckPacerDisabledWhenNonPositive(t *testing.T) {
 	}
 	if got := (<-sentCh).frameID; got != 2 {
 		t.Fatalf("second ack = %d, want 2", got)
+	}
+}
+
+func TestEffectiveFrameIntervalBoostsDuringInteraction(t *testing.T) {
+	client := NewClient("")
+	runner := &captureRunner{
+		client: client,
+		opts:   CaptureOptions{MinFrameInterval: defaultMinFrameInterval},
+	}
+
+	now := time.Now()
+	if got := runner.effectiveFrameInterval(now); got != defaultMinFrameInterval {
+		t.Fatalf("baseline effectiveFrameInterval = %v, want %v", got, defaultMinFrameInterval)
+	}
+
+	client.noteInteraction()
+	if got := runner.effectiveFrameInterval(time.Now()); got != defaultInteractiveFrameInterval {
+		t.Fatalf("boosted effectiveFrameInterval = %v, want %v", got, defaultInteractiveFrameInterval)
+	}
+
+	future := time.Now().Add(defaultInteractiveBoostWindow + 50*time.Millisecond)
+	if got := runner.effectiveFrameInterval(future); got != defaultMinFrameInterval {
+		t.Fatalf("post-window effectiveFrameInterval = %v, want %v", got, defaultMinFrameInterval)
 	}
 }

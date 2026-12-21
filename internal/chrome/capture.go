@@ -249,7 +249,10 @@ func (c *Client) StartCaptureWithOptions(ctx context.Context, opts CaptureOption
 		settleCh: make(chan settleTarget, 1),
 		out:      make(chan CapturedFrame, 1),
 	}
-	runner.ackPacer = newAckPacer(normOpts.MinFrameInterval, nil, runner.sendScreencastAck)
+	runner.ackPacer = newAckPacer(ackPacerConfig{
+		intervalFn: runner.effectiveFrameInterval,
+		send:       runner.sendScreencastAck,
+	})
 
 	unsub := c.subscribe("Page.screencastFrame", runner.handleEvent)
 	focusCh, unsubFocus := c.watchFocus()
@@ -392,7 +395,8 @@ func (r *captureRunner) waitDecodePace(ctx context.Context, timer *time.Timer, l
 	if timer == nil || lastDecoded.IsZero() {
 		return true
 	}
-	wait := r.opts.MinFrameInterval - time.Since(lastDecoded)
+	now := time.Now()
+	wait := r.effectiveFrameInterval(now) - now.Sub(lastDecoded)
 	if wait <= 0 {
 		return true
 	}

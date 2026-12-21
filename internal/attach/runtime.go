@@ -20,6 +20,7 @@ import (
 const (
 	minViewerPLIInterval     = 200 * time.Millisecond
 	modalDiagRefreshInterval = 500 * time.Millisecond
+	maxSkipRenderWindow      = 100 * time.Millisecond
 )
 
 type viewerRuntime struct {
@@ -382,37 +383,91 @@ func (v *viewerRuntime) maybeSendPLI(ctx context.Context, reason string) {
 	})
 }
 
+func (v *viewerRuntime) pendingVideoFrames() int {
+	if p, ok := v.sess.(transport.PendingVideoProvider); ok {
+		return p.PendingVideoFrames()
+	}
+	return 0
+}
+
+type decodedVideoResult struct {
+	frame       *media.Frame
+	recoverable bool
+}
+
 func (v *viewerRuntime) renderVideoStream(ctx context.Context) error {
+	var (
+		lastRenderedAt time.Time
+		skippedFrame   *media.Frame
+	)
 	for {
 		pkt, err := v.sess.RecvVideo(ctx)
 		if err != nil {
 			return errTransportClosed
 		}
-		decodeStart := time.Now()
-		frame, err := v.dec.Decode(&media.EncodedPacket{
-			Codec:     media.Codec(pkt.Codec),
-			Data:      pkt.Data,
-			Timestamp: pkt.Timestamp,
-			KeyFrame:  pkt.KeyFrame,
-		})
-		decodeDur := time.Since(decodeStart)
-		if errors.Is(err, media.ErrAwaitingKeyFrame) {
-			v.maybeSendPLI(ctx, "awaiting_keyframe")
+		res, err := v.decodeVideoPacket(ctx, pkt)
+		if err != nil {
+			if !res.recoverable {
+				return err
+			}
+			if skippedFrame != nil {
+				if rErr := v.renderDecodedFrame(skippedFrame); rErr != nil {
+					return rErr
+				}
+				skippedFrame = nil
+				lastRenderedAt = time.Now()
+			}
 			continue
 		}
-		if err != nil {
-			codec := media.Codec(pkt.Codec)
-			if (codec.IsInterFrame() || codec == media.CodecPNG || codec == media.CodecTile) && ctx.Err() == nil {
-				v.maybeSendPLI(ctx, "decode_error")
-				continue
-			}
+		if v.shouldSkipStaleRender(lastRenderedAt) {
+			skippedFrame = res.frame
+			v.storeLatestFrame(res.frame)
+			continue
+		}
+		skippedFrame = nil
+		if err := v.renderDecodedFrame(res.frame); err != nil {
 			return err
 		}
-		v.metrics.recordDecode(pkt.Codec, decodeDur)
-		if err := v.renderDecodedFrame(frame); err != nil {
-			return err
-		}
+		lastRenderedAt = time.Now()
 	}
+}
+
+func (v *viewerRuntime) decodeVideoPacket(ctx context.Context, pkt transport.VideoPacket) (decodedVideoResult, error) {
+	decodeStart := time.Now()
+	frame, err := v.dec.Decode(&media.EncodedPacket{
+		Codec:     media.Codec(pkt.Codec),
+		Data:      pkt.Data,
+		Timestamp: pkt.Timestamp,
+		KeyFrame:  pkt.KeyFrame,
+	})
+	decodeDur := time.Since(decodeStart)
+	if errors.Is(err, media.ErrAwaitingKeyFrame) {
+		v.maybeSendPLI(ctx, "awaiting_keyframe")
+		return decodedVideoResult{recoverable: true}, err
+	}
+	if err != nil {
+		codec := media.Codec(pkt.Codec)
+		if (codec.IsInterFrame() || codec == media.CodecPNG || codec == media.CodecTile) && ctx.Err() == nil {
+			v.maybeSendPLI(ctx, "decode_error")
+			return decodedVideoResult{recoverable: true}, err
+		}
+		return decodedVideoResult{}, err
+	}
+	v.metrics.recordDecode(pkt.Codec, decodeDur)
+	return decodedVideoResult{frame: frame}, nil
+}
+
+func (v *viewerRuntime) shouldSkipStaleRender(lastRenderedAt time.Time) bool {
+	if lastRenderedAt.IsZero() || v.pendingVideoFrames() <= 0 {
+		return false
+	}
+	return time.Since(lastRenderedAt) < maxSkipRenderWindow
+}
+
+func (v *viewerRuntime) storeLatestFrame(frame *media.Frame) {
+	v.stateMu.Lock()
+	v.lastFrame = frame
+	v.stateMu.Unlock()
 }
 
 func (v *viewerRuntime) renderDecodedFrame(frame *media.Frame) error {
