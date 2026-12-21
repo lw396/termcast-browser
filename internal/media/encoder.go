@@ -123,6 +123,9 @@ type FFmpegEncoder struct {
 	videoEncoder      string
 	vaapiDevice       string
 	usingHW           bool
+	chromaPref        ChromaPreference
+	profileCRF        int
+	vbvBufMultiplier  float64
 	width             int
 	height            int
 	activeBitrateKbps int
@@ -384,13 +387,15 @@ func (e *FFmpegEncoder) startLocked(width, height int) error {
 	}
 
 	args := buildVideoEncoderArgs(videoArgsSpec{
-		encoder:     e.videoEncoder,
-		vaapiDevice: e.vaapiDevice,
-		width:       width,
-		height:      height,
-		fps:         e.cfg.FPS,
-		bitrateKbps: e.cfg.BitrateKbps,
-		container:   e.spec.container,
+		encoder:          e.videoEncoder,
+		vaapiDevice:      e.vaapiDevice,
+		width:            width,
+		height:           height,
+		fps:              e.cfg.FPS,
+		bitrateKbps:      e.cfg.BitrateKbps,
+		crf:              e.profileCRF,
+		vbvBufMultiplier: e.vbvBufMultiplier,
+		container:        e.spec.container,
 	})
 	proc, err := startFFmpegProc("encoder", e.bin, args)
 	if err != nil {

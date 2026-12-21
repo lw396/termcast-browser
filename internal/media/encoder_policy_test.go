@@ -163,6 +163,7 @@ func TestShouldProbeHardware(t *testing.T) {
 		want    bool
 	}{
 		{media.CodecH264, media.HWAccelAuto, media.QualityHigh, false},
+		{media.CodecH264, media.HWAccelAuto, media.QualityAuto, false},
 		{media.CodecH264, media.HWAccelAuto, media.QualityBalanced, true},
 		{media.CodecH264, media.HWAccelAuto, media.QualityLow, true},
 		{media.CodecH264, media.HWAccelOff, media.QualityBalanced, false},
@@ -468,6 +469,93 @@ func TestRawEncoderActiveChromaIsEmpty(t *testing.T) {
 	var provider media.ActiveChromaProvider = enc
 	if got := provider.ActiveChroma(); got != media.ChromaNone {
 		t.Fatalf("RawEncoder.ActiveChroma() = %q, want empty", got)
+	}
+}
+
+func TestFFmpegEncoderApplyEncoderProfileVBVAndLazyHWFallback(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real ffmpeg encoder profile test in short mode")
+	}
+	realFFmpeg, err := media.DiscoverFFmpeg()
+	if err != nil {
+		t.Skipf("real ffmpeg unavailable: %v", err)
+	}
+
+	logFile, fakeBin := writeHWCapableFFmpegShim(t, realFFmpeg, false)
+	size := image.Pt(128, 96)
+	enc, err := media.NewFFmpegEncoder(media.EncoderConfig{
+		Codec:     media.CodecH264,
+		Width:     size.X,
+		Height:    size.Y,
+		FPS:       30,
+		Quality:   media.QualityAuto,
+		FFmpegBin: fakeBin,
+		HWAccel:   media.HWAccelAuto,
+	})
+	if err != nil {
+		t.Fatalf("NewFFmpegEncoder(auto) error = %v", err)
+	}
+	defer enc.Close()
+
+	if enc.ActiveEncoder() != "libx264" || enc.ActiveChroma() != media.Chroma444 {
+		t.Fatalf("initial auto encoder = (%q, %q), want (libx264, 4:4:4)", enc.ActiveEncoder(), enc.ActiveChroma())
+	}
+
+	var setter media.EncoderProfileSetter = enc
+	ultra := media.EncoderProfile{
+		Tier:             media.TierUltra,
+		BitrateKbps:      16000,
+		PreferFullChroma: true,
+		CRF:              16,
+		VBVBufMultiplier: 3.0,
+	}
+	setter.ApplyEncoderProfile(ultra)
+
+	red := color.RGBA{R: 220, G: 30, B: 40, A: 255}
+	if _, err := enc.Encode(makeSolidFrame(size, red, 0)); err != nil {
+		t.Fatalf("Encode(ultra1) error = %v", err)
+	}
+	restartsAfterUltra := enc.RestartCount()
+
+	// Re-applying identical profile must cause zero extra ffmpeg restarts.
+	setter.ApplyEncoderProfile(ultra)
+	if _, err := enc.Encode(makeSolidFrame(size, red, 33*time.Millisecond)); err != nil {
+		t.Fatalf("Encode(ultra2) error = %v", err)
+	}
+	if enc.RestartCount() != restartsAfterUltra {
+		t.Fatalf("redundant ApplyEncoderProfile restarted ffmpeg: got %d, want %d", enc.RestartCount(), restartsAfterUltra)
+	}
+
+	// Stepping down to 4:2:0 balanced profile lazily probes HW and uses 2x VBV headroom.
+	balanced := media.EncoderProfile{
+		Tier:             media.TierBalanced,
+		BitrateKbps:      4000,
+		PreferFullChroma: false,
+		CRF:              22,
+		VBVBufMultiplier: 2.0,
+	}
+	setter.ApplyEncoderProfile(balanced)
+	if enc.ActiveEncoder() == "libx264" || enc.ActiveChroma() != media.Chroma420 {
+		t.Fatalf("after balanced profile active = (%q, %q), want (hw, 4:2:0)", enc.ActiveEncoder(), enc.ActiveChroma())
+	}
+	if _, err := enc.Encode(makeSolidFrame(size, red, 66*time.Millisecond)); err != nil {
+		t.Fatalf("Encode(balanced) error = %v", err)
+	}
+
+	// Stepping back up to ultra restores libx264 4:4:4.
+	setter.ApplyEncoderProfile(ultra)
+	if enc.ActiveEncoder() != "libx264" || enc.ActiveChroma() != media.Chroma444 {
+		t.Fatalf("after restore ultra active = (%q, %q), want (libx264, 4:4:4)", enc.ActiveEncoder(), enc.ActiveChroma())
+	}
+
+	logged := readTestLog(t, logFile)
+	for _, want := range []string{"-c:v libx264", "-pix_fmt yuv444p", "-crf 16", "-maxrate 16000k", "-bufsize 48000k", "-bufsize 8000k"} {
+		if !strings.Contains(logged, want) {
+			t.Fatalf("ffmpeg args missing %q:\n%s", want, logged)
+		}
+	}
+	if probes := strings.Count(logged, "-frames:v 1"); probes != 1 {
+		t.Fatalf("HW probe count = %d, want 1", probes)
 	}
 }
 

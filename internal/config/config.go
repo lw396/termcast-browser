@@ -21,6 +21,7 @@ const (
 
 	Auto = "auto"
 
+	QualityAuto     = string(media.QualityAuto)
 	QualityLow      = string(media.QualityLow)
 	QualityBalanced = string(media.QualityBalanced)
 	QualityHigh     = string(media.QualityHigh)
@@ -41,10 +42,12 @@ type ViewerConfig struct {
 }
 
 type CLIOverrides struct {
-	DPRSet   bool
-	DPR      string
-	CodecSet bool
-	Codec    string
+	DPRSet     bool
+	DPR        string
+	CodecSet   bool
+	Codec      string
+	QualitySet bool
+	Quality    string
 }
 
 func Defaults() ViewerConfig {
@@ -52,7 +55,7 @@ func Defaults() ViewerConfig {
 		Version:      CurrentVersion,
 		DPR:          Auto,
 		Codec:        Auto,
-		Quality:      QualityBalanced,
+		Quality:      QualityAuto,
 		QUIC:         true,
 		GraphicsMode: GraphicsModeAuto,
 	}
@@ -166,6 +169,13 @@ func (c ViewerConfig) MergeCLI(overrides CLIOverrides) (ViewerConfig, error) {
 		}
 		out.Codec = codec
 	}
+	if overrides.QualitySet {
+		quality, err := normalizeQuality(overrides.Quality)
+		if err != nil {
+			return ViewerConfig{}, err
+		}
+		out.Quality = quality
+	}
 	return out, nil
 }
 
@@ -242,6 +252,9 @@ func normalizeCodec(raw string) (string, error) {
 }
 
 func normalizeQuality(raw string) (string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return QualityAuto, nil
+	}
 	preset, err := media.ParseQualityPreset(raw)
 	if err != nil {
 		return "", fmt.Errorf("config: unsupported quality %q", raw)

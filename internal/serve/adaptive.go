@@ -51,9 +51,10 @@ type sessionAdaptive struct {
 	now             func() time.Time
 	sessionStart    time.Time
 	feedbackEnabled bool
-	onSnapshot      func(media.BWESnapshot)
 
 	mu             sync.Mutex
+	onSnapshot     func(media.BWESnapshot)
+	onUpgrade      func()
 	hasSample      bool
 	lastSentTS     time.Duration
 	minValidEchoTS time.Duration
@@ -145,6 +146,16 @@ func (a *sessionAdaptive) observeSend(obs media.SendObservation) media.BWESnapsh
 	return snap
 }
 
+func (a *sessionAdaptive) setHooks(onSnapshot func(media.BWESnapshot), onUpgrade func()) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	a.onSnapshot = onSnapshot
+	a.onUpgrade = onUpgrade
+	a.mu.Unlock()
+}
+
 func (a *sessionAdaptive) onTransportUpgrade() {
 	if a == nil {
 		return
@@ -154,9 +165,13 @@ func (a *sessionAdaptive) onTransportUpgrade() {
 	if cutoff > a.minValidEchoTS {
 		a.minValidEchoTS = cutoff
 	}
+	onUpgrade := a.onUpgrade
 	a.mu.Unlock()
 
 	a.bwe.OnTransportUpgrade()
+	if onUpgrade != nil {
+		onUpgrade()
+	}
 }
 
 func (a *sessionAdaptive) snapshot() media.BWESnapshot {
@@ -217,8 +232,11 @@ func (a *sessionAdaptive) applyDiagnostics(status *protocol.SessionStatus) {
 }
 
 func (a *sessionAdaptive) notifySnapshot(snap media.BWESnapshot) {
-	if a.onSnapshot != nil {
-		a.onSnapshot(snap)
+	a.mu.Lock()
+	fn := a.onSnapshot
+	a.mu.Unlock()
+	if fn != nil {
+		fn(snap)
 	}
 }
 

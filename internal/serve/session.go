@@ -29,6 +29,7 @@ type sessionStream struct {
 	enc               media.Encoder
 	bitrateCtrl       *media.BitrateController
 	adaptive          *sessionAdaptive
+	slowLoop          *slowLoopController
 	metrics           *pipelineMetrics
 	status            *sessionStatusTracker
 	captureFormat     chrome.ScreencastFormat
@@ -104,17 +105,19 @@ func (d *Daemon) prepareSessionStream(ctx context.Context, vs *ViewingSession, c
 	}
 
 	bitrateCtrl := newSessionBitrateController(enc, bitrateInit{width: width, height: height, quality: activeQuality})
-	adaptive := newSessionAdaptive(adaptiveSpec{
-		codec:           codec,
-		feedbackEnabled: vs.ServerHello.NetworkFeedback,
-	})
+	adaptive := newSessionAdaptive(adaptiveSpec{codec: codec, feedbackEnabled: vs.ServerHello.NetworkFeedback})
 	metrics := newPipelineMetrics()
+	slowLoop := newSlowLoopController(slowLoopSpec{
+		enc: enc, bitrateCtrl: bitrateCtrl, adaptive: adaptive,
+		metrics: metrics, quality: activeQuality, width: width, height: height,
+	})
 	status := newSessionStatusTracker(sessionStatusSpec{
 		sess:             vs.Session,
 		codec:            codec,
 		enc:              enc,
 		bitrateCtrl:      bitrateCtrl,
 		adaptive:         adaptive,
+		slowLoop:         slowLoop,
 		quality:          activeQuality,
 		onQualityChanged: state.setQuality,
 		cdpProxyAddr:     d.CDPProxyAddr(),
@@ -131,6 +134,7 @@ func (d *Daemon) prepareSessionStream(ctx context.Context, vs *ViewingSession, c
 		enc:               enc,
 		bitrateCtrl:       bitrateCtrl,
 		adaptive:          adaptive,
+		slowLoop:          slowLoop,
 		metrics:           metrics,
 		status:            status,
 		captureFormat:     captureFormatForCodec(codec),
@@ -251,6 +255,7 @@ func (d *Daemon) streamSession(ctx context.Context, stream sessionStream) error 
 			anchorRequests:    anchorReqCh,
 			bitrateCtrl:       stream.bitrateCtrl,
 			adaptive:          stream.adaptive,
+			slowLoop:          stream.slowLoop,
 			metrics:           stream.metrics,
 			statusInterval:    defaultMetricsEmitInterval,
 			tileDiff:          stream.tileDiff,

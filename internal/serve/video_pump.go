@@ -20,6 +20,7 @@ type framePump struct {
 	anchorRequests    chan<- struct{}
 	bitrateCtrl       *media.BitrateController
 	adaptive          *sessionAdaptive
+	slowLoop          *slowLoopController
 	metrics           *pipelineMetrics
 	statusInterval    time.Duration
 	tileDiff          bool
@@ -271,7 +272,14 @@ func (s *videoPumpState) recordFrameOutcome(frame chrome.CapturedFrame, outcome 
 }
 
 func (s *videoPumpState) syncViewportBitrate(captured chrome.CapturedFrame) {
-	if s.bitrateSetter == nil || (captured.Width == s.lastEncodedW && captured.Height == s.lastEncodedH) {
+	if captured.Width == s.lastEncodedW && captured.Height == s.lastEncodedH {
+		return
+	}
+	if s.pump.slowLoop != nil {
+		s.pump.slowLoop.updateViewport(captured.Width, captured.Height)
+		return
+	}
+	if s.bitrateSetter == nil {
 		return
 	}
 	if target, changed := s.pump.bitrateCtrl.UpdateViewport(captured.Width, captured.Height); changed {
@@ -395,7 +403,7 @@ func (s *videoPumpState) observeSendStats(frame chrome.CapturedFrame, outcome fr
 		obs.DroppedFrames = droppedDelta
 		s.prevDropped = stats.DroppedFrames
 	}
-	if s.bitrateSetter != nil {
+	if s.pump.slowLoop == nil && s.bitrateSetter != nil {
 		if target, changed := s.pump.bitrateCtrl.Observe(obs); changed {
 			s.bitrateSetter.SetBitrate(target)
 		}

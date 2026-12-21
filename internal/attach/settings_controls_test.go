@@ -660,6 +660,8 @@ func TestAttachSettingsModalQualityCompressedAndReconnect(t *testing.T) {
 
 			qualityBitrate := func(q string) int {
 				switch q {
+				case config.QualityAuto:
+					return 14500
 				case config.QualityLow:
 					return 1250
 				case config.QualityHigh:
@@ -806,16 +808,16 @@ func TestAttachSettingsModalQualityCompressedAndReconnect(t *testing.T) {
 	})
 	assertSavedQuality(t, cfgPath, config.QualityHigh)
 
-	// Press '0' resets quality high -> balanced, then ArrowRight back to high before reconnect check.
+	// Press '0' resets quality high -> auto, then ArrowLeft wraps auto -> high before reconnect check.
 	resetOff := out.Len()
 	_, _ = io.WriteString(inW, "0")
 	msg = waitForControlMessage(t, ctrlCh, protocol.MessageTypeStreamSettings)
-	if msg.StreamSettings == nil || msg.StreamSettings.Quality != config.QualityBalanced {
-		t.Fatalf("reset stream_settings = %+v, want balanced", msg.StreamSettings)
+	if msg.StreamSettings == nil || msg.StreamSettings.Quality != config.QualityAuto {
+		t.Fatalf("reset stream_settings = %+v, want auto", msg.StreamSettings)
 	}
-	waitForOutputAfter(t, outputExpect{out: out, offset: resetOff, wants: []string{"‹ balanced ›", "2500 kbps"}})
+	waitForOutputAfter(t, outputExpect{out: out, offset: resetOff, wants: []string{"‹ auto ›", "14500 kbps"}})
 
-	_, _ = io.WriteString(inW, "\x1b[C")
+	_, _ = io.WriteString(inW, "\x1b[D")
 	msg = waitForControlMessage(t, ctrlCh, protocol.MessageTypeStreamSettings)
 	if msg.StreamSettings == nil || msg.StreamSettings.Quality != config.QualityHigh {
 		t.Fatalf("pre-reconnect stream_settings = %+v, want high", msg.StreamSettings)
@@ -867,18 +869,18 @@ func TestAttachSettingsModalQualityRawAnnotatesAndPersists(t *testing.T) {
 	waitForOutputAfter(t, outputExpect{
 		out:    out,
 		offset: openOff,
-		wants:  []string{"Video Quality", "‹ balanced › (raw: uncompressed)", "uncompressed"},
+		wants:  []string{"Video Quality", "‹ auto › (raw: uncompressed)", "uncompressed"},
 	})
 
-	// Navigate to Video Quality (jj) and step balanced -> high: persists without sending stream_settings on raw.
-	highOff := out.Len()
+	// Navigate to Video Quality (jj) and step auto -> low: persists without sending stream_settings on raw.
+	lowOff := out.Len()
 	_, _ = io.WriteString(inW, "jj\x1b[C")
 	waitForOutputAfter(t, outputExpect{
 		out:    out,
-		offset: highOff,
-		wants:  []string{"‹ high › (raw: uncompressed)", "Saved"},
+		offset: lowOff,
+		wants:  []string{"‹ low › (raw: uncompressed)", "Saved"},
 	})
-	assertSavedQuality(t, cfgPath, config.QualityHigh)
+	assertSavedQuality(t, cfgPath, config.QualityLow)
 	time.Sleep(100 * time.Millisecond)
 	assertNoControlMessages(t, ctrlCh, "raw quality preference change must not send stream_settings")
 
@@ -999,29 +1001,41 @@ func TestAttachSettingsModalQualityDisplaysAndUpdatesChromaStatusLive(t *testing
 
 	statusForQuality := func(q string) *protocol.SessionStatus {
 		switch q {
+		case config.QualityAuto:
+			return &protocol.SessionStatus{
+				Codec:        string(media.CodecH264),
+				Encoder:      "libx264",
+				Chroma:       string(media.Chroma444),
+				BitrateKbps:  16000,
+				Quality:      config.QualityAuto,
+				AdaptiveTier: string(media.TierUltra),
+			}
 		case config.QualityHigh:
 			return &protocol.SessionStatus{
-				Codec:       string(media.CodecH264),
-				Encoder:     "libx264",
-				Chroma:      string(media.Chroma444),
-				BitrateKbps: 4000,
-				Quality:     config.QualityHigh,
+				Codec:        string(media.CodecH264),
+				Encoder:      "libx264",
+				Chroma:       string(media.Chroma444),
+				BitrateKbps:  4000,
+				Quality:      config.QualityHigh,
+				AdaptiveTier: string(media.TierHigh),
 			}
 		case config.QualityLow:
 			return &protocol.SessionStatus{
-				Codec:       string(media.CodecH264),
-				Encoder:     "h264_vaapi",
-				Chroma:      string(media.Chroma420),
-				BitrateKbps: 1250,
-				Quality:     config.QualityLow,
+				Codec:        string(media.CodecH264),
+				Encoder:      "h264_vaapi",
+				Chroma:       string(media.Chroma420),
+				BitrateKbps:  1250,
+				Quality:      config.QualityLow,
+				AdaptiveTier: string(media.TierLow),
 			}
 		default:
 			return &protocol.SessionStatus{
-				Codec:       string(media.CodecH264),
-				Encoder:     "h264_vaapi",
-				Chroma:      string(media.Chroma420),
-				BitrateKbps: 2500,
-				Quality:     config.QualityBalanced,
+				Codec:        string(media.CodecH264),
+				Encoder:      "h264_vaapi",
+				Chroma:       string(media.Chroma420),
+				BitrateKbps:  2500,
+				Quality:      config.QualityBalanced,
+				AdaptiveTier: string(media.TierBalanced),
 			}
 		}
 	}
@@ -1078,7 +1092,7 @@ func TestAttachSettingsModalQualityDisplaysAndUpdatesChromaStatusLive(t *testing
 		ConfigPath:  cfgPath,
 		Preferences: config.Defaults(),
 		Codec:       media.CodecH264,
-		Quality:     config.QualityBalanced,
+		Quality:     config.QualityAuto,
 		Stdin:       inR,
 		Stdout:      out,
 		WinSize:     newFakeWinSizeSource(term.WinSize{Cols: 80, Rows: 24, WidthPx: 800, HeightPx: 480}),
@@ -1095,25 +1109,42 @@ func TestAttachSettingsModalQualityDisplaysAndUpdatesChromaStatusLive(t *testing
 	waitForOutputAfter(t, outputExpect{
 		out:    out,
 		offset: openOff,
-		wants:  []string{"h264 4:2:0 (h264_vaapi)", "‹ balanced › (4:2:0)", "2500 kbps"},
+		wants:  []string{"h264 4:4:4 (libx264)", "‹ auto › (ultra · 4:4:4)", "16000 kbps (ultra)"},
 	})
 
-	// Navigate to Video Quality (jj) and step balanced -> high: updates live to libx264 4:4:4.
-	highOff := out.Len()
+	// Navigate to Video Quality (jj) and step auto -> low: updates live to h264_vaapi 4:2:0.
+	lowOff := out.Len()
 	_, _ = io.WriteString(inW, "jj\x1b[C")
 	waitForOutputAfter(t, outputExpect{
 		out:    out,
-		offset: highOff,
-		wants:  []string{"h264 4:4:4 (libx264)", "‹ high › (4:4:4)", "4000 kbps"},
+		offset: lowOff,
+		wants:  []string{"h264 4:2:0 (h264_vaapi)", "‹ low › (4:2:0)", "1250 kbps (low)"},
 	})
 
-	// Step high -> low (wrap right): updates live back to h264_vaapi 4:2:0.
-	lowOff := out.Len()
+	// Step low -> balanced -> high: updates live to libx264 4:4:4.
+	balOff := out.Len()
 	_, _ = io.WriteString(inW, "\x1b[C")
 	waitForOutputAfter(t, outputExpect{
 		out:    out,
-		offset: lowOff,
-		wants:  []string{"h264 4:2:0 (h264_vaapi)", "‹ low › (4:2:0)", "1250 kbps"},
+		offset: balOff,
+		wants:  []string{"h264 4:2:0 (h264_vaapi)", "‹ balanced › (4:2:0)", "2500 kbps (balanced)"},
+	})
+
+	highOff := out.Len()
+	_, _ = io.WriteString(inW, "\x1b[C")
+	waitForOutputAfter(t, outputExpect{
+		out:    out,
+		offset: highOff,
+		wants:  []string{"h264 4:4:4 (libx264)", "‹ high › (4:4:4)", "4000 kbps (high)"},
+	})
+
+	// Step high -> auto (wrap right): returns to ultra 4:4:4.
+	autoOff := out.Len()
+	_, _ = io.WriteString(inW, "\x1b[C")
+	waitForOutputAfter(t, outputExpect{
+		out:    out,
+		offset: autoOff,
+		wants:  []string{"h264 4:4:4 (libx264)", "‹ auto › (ultra · 4:4:4)", "16000 kbps (ultra)"},
 	})
 
 	runCancel()
