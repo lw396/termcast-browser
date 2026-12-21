@@ -4,11 +4,14 @@ import (
 	"cmp"
 	"context"
 	"sync"
+	"time"
 
 	"github.com/lw396/termcast-browser/internal/media"
 	"github.com/lw396/termcast-browser/internal/protocol"
 	"github.com/lw396/termcast-browser/internal/transport"
 )
+
+const defaultMetricsEmitInterval = 500 * time.Millisecond
 
 type sessionStatusSpec struct {
 	sess             transport.Session
@@ -19,6 +22,9 @@ type sessionStatusSpec struct {
 	onQualityChanged func(media.QualityPreset)
 	cdpProxyAddr     string
 	profileDir       string
+	metrics          *pipelineMetrics
+	metricsInterval  time.Duration
+	now              func() time.Time
 }
 
 type sessionStatusTracker struct {
@@ -30,13 +36,17 @@ type sessionStatusTracker struct {
 	onQualityChanged func(media.QualityPreset)
 	cdpProxyAddr     string
 	profileDir       string
+	metrics          *pipelineMetrics
+	metricsInterval  time.Duration
+	now              func() time.Time
 
 	mu      sync.Mutex
 	quality media.QualityPreset
 
-	sendMu   sync.Mutex
-	lastSent protocol.SessionStatus
-	hasSent  bool
+	sendMu     sync.Mutex
+	lastSent   protocol.SessionStatus
+	lastSentAt time.Time
+	hasSent    bool
 }
 
 func newSessionStatusTracker(spec sessionStatusSpec) *sessionStatusTracker {
@@ -45,6 +55,10 @@ func newSessionStatusTracker(spec sessionStatusSpec) *sessionStatusTracker {
 		quality = media.QualityBalanced
 	}
 	setter, _ := spec.enc.(media.BitrateSetter)
+	nowFn := spec.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	return &sessionStatusTracker{
 		sess:             spec.sess,
 		codec:            spec.codec,
@@ -54,6 +68,9 @@ func newSessionStatusTracker(spec sessionStatusSpec) *sessionStatusTracker {
 		onQualityChanged: spec.onQualityChanged,
 		cdpProxyAddr:     spec.cdpProxyAddr,
 		profileDir:       spec.profileDir,
+		metrics:          spec.metrics,
+		metricsInterval:  cmp.Or(spec.metricsInterval, defaultMetricsEmitInterval),
+		now:              nowFn,
 		quality:          quality,
 	}
 }
@@ -79,7 +96,14 @@ func (t *sessionStatusTracker) snapshot() protocol.SessionStatus {
 		Quality:      string(quality),
 		CDPProxyAddr: t.cdpProxyAddr,
 		ProfileDir:   t.profileDir,
+		Pipeline:     t.metrics.snapshot(),
 	}
+}
+
+func sessionStatusCoreEqual(a, b protocol.SessionStatus) bool {
+	a.Pipeline = nil
+	b.Pipeline = nil
+	return a == b
 }
 
 func (t *sessionStatusTracker) emitInitial(ctx context.Context) error {
@@ -91,6 +115,7 @@ func (t *sessionStatusTracker) emitInitial(ctx context.Context) error {
 		return err
 	}
 	t.lastSent = status
+	t.lastSentAt = t.now()
 	t.hasSent = true
 	return nil
 }
@@ -100,15 +125,27 @@ func (t *sessionStatusTracker) emitIfChanged(ctx context.Context) error {
 	defer t.sendMu.Unlock()
 
 	status := t.snapshot()
-	if t.hasSent && status == t.lastSent {
+	now := t.now()
+	if !t.shouldEmitLocked(status, now) {
 		return nil
 	}
 	if err := t.sendLocked(ctx, status); err != nil {
 		return err
 	}
 	t.lastSent = status
+	t.lastSentAt = now
 	t.hasSent = true
 	return nil
+}
+
+func (t *sessionStatusTracker) shouldEmitLocked(status protocol.SessionStatus, now time.Time) bool {
+	if !t.hasSent || !sessionStatusCoreEqual(status, t.lastSent) {
+		return true
+	}
+	if status.Pipeline == nil || status.Pipeline.Equal(t.lastSent.Pipeline) {
+		return false
+	}
+	return now.Sub(t.lastSentAt) >= t.metricsInterval
 }
 
 func (t *sessionStatusTracker) applyStreamSettings(ctx context.Context, settings protocol.StreamSettings) error {

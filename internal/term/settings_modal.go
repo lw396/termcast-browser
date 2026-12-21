@@ -36,6 +36,7 @@ type SettingsStatus struct {
 	CDPProxyAddr   string
 	ProfileDir     string
 	Workspace      string
+	Pipeline       PipelineDiagnostics
 }
 
 type SettingsItemKind uint8
@@ -132,6 +133,7 @@ func (m *SettingsModal) SetWinSize(ws WinSize) {
 func (m *SettingsModal) SetStatus(status SettingsStatus) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	status.Pipeline = clonePipelineDiagnostics(status.Pipeline)
 	m.status = status
 	m.layoutDirty = true
 }

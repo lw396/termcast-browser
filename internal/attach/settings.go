@@ -116,6 +116,7 @@ func (v *viewerRuntime) openSettingsModal() {
 	v.settings.modal.SetWinSize(ws)
 	v.settings.modal.SetStatus(status)
 	v.settings.modal.SetItems(items)
+	v.lastModalDiagRefresh = time.Now()
 	_ = v.settings.modal.Render()
 }
 
@@ -223,6 +224,7 @@ func (v *viewerRuntime) refreshSettingsModalLocked() {
 	v.settings.modal.SetWinSize(ws)
 	v.settings.modal.SetStatus(status)
 	v.settings.modal.SetItems(items)
+	v.lastModalDiagRefresh = time.Now()
 	_ = v.settings.modal.Render()
 }
 
@@ -312,6 +314,7 @@ func (v *viewerRuntime) settingsStatusLocked() term.SettingsStatus {
 		dpr = term.ResolveDPR(v.winSize, v.dprOverride)
 	}
 	codec := cmp.Or(v.settings.daemonStatus.Codec, v.settings.negotiatedCodec)
+	vsnap := v.metrics.snapshot()
 	return term.SettingsStatus{
 		Transport:      cmp.Or(v.settings.transportMode, v.settings.baseTransport),
 		Target:         v.settings.targetHost,
@@ -327,6 +330,17 @@ func (v *viewerRuntime) settingsStatusLocked() term.SettingsStatus {
 		CDPProxyAddr:   v.settings.daemonStatus.CDPProxyAddr,
 		ProfileDir:     v.settings.daemonStatus.ProfileDir,
 		Workspace:      formatWorkspaceLabel(v.focusedPage),
+		Pipeline: term.PipelineDiagnostics{
+			Host:          v.settings.daemonStatus.Pipeline,
+			FramesDecoded: vsnap.FramesDecoded,
+			DecodeMs:      vsnap.DecodeMs,
+			RenderMs:      vsnap.RenderMs,
+			HasDecode:     vsnap.HasDecode,
+			HasRender:     vsnap.HasRender,
+			FPS:           vsnap.FPS,
+			ActiveMode:    vsnap.ActiveMode,
+			CodecFrames:   vsnap.CodecFrames,
+		},
 	}
 }
 

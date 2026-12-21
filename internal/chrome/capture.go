@@ -32,11 +32,12 @@ const (
 )
 
 type CapturedFrame struct {
-	Width     int
-	Height    int
-	Data      []byte
-	PNG       []byte
-	Timestamp time.Duration
+	Width      int
+	Height     int
+	Data       []byte
+	PNG        []byte
+	Timestamp  time.Duration
+	CapturedAt time.Time
 }
 
 type CaptureOptions struct {
@@ -54,6 +55,7 @@ type rawScreencastFrame struct {
 	dataBase64 string
 	meta       pageMetrics
 	timestamp  time.Duration
+	receivedAt time.Time
 }
 
 type captureSignals struct {
@@ -193,11 +195,17 @@ func (c *Client) captureScreenshotBase64(ctx context.Context, sessionID string) 
 }
 
 func (c *Client) captureScreenshotForSession(ctx context.Context, sessionID string) (CapturedFrame, error) {
+	startedAt := time.Now()
 	data, err := c.captureScreenshotBase64(ctx, sessionID)
 	if err != nil {
 		return CapturedFrame{}, err
 	}
-	return decodeBase64Frame(data, time.Duration(time.Now().UnixNano()))
+	frame, err := decodeBase64Frame(data, time.Duration(time.Now().UnixNano()))
+	if err != nil {
+		return CapturedFrame{}, err
+	}
+	frame.CapturedAt = startedAt
+	return frame, nil
 }
 
 func (c *Client) captureScreenshotWithMode(ctx context.Context, sessionID string, losslessPNG bool) (CapturedFrame, error) {
@@ -306,6 +314,7 @@ func (r *captureRunner) handleEvent(evt cdpEvent) {
 		dataBase64: payload.Data,
 		meta:       meta,
 		timestamp:  ts,
+		receivedAt: time.Now(),
 	})
 }
 
@@ -329,6 +338,7 @@ func (r *captureRunner) decodeLoop(ctx context.Context) {
 			if err != nil || r.isStaleFrame(raw, frame) {
 				continue
 			}
+			frame.CapturedAt = raw.receivedAt
 			if r.isDuplicateScreencast(raw.sessionID, raw.gen, frame) {
 				continue
 			}

@@ -628,3 +628,55 @@ func runReconnectViewportCheck(t *testing.T, ctx context.Context, cfg reconnectV
 	}
 	waitForUncroppedRedBlueFrame(t, frames, largeFrameWait{stage: "immediate reconnect", vp: cfg.vp})
 }
+
+func TestCapturePopulatesCapturedAtForScreencastAndScreenshots(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	fake := newFakeCDPServer(t, color.RGBA{R: 30, G: 120, B: 200, A: 255})
+	client := chrome.NewClient(fake.srv.URL)
+	t.Cleanup(func() { _ = client.Close() })
+	if err := client.Connect(ctx); err != nil {
+		t.Fatalf("Connect() error = %v", err)
+	}
+
+	beforeShot := time.Now()
+	shot, err := client.CaptureScreenshot(ctx)
+	if err != nil {
+		t.Fatalf("CaptureScreenshot() error = %v", err)
+	}
+	if shot.CapturedAt.IsZero() || shot.CapturedAt.Before(beforeShot) || shot.CapturedAt.After(time.Now()) {
+		t.Fatalf("CaptureScreenshot().CapturedAt = %v, want within [%v, now]", shot.CapturedAt, beforeShot)
+	}
+
+	frames, err := client.StartCaptureWithOptions(ctx, chrome.CaptureOptions{
+		FirstFrameFallback: 2 * time.Second,
+		IdleLossless:       true,
+		IdleLosslessDelay:  30 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("StartCaptureWithOptions() error = %v", err)
+	}
+	<-fake.startCh
+
+	beforeEvt := time.Now()
+	fake.sendScreencastFrame(t, ctx, 1, color.RGBA{R: 200, G: 40, B: 40, A: 255})
+
+	var gotMotion, gotPNG bool
+	deadline := time.After(2 * time.Second)
+	for !gotMotion || !gotPNG {
+		select {
+		case f := <-frames:
+			if f.CapturedAt.IsZero() || f.CapturedAt.Before(beforeEvt) || f.CapturedAt.After(time.Now()) {
+				t.Fatalf("captured frame CapturedAt = %v, want within [%v, now]", f.CapturedAt, beforeEvt)
+			}
+			if len(f.PNG) > 0 {
+				gotPNG = true
+			} else {
+				gotMotion = true
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for motion=%v png=%v frames", gotMotion, gotPNG)
+		}
+	}
+}

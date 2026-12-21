@@ -488,6 +488,7 @@ func (m *SettingsModal) buildBodyRowsLocked(innerW int) []modalBodyRow {
 		}
 	}
 
+	rows = m.appendPipelineRowsLocked(rows, innerW)
 	if len(m.items) > 0 {
 		rows = append(rows, modalBodyRow{kind: modalRowDivider, title: "Preferences"})
 		for i := range m.items {

@@ -17,7 +17,10 @@ import (
 	"github.com/lw396/termcast-browser/internal/transport"
 )
 
-const minViewerPLIInterval = 200 * time.Millisecond
+const (
+	minViewerPLIInterval     = 200 * time.Millisecond
+	modalDiagRefreshInterval = 500 * time.Millisecond
+)
 
 type viewerRuntime struct {
 	sess            transport.Session
@@ -31,6 +34,7 @@ type viewerRuntime struct {
 	resizeCh        <-chan term.WinSize
 	out             io.Writer
 	settings        settingsState
+	metrics         *viewerPipelineMetrics
 	quicUpgrade     func(context.Context)
 	sessCancel      context.CancelFunc
 	reconnect       reconnectFunc
@@ -39,8 +43,9 @@ type viewerRuntime struct {
 	exitRequested   atomic.Bool
 	preempted       atomic.Bool
 
-	renderMu sync.Mutex
-	scaleBuf []byte
+	renderMu             sync.Mutex
+	scaleBuf             []byte
+	lastModalDiagRefresh time.Time
 
 	stateMu              sync.Mutex
 	winSize              term.WinSize
@@ -380,12 +385,14 @@ func (v *viewerRuntime) renderVideoStream(ctx context.Context) error {
 		if err != nil {
 			return errTransportClosed
 		}
+		decodeStart := time.Now()
 		frame, err := v.dec.Decode(&media.EncodedPacket{
 			Codec:     media.Codec(pkt.Codec),
 			Data:      pkt.Data,
 			Timestamp: pkt.Timestamp,
 			KeyFrame:  pkt.KeyFrame,
 		})
+		decodeDur := time.Since(decodeStart)
 		if errors.Is(err, media.ErrAwaitingKeyFrame) {
 			v.maybeSendPLI(ctx, "awaiting_keyframe")
 			continue
@@ -398,6 +405,7 @@ func (v *viewerRuntime) renderVideoStream(ctx context.Context) error {
 			}
 			return err
 		}
+		v.metrics.recordDecode(pkt.Codec, decodeDur)
 		if err := v.renderDecodedFrame(frame); err != nil {
 			return err
 		}
@@ -417,9 +425,17 @@ func (v *viewerRuntime) renderDecodedFrame(frame *media.Frame) error {
 	v.stateMu.Unlock()
 
 	if open {
+		if time.Since(v.lastModalDiagRefresh) >= modalDiagRefreshInterval {
+			v.refreshSettingsModalLocked()
+		}
 		return nil
 	}
-	return v.renderFrameWithTransformLocked(frame, tr, isAgent)
+	renderStart := time.Now()
+	err := v.renderFrameWithTransformLocked(frame, tr, isAgent)
+	if err == nil {
+		v.metrics.recordRender(time.Since(renderStart))
+	}
+	return err
 }
 
 func (v *viewerRuntime) renderFrameWithTransformLocked(frame *media.Frame, tr term.CanvasTransform, scaleToFit bool) error {
