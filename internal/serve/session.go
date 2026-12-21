@@ -166,12 +166,22 @@ type sessionSources struct {
 	unsubState  func()
 }
 
-func startSessionSources(ctx context.Context, stream sessionStream, anchorReqs <-chan struct{}) (sessionSources, error) {
-	frames, err := stream.client.StartCaptureWithOptions(ctx, chrome.CaptureOptions{
+type sessionSourceOpts struct {
+	anchorReqs <-chan struct{}
+	capture    captureSourceWiring
+}
+
+func startSessionSources(ctx context.Context, stream sessionStream, opts sessionSourceOpts) (sessionSources, error) {
+	captureOpts := chrome.CaptureOptions{
 		Format:         stream.captureFormat,
 		IdleLossless:   stream.idleLossless,
-		AnchorRequests: anchorReqs,
-	})
+		AnchorRequests: opts.anchorReqs,
+	}
+	if opts.capture.ctrl != nil {
+		captureOpts.FormatChanges = opts.capture.formatCh
+		captureOpts.OnFormatReset = opts.capture.onFormatReset
+	}
+	frames, err := stream.client.StartCaptureWithOptions(ctx, captureOpts)
 	if err != nil {
 		return sessionSources{}, fmt.Errorf("%w: %w", errBrowserDisconnected, err)
 	}
@@ -218,8 +228,9 @@ func (d *Daemon) streamSession(ctx context.Context, stream sessionStream) error 
 	if stream.tileDiff && stream.idleLossless {
 		anchorReqCh = make(chan struct{}, 1)
 	}
+	captureWiring := newCaptureSourceWiring(stream)
 
-	src, err := startSessionSources(streamCtx, stream, anchorReqCh)
+	src, err := startSessionSources(streamCtx, stream, sessionSourceOpts{anchorReqs: anchorReqCh, capture: captureWiring})
 	if err != nil {
 		return err
 	}
@@ -249,6 +260,8 @@ func (d *Daemon) streamSession(ctx context.Context, stream sessionStream) error 
 			forceKeyRequests:  forceKeyCh,
 			pliRequests:       pliCh,
 			anchorRequests:    anchorReqCh,
+			captureSource:     captureWiring.ctrl,
+			captureResets:     captureWiring.resetCh,
 			bitrateCtrl:       stream.bitrateCtrl,
 			adaptive:          stream.adaptive,
 			metrics:           stream.metrics,

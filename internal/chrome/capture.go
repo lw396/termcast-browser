@@ -32,12 +32,13 @@ const (
 )
 
 type CapturedFrame struct {
-	Width      int
-	Height     int
-	Data       []byte
-	PNG        []byte
-	Timestamp  time.Duration
-	CapturedAt time.Time
+	Width        int
+	Height       int
+	Data         []byte
+	PNG          []byte
+	SourceFormat ScreencastFormat
+	Timestamp    time.Duration
+	CapturedAt   time.Time
 }
 
 type CaptureOptions struct {
@@ -49,6 +50,8 @@ type CaptureOptions struct {
 	MinFrameInterval   time.Duration
 	AnchorRequests     <-chan struct{}
 	Format             ScreencastFormat
+	FormatChanges      <-chan ScreencastFormat
+	OnFormatReset      func(ScreencastFormat)
 }
 
 type rawScreencastFrame struct {
@@ -119,6 +122,7 @@ type captureRunner struct {
 	lastFrameW       int
 	lastFrameH       int
 	lastFrameData    []byte
+	activeFormat     ScreencastFormat
 	opts             CaptureOptions
 	ackPacer         *ackPacer
 	box              *latestFrameBox
@@ -241,10 +245,11 @@ func (c *Client) StartCaptureWithOptions(ctx context.Context, opts CaptureOption
 
 	normOpts := normalizeCaptureOptions(opts)
 	runner := &captureRunner{
-		client:   c,
-		session:  sessionID,
-		gen:      1,
-		opts:     normOpts,
+		client:       c,
+		session:      sessionID,
+		gen:          1,
+		activeFormat: normOpts.Format,
+		opts:         normOpts,
 		box:      newLatestFrameBox(),
 		settleCh: make(chan settleTarget, 1),
 		out:      make(chan CapturedFrame, 1),
@@ -476,6 +481,7 @@ func (r *captureRunner) focusAndFallbackLoop(ctx context.Context, sig captureSig
 	}
 	defer cancelAnchor()
 
+	formatChanges := r.opts.FormatChanges
 	for {
 		select {
 		case <-ctx.Done():
@@ -491,9 +497,10 @@ func (r *captureRunner) focusAndFallbackLoop(ctx context.Context, sig captureSig
 			cancelAnchor()
 			settle.stop()
 			prevSession := r.swapSession(nextSession)
+			baseFormat := r.resetFormatForLifecycle()
 			r.client.stopScreencastBestEffort(prevSession)
 			startCtx, startCancel := context.WithTimeout(ctx, cdpOpTimeout)
-			_ = r.client.startScreencastCommand(startCtx, nextSession, r.opts.Format)
+			_ = r.client.startScreencastCommand(startCtx, nextSession, baseFormat)
 			startCancel()
 			timer.Reset(r.opts.FirstFrameFallback)
 		case <-sig.viewport:
@@ -501,12 +508,19 @@ func (r *captureRunner) focusAndFallbackLoop(ctx context.Context, sig captureSig
 			cancelAnchor()
 			settle.stop()
 			r.bumpGeneration()
+			baseFormat := r.resetFormatForLifecycle()
 			curSession, _ := r.currentSession()
 			r.client.stopScreencastBestEffort(curSession)
 			startCtx, startCancel := context.WithTimeout(ctx, cdpOpTimeout)
-			_ = r.client.startScreencastCommand(startCtx, curSession, r.opts.Format)
+			_ = r.client.startScreencastCommand(startCtx, curSession, baseFormat)
 			startCancel()
 			timer.Reset(r.opts.FirstFrameFallback)
+		case nextFormat, ok := <-formatChanges:
+			if !ok {
+				formatChanges = nil
+				continue
+			}
+			r.applyFormatChange(ctx, nextFormat)
 		case target := <-r.settleCh:
 			settle.schedule(target)
 		case <-r.opts.AnchorRequests:
@@ -599,17 +613,18 @@ func decodeBase64Frame(encoded string, ts time.Duration) (CapturedFrame, error) 
 	if err != nil {
 		return CapturedFrame{}, fmt.Errorf("chrome: decode base64 frame: %w", err)
 	}
-	img, _, err := image.Decode(bytes.NewReader(raw))
+	img, format, err := image.Decode(bytes.NewReader(raw))
 	if err != nil {
 		return CapturedFrame{}, fmt.Errorf("chrome: decode image frame: %w", err)
 	}
 	rgba := imageToRGBA(img)
 	bounds := rgba.Bounds()
 	return CapturedFrame{
-		Width:     bounds.Dx(),
-		Height:    bounds.Dy(),
-		Data:      rgba.Pix,
-		Timestamp: ts,
+		Width:        bounds.Dx(),
+		Height:       bounds.Dy(),
+		Data:         rgba.Pix,
+		SourceFormat: parseDecodedScreencastFormat(format),
+		Timestamp:    ts,
 	}, nil
 }
 

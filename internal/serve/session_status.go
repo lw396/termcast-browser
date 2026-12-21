@@ -155,10 +155,24 @@ func (t *sessionStatusTracker) shouldEmitLocked(status protocol.SessionStatus, n
 	if !t.hasSent || !sessionStatusCoreEqual(status, t.lastSent) {
 		return true
 	}
+	if captureFormatChanged(status.Pipeline, t.lastSent.Pipeline) {
+		return true
+	}
 	if status.Pipeline == nil || status.Pipeline.Equal(t.lastSent.Pipeline) {
 		return false
 	}
 	return now.Sub(t.lastSentAt) >= t.metricsInterval
+}
+
+func captureFormatChanged(cur, prev *protocol.PipelineMetrics) bool {
+	var curFmt, prevFmt string
+	if cur != nil {
+		curFmt = cur.CaptureFormat
+	}
+	if prev != nil {
+		prevFmt = prev.CaptureFormat
+	}
+	return curFmt != prevFmt
 }
 
 func (t *sessionStatusTracker) applyStreamSettings(ctx context.Context, settings protocol.StreamSettings) (bool, error) {

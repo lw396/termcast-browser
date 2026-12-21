@@ -273,6 +273,51 @@ func TestTileDiffWithinThreshold(t *testing.T) {
 	}
 }
 
+func TestTileDiffEncodeWithToleranceDetectsSubtleLosslessChangesAndIgnoresJPEGNoise(t *testing.T) {
+	size := image.Pt(128, 128)
+	bg := color.RGBA{R: 240, G: 242, B: 245, A: 255}
+	subtleHover := color.RGBA{R: 236, G: 240, B: 245, A: 255}
+	anchor := makeSolidRGBAFrame(size, bg, time.Millisecond)
+
+	enc := media.NewTileDiffEncoder(media.DefaultTileDiffConfig())
+	if err := enc.SetAnchor(anchor); err != nil {
+		t.Fatalf("SetAnchor() error = %v", err)
+	}
+	dec := media.NewTileDiffDecoder()
+	t.Cleanup(func() { _ = dec.Close() })
+	if err := dec.SetAnchor(anchor); err != nil {
+		t.Fatalf("dec.SetAnchor() error = %v", err)
+	}
+
+	hover := makeSolidRGBAFrame(size, bg, 2*time.Millisecond)
+	fillFrameRect(hover, image.Rect(4, 4, 24, 24), subtleHover)
+
+	// Default JPEG tolerance (8) suppresses 4-unit subtle hover deltas.
+	lossyRes, err := enc.Encode(hover)
+	if err != nil {
+		t.Fatalf("Encode(hover) error = %v", err)
+	}
+	if lossyRes.Outcome != media.TileDiffUnchanged {
+		t.Fatalf("Encode(hover) outcome = %v, want TileDiffUnchanged under default tolerance", lossyRes.Outcome)
+	}
+
+	// Exact lossless tolerance (0) detects subtle deltas and composites exact 4:4:4 RGBA pixels.
+	exactRes, err := enc.EncodeWithTolerance(hover, 0)
+	if err != nil {
+		t.Fatalf("EncodeWithTolerance(hover, 0) error = %v", err)
+	}
+	if exactRes.Outcome != media.TileDiffEncoded || exactRes.DirtyTiles != 1 {
+		t.Fatalf("EncodeWithTolerance(hover, 0) = (%v, dirty=%d), want (Encoded, 1)", exactRes.Outcome, exactRes.DirtyTiles)
+	}
+	decoded, err := dec.Decode(exactRes.Packet)
+	if err != nil {
+		t.Fatalf("dec.Decode() error = %v", err)
+	}
+	if !bytes.Equal(decoded.Data, hover.Data) {
+		t.Fatal("decoded exact tile pixels do not match lossless source")
+	}
+}
+
 func BenchmarkTileDiffEncodeSmallChange(b *testing.B) {
 	size := image.Pt(1564, 840)
 	bg := color.RGBA{R: 34, G: 34, B: 34, A: 255}

@@ -18,6 +18,8 @@ type framePump struct {
 	forceKeyRequests  <-chan struct{}
 	pliRequests       <-chan struct{}
 	anchorRequests    chan<- struct{}
+	captureSource     *captureSourceController
+	captureResets     <-chan struct{}
 	bitrateCtrl       *media.BitrateController
 	adaptive          *sessionAdaptive
 	metrics           *pipelineMetrics
@@ -154,6 +156,10 @@ func pumpCapturedFrames(ctx context.Context, p framePump) error {
 			if err := st.handlePLI(ctx); err != nil {
 				return err
 			}
+		case <-p.captureResets:
+			if err := st.handleCaptureReset(ctx); err != nil {
+				return err
+			}
 		case <-st.recovery.timerCh():
 			if !st.recovery.onTimerFired() {
 				continue
@@ -183,6 +189,7 @@ func (s *videoPumpState) handlePLI(ctx context.Context) error {
 	if s.recovery.requestPLI(s.isIdleLossless()) != recoveryNow {
 		return nil
 	}
+	s.resetCaptureSource()
 	return s.recoverKeyFrame(ctx, false)
 }
 
@@ -219,6 +226,7 @@ func (s *videoPumpState) sendCapturedFrame(ctx context.Context, captured chrome.
 			return frameSendOutcome{}, err
 		}
 		s.tile.onPNGAnchor(captured.PNG)
+		s.syncCaptureSource()
 		if s.tile != nil && s.keyPrewarmer != nil {
 			s.keyPrewarmer.PrewarmKeyFrame()
 		}
@@ -230,12 +238,14 @@ func (s *videoPumpState) sendCapturedFrame(ctx context.Context, captured chrome.
 		if decision.packet == nil {
 			return frameSendOutcome{}, nil
 		}
+		s.syncCaptureSource()
 		frameCopy := captured
 		s.lastFrame = &frameCopy
 		decision.packet.Timestamp = s.pump.adaptive.stampTimestamp(decision.packet.Timestamp)
 		return sendTilePacket(ctx, s.pump.sess, decision)
 	}
 
+	s.syncCaptureSource()
 	frameCopy := captured
 	s.lastFrame = &frameCopy
 	if s.pump.anchorRequests != nil && s.tile.shouldRequestAnchor(captured) {
@@ -264,6 +274,7 @@ func (s *videoPumpState) recordFrameOutcome(frame chrome.CapturedFrame, outcome 
 	s.recordMetrics(outcome, stats)
 	if droppedDelta > 0 && !outcome.lossless {
 		s.tile.invalidate()
+		s.syncCaptureSource()
 	}
 	if droppedDelta > 0 && !outcome.keyFrame && !outcome.restarted {
 		s.recovery.noteDrop(s.keyRequester != nil)
@@ -291,6 +302,7 @@ func (s *videoPumpState) recoverKeyFrame(ctx context.Context, mandatory bool) er
 	}
 	if s.lastFrame == nil {
 		s.tile.invalidate()
+		s.resetCaptureSource()
 		s.armKeyFrame(mandatory)
 		return nil
 	}
@@ -331,6 +343,7 @@ func (s *videoPumpState) recoverLosslessFrame(ctx context.Context, mandatory boo
 
 func (s *videoPumpState) recoverMotionKeyFrame(ctx context.Context) error {
 	s.tile.invalidate()
+	s.resetCaptureSource()
 	s.recovery.noteMotionRecovery()
 	s.recovery.forceKeyFrame(s.keyRequester)
 	s.syncViewportBitrate(*s.lastFrame)

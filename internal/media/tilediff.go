@@ -153,6 +153,10 @@ func (e *TileDiffEncoder) SetAnchorPNG(pngData []byte) error {
 }
 
 func (e *TileDiffEncoder) Encode(frame *Frame) (TileDiffResult, error) {
+	return e.EncodeWithTolerance(frame, e.cfg.ChannelTolerance)
+}
+
+func (e *TileDiffEncoder) EncodeWithTolerance(frame *Frame, tol uint8) (TileDiffResult, error) {
 	stride, err := validateRGBAFrame(frame, frame.Width, frame.Height)
 	if err != nil {
 		return TileDiffResult{}, err
@@ -171,7 +175,7 @@ func (e *TileDiffEncoder) Encode(frame *Frame) (TileDiffResult, error) {
 
 	cur := tileFrameView{width: frame.Width, height: frame.Height, stride: stride, data: frame.Data}
 	ref := e.refViewLocked()
-	dirty, total := findDirtyTiles(tileDiffSpec{ref: ref, cur: cur, tol: e.cfg.ChannelTolerance}, e.cfg.TileSize)
+	dirty, total := findDirtyTiles(tileDiffSpec{ref: ref, cur: cur, tol: tol}, e.cfg.TileSize)
 	if len(dirty) == 0 {
 		return TileDiffResult{Outcome: TileDiffUnchanged, TotalTiles: total}, nil
 	}
