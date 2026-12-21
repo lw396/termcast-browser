@@ -24,13 +24,15 @@ type ClientHello struct {
 	QUIC          bool     `json:"quic,omitzero"`
 	SSHConnection string   `json:"ssh_connection,omitempty"`
 	Quality       string   `json:"quality,omitempty"`
+	IdleLossless  bool     `json:"idle_lossless,omitzero"`
 }
 
 type ServerHello struct {
-	Version int            `json:"version"`
-	Codec   string         `json:"codec,omitempty"`
-	Error   string         `json:"error,omitempty"`
-	QUIC    *QUICBootstrap `json:"quic,omitzero"`
+	Version      int            `json:"version"`
+	Codec        string         `json:"codec,omitempty"`
+	Error        string         `json:"error,omitempty"`
+	QUIC         *QUICBootstrap `json:"quic,omitzero"`
+	IdleLossless bool           `json:"idle_lossless,omitzero"`
 }
 
 func (h ClientHello) Marshal() ([]byte, error) {

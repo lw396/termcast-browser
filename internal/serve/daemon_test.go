@@ -1226,3 +1226,59 @@ func (c *daemonTestCDP) createAndAttach(t *testing.T, ctx context.Context, url s
 	_ = json.Unmarshal(attachedBytes, &attached)
 	return created.TargetID, attached.SessionID
 }
+
+func TestDaemonNegotiateIdleLosslessCompatibility(t *testing.T) {
+	daemon, err := NewDaemon(DaemonConfig{
+		SocketPath: filepath.Join(t.TempDir(), "neg.sock"),
+		Codec:      media.CodecH264,
+		OnSession:  func(context.Context, *ViewingSession) error { return nil },
+	})
+	if err != nil {
+		t.Fatalf("NewDaemon() error = %v", err)
+	}
+
+	cases := []struct {
+		name      string
+		client    protocol.ClientHello
+		wantCodec string
+		wantIdle  bool
+	}{
+		{
+			name:      "v1 peer without IdleLossless stays single-codec",
+			client:    protocol.ClientHello{Version: protocol.Version, Codecs: []string{"h264", "vp8"}},
+			wantCodec: "h264",
+			wantIdle:  false,
+		},
+		{
+			name:      "remote lossy peer advertising IdleLossless enables refinement",
+			client:    protocol.ClientHello{Version: protocol.Version, Codecs: []string{"h264", "vp8"}, IdleLossless: true},
+			wantCodec: "h264",
+			wantIdle:  true,
+		},
+		{
+			name:      "vp8 lossy peer advertising IdleLossless enables refinement",
+			client:    protocol.ClientHello{Version: protocol.Version, Codecs: []string{"vp8"}, IdleLossless: true},
+			wantCodec: "vp8",
+			wantIdle:  true,
+		},
+		{
+			name:      "local raw session never enables IdleLossless",
+			client:    protocol.ClientHello{Version: protocol.Version, Codecs: []string{"raw", "h264"}, IdleLossless: true},
+			wantCodec: "raw",
+			wantIdle:  false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := daemon.negotiateHello(tc.client, &activeSession{})
+			if got.Error != "" {
+				t.Fatalf("negotiateHello() error = %q", got.Error)
+			}
+			if got.Codec != tc.wantCodec || got.IdleLossless != tc.wantIdle {
+				t.Fatalf("negotiateHello() = {Codec:%q IdleLossless:%v}, want {Codec:%q IdleLossless:%v}",
+					got.Codec, got.IdleLossless, tc.wantCodec, tc.wantIdle)
+			}
+		})
+	}
+}

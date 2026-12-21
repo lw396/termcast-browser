@@ -10,8 +10,11 @@ import (
 )
 
 func TestCodecNegotiationAndPreferences(t *testing.T) {
-	if !media.IsSupportedCodec(media.CodecRaw) || !media.IsSupportedCodec(media.CodecH264) || !media.IsSupportedCodec(media.CodecVP8) || media.IsSupportedCodec("av1") {
+	if !media.IsSupportedCodec(media.CodecRaw) || !media.IsSupportedCodec(media.CodecH264) || !media.IsSupportedCodec(media.CodecVP8) || media.IsSupportedCodec(media.CodecPNG) || media.IsSupportedCodec("av1") {
 		t.Fatal("unexpected IsSupportedCodec results")
+	}
+	if !media.CodecH264.IsInterFrame() || !media.CodecVP8.IsInterFrame() || media.CodecRaw.IsInterFrame() || media.CodecPNG.IsInterFrame() {
+		t.Fatal("unexpected IsInterFrame results")
 	}
 	if got := media.PreferredCodecs(media.CodecRaw); !slices.Equal(got, []string{"raw", "h264", "vp8"}) {
 		t.Fatalf("PreferredCodecs(raw) = %v, want [raw h264 vp8]", got)

@@ -35,6 +35,7 @@ type CapturedFrame struct {
 	Width     int
 	Height    int
 	Data      []byte
+	PNG       []byte
 	Timestamp time.Duration
 }
 
@@ -42,6 +43,8 @@ type CaptureOptions struct {
 	FirstFrameFallback time.Duration
 	HiDPISettleDelay   time.Duration
 	HiDPIBurstWindow   time.Duration
+	IdleLossless       bool
+	IdleLosslessDelay  time.Duration
 	Format             ScreencastFormat
 }
 
@@ -130,6 +133,7 @@ func (r *captureRunner) swapSession(next string) string {
 	r.settled = false
 	r.burstPending = false
 	r.lastFrameData = nil
+	drainChannel(r.out)
 	r.mu.Unlock()
 	return prev
 }
@@ -140,6 +144,7 @@ func (r *captureRunner) bumpGeneration() {
 	r.settled = false
 	r.burstPending = false
 	r.lastFrameData = nil
+	drainChannel(r.out)
 	r.mu.Unlock()
 }
 
@@ -152,16 +157,6 @@ func (r *captureRunner) markReceived(sessionID string, gen uint64) (uint64, bool
 	r.receivedGen = gen
 	r.frameSeq++
 	return r.frameSeq, true
-}
-
-func (r *captureRunner) markFallbackReceived(sessionID string, gen uint64) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.session != sessionID || r.gen != gen || r.receivedGen == gen {
-		return false
-	}
-	r.receivedGen = gen
-	return true
 }
 
 func (r *captureRunner) isCurrentReceived() bool {
@@ -330,8 +325,8 @@ func (r *captureRunner) decodeLoop(ctx context.Context) {
 				r.client.updateSessionMetrics(raw.sessionID, raw.meta.width, raw.meta.height)
 			}
 			ref := screencastFrameRef{sessionID: raw.sessionID, gen: raw.gen, seq: seq}
-			if r.handleHiDPIScreencast(ref, frame) {
-				publishLatest(r.out, frame)
+			if r.handleScreencastSettle(ref, frame) {
+				r.publishMotionIfCurrent(ref, frame)
 			}
 		}
 	}
@@ -426,7 +421,7 @@ func (r *captureRunner) focusAndFallbackLoop(ctx context.Context, sig captureSig
 			settle.stop()
 			shotCtx, cancel := context.WithTimeout(ctx, fallbackScreenshotTimeout)
 			settle.cancel = cancel
-			r.wg.Go(func() { r.runHiDPISettleScreenshot(shotCtx, cancel, target) })
+			r.wg.Go(func() { r.runSettleScreenshot(shotCtx, cancel, target) })
 		case <-timer.C:
 			if r.isCurrentReceived() {
 				continue
@@ -442,11 +437,19 @@ func (r *captureRunner) focusAndFallbackLoop(ctx context.Context, sig captureSig
 
 func (r *captureRunner) runFallbackScreenshot(ctx context.Context, cancel context.CancelFunc, sessionID string, gen uint64) {
 	defer cancel()
-	frame, err := r.client.captureScreenshotForSession(ctx, sessionID)
-	if err != nil || !r.markFallbackReceived(sessionID, gen) {
+	var (
+		frame CapturedFrame
+		err   error
+	)
+	if r.opts.IdleLossless {
+		frame, err = r.client.captureScreenshotPNGForSession(ctx, sessionID)
+	} else {
+		frame, err = r.client.captureScreenshotForSession(ctx, sessionID)
+	}
+	if err != nil {
 		return
 	}
-	publishLatest(r.out, frame)
+	r.publishFallbackIfCurrent(sessionID, gen, frame)
 }
 
 func (c *Client) startScreencastCommand(ctx context.Context, sessionID string, format ScreencastFormat) error {
@@ -482,6 +485,7 @@ func normalizeCaptureOptions(opts CaptureOptions) CaptureOptions {
 	opts.FirstFrameFallback = cmp.Or(opts.FirstFrameFallback, defaultFallbackDelay)
 	opts.HiDPISettleDelay = cmp.Or(opts.HiDPISettleDelay, defaultHiDPISettleDelay)
 	opts.HiDPIBurstWindow = cmp.Or(opts.HiDPIBurstWindow, defaultHiDPIBurstWindow)
+	opts.IdleLosslessDelay = cmp.Or(opts.IdleLosslessDelay, defaultIdleLosslessDelay)
 	opts.Format = cmp.Or(opts.Format, defaultScreencastFormat)
 	return opts
 }

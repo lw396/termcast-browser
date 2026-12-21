@@ -104,7 +104,7 @@ func notifyDrop(done <-chan struct{}, drops chan<- struct{}) {
 }
 
 func isInterFrameCodec(codec string) bool {
-	return codec != "" && codec != "raw"
+	return codec != "" && codec != "raw" && codec != "png"
 }
 
 type gopVideoGate struct {

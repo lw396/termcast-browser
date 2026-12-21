@@ -90,7 +90,8 @@ func (s *QUICSession) SendVideo(ctx context.Context, pkt VideoPacket) error {
 		return err
 	}
 
-	if cloned.KeyFrame {
+	isInterKey := cloned.KeyFrame && isInterFrameCodec(cloned.Codec)
+	if isInterKey {
 		s.cancelActiveVideo(false)
 	}
 
@@ -100,7 +101,7 @@ func (s *QUICSession) SendVideo(ctx context.Context, pkt VideoPacket) error {
 		errFn:       s.errState.get,
 		dropCounter: &s.droppedVideoOut,
 		onDrop: func() {
-			s.cancelActiveVideo(cloned.KeyFrame)
+			s.cancelActiveVideo(isInterKey)
 		},
 	}, cloned)
 }
@@ -261,7 +262,7 @@ func (s *QUICSession) writeVideoUniStream(pkt VideoPacket) bool {
 		return false
 	}
 
-	s.setActiveVideo(stream, pkt.KeyFrame)
+	s.setActiveVideo(stream, pkt.KeyFrame && isInterFrameCodec(pkt.Codec))
 	defer s.clearActiveVideo(stream)
 
 	seq := s.nextVideoSeq.Add(1)
@@ -321,7 +322,12 @@ func (s *QUICSession) deliverInboundVideo(seq uint64, pkt VideoPacket) {
 	s.recvSeqMu.Lock()
 	defer s.recvSeqMu.Unlock()
 
-	if pkt.KeyFrame {
+	if !isInterFrameCodec(pkt.Codec) {
+		if seq <= s.lastRecvSeq {
+			return
+		}
+		s.lastRecvSeq = seq
+	} else if pkt.KeyFrame {
 		if seq <= s.lastKeyFrameSeq {
 			return
 		}
@@ -333,7 +339,7 @@ func (s *QUICSession) deliverInboundVideo(seq uint64, pkt VideoPacket) {
 		}
 		prevSeq := s.lastRecvSeq
 		s.lastRecvSeq = seq
-		if prevSeq > 0 && seq > prevSeq+1 && isInterFrameCodec(pkt.Codec) {
+		if prevSeq > 0 && seq > prevSeq+1 {
 			s.recvGate.markBroken()
 			s.notifyVideoDrop()
 			return

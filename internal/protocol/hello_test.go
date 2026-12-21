@@ -10,6 +10,7 @@ import (
 func TestHelloRoundTrip(t *testing.T) {
 	t.Run("ClientHello", testClientHelloRoundTrip)
 	t.Run("ClientHelloQuality", testClientHelloQualityRoundTrip)
+	t.Run("IdleLossless", testIdleLosslessRoundTrip)
 	t.Run("ServerHello", testServerHelloRoundTrip)
 	t.Run("QUICBootstrap", testQUICBootstrapRoundTrip)
 	t.Run("Phase1Compatibility", testPhase1HelloCompatibility)
@@ -147,7 +148,7 @@ func testPhase1HelloCompatibility(t *testing.T) {
 		Error   string `json:"error,omitempty"`
 	}
 
-	p2ClientRaw, err := (ClientHello{Version: Version, Codecs: []string{"h264"}, QUIC: true, Quality: "high"}).Marshal()
+	p2ClientRaw, err := (ClientHello{Version: Version, Codecs: []string{"h264"}, QUIC: true, Quality: "high", IdleLossless: true}).Marshal()
 	if err != nil {
 		t.Fatalf("Marshal() error = %v", err)
 	}
@@ -160,9 +161,10 @@ func testPhase1HelloCompatibility(t *testing.T) {
 	}
 
 	p2ServerRaw, err := (ServerHello{
-		Version: Version,
-		Codec:   "h264",
-		QUIC:    &QUICBootstrap{Addrs: []string{"127.0.0.1:9223"}, Port: 9223, SPKISHA256: "abc", Token: "tok"},
+		Version:      Version,
+		Codec:        "h264",
+		IdleLossless: true,
+		QUIC:         &QUICBootstrap{Addrs: []string{"127.0.0.1:9223"}, Port: 9223, SPKISHA256: "abc", Token: "tok"},
 	}).Marshal()
 	if err != nil {
 		t.Fatalf("Marshal() error = %v", err)
@@ -173,5 +175,48 @@ func testPhase1HelloCompatibility(t *testing.T) {
 	}
 	if p1Server.Version != Version || p1Server.Codec != "h264" {
 		t.Fatalf("p1Server = %+v", p1Server)
+	}
+}
+
+func testIdleLosslessRoundTrip(t *testing.T) {
+	chFalse := ClientHello{Version: Version, Codecs: []string{"h264"}}
+	rawFalse, err := chFalse.Marshal()
+	if err != nil {
+		t.Fatalf("ClientHello.Marshal(false) error = %v", err)
+	}
+	if strings.Contains(string(rawFalse), `"idle_lossless"`) {
+		t.Fatalf("expected idle_lossless=false to be omitted from %s", rawFalse)
+	}
+
+	chTrue := ClientHello{Version: Version, Codecs: []string{"h264"}, IdleLossless: true}
+	rawTrue, err := chTrue.Marshal()
+	if err != nil {
+		t.Fatalf("ClientHello.Marshal(true) error = %v", err)
+	}
+	if !strings.Contains(string(rawTrue), `"idle_lossless":true`) {
+		t.Fatalf("wire JSON %s missing idle_lossless:true", rawTrue)
+	}
+	gotClient, err := UnmarshalClientHello(rawTrue)
+	if err != nil || !gotClient.IdleLossless {
+		t.Fatalf("UnmarshalClientHello() = (%+v, %v), want IdleLossless=true", gotClient, err)
+	}
+
+	shFalse := ServerHello{Version: Version, Codec: "h264"}
+	rawSHFalse, err := shFalse.Marshal()
+	if err != nil {
+		t.Fatalf("ServerHello.Marshal(false) error = %v", err)
+	}
+	if strings.Contains(string(rawSHFalse), `"idle_lossless"`) {
+		t.Fatalf("expected idle_lossless=false to be omitted from %s", rawSHFalse)
+	}
+
+	shTrue := ServerHello{Version: Version, Codec: "h264", IdleLossless: true}
+	rawSHTrue, err := shTrue.Marshal()
+	if err != nil {
+		t.Fatalf("ServerHello.Marshal(true) error = %v", err)
+	}
+	gotServer, err := UnmarshalServerHello(rawSHTrue)
+	if err != nil || !gotServer.IdleLossless {
+		t.Fatalf("UnmarshalServerHello() = (%+v, %v), want IdleLossless=true", gotServer, err)
 	}
 }

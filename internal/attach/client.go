@@ -315,7 +315,7 @@ func (c *Client) reconnectSession(ctx context.Context, req reconnectRequest) (re
 	if err != nil {
 		return reconnectedSession{}, err
 	}
-	dec, err := c.newDecoderForCodec(dialed.hello.Codec)
+	dec, err := c.newDecoderForHello(dialed.hello)
 	if err != nil {
 		_ = dialed.sw.Close()
 		return reconnectedSession{}, err
@@ -390,15 +390,22 @@ func (c *Client) quicUpgradeFuncFor(sw *transport.SwitchableSession, offer *prot
 }
 
 func (c *Client) newDecoder() (media.Decoder, error) {
-	return c.newDecoderForCodec(c.negotiatedCodec())
+	return c.newDecoderForHello(c.currentServerHello())
 }
 
-func (c *Client) newDecoderForCodec(negotiated string) (media.Decoder, error) {
-	codec := media.Codec(cmp.Or(negotiated, string(c.mutableSettings().codec)))
-	return media.NewDecoder(media.DecoderConfig{
+func (c *Client) newDecoderForHello(hello protocol.ServerHello) (media.Decoder, error) {
+	codec := media.Codec(cmp.Or(hello.Codec, string(c.mutableSettings().codec)))
+	dec, err := media.NewDecoder(media.DecoderConfig{
 		Codec:     codec,
 		FFmpegBin: c.cfg.FFmpegBin,
 	})
+	if err != nil {
+		return nil, err
+	}
+	if hello.IdleLossless && codec.IsInterFrame() {
+		return media.NewMixedDecoder(dec), nil
+	}
+	return dec, nil
 }
 
 func (c *Client) prepareInitialViewport() (WinSizeSource, term.WinSize) {
@@ -433,10 +440,10 @@ func (c *Client) resolveWinSizeSource() WinSizeSource {
 	return ttyWinSizeSource{fd: fd}
 }
 
-func (c *Client) negotiatedCodec() string {
+func (c *Client) currentServerHello() protocol.ServerHello {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.serverHello.Codec
+	return c.serverHello
 }
 
 func (c *Client) performHandshake(ctx context.Context, conn io.ReadWriteCloser, vp protocol.Viewport) (protocol.ServerHello, error) {
@@ -446,12 +453,14 @@ func (c *Client) performHandshake(ctx context.Context, conn io.ReadWriteCloser, 
 	defer stopCancel()
 
 	live := c.mutableSettings()
+	preferred := cmp.Or(live.codec, media.DefaultCodecForMode(c.isLocal()))
 	req := protocol.ClientHello{
-		Version:  protocol.Version,
-		Viewport: vp,
-		Codecs:   media.PreferredCodecs(cmp.Or(live.codec, media.DefaultCodecForMode(c.isLocal()))),
-		QUIC:     !c.isLocal() && !live.disableQUIC,
-		Quality:  live.quality,
+		Version:      protocol.Version,
+		Viewport:     vp,
+		Codecs:       media.PreferredCodecs(preferred),
+		QUIC:         !c.isLocal() && !live.disableQUIC,
+		Quality:      live.quality,
+		IdleLossless: preferred.IsInterFrame(),
 	}
 	hello, err := transport.ClientHandshake(ctx, conn, req)
 	if err != nil {

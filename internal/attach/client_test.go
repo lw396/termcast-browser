@@ -54,8 +54,8 @@ func TestAttachLocalModeNegotiatesRawWithoutSSHOrFFmpeg(t *testing.T) {
 	if err != nil {
 		t.Fatalf("local client.Connect() error = %v", err)
 	}
-	if hello.Version != protocol.Version || hello.Codec != string(media.CodecRaw) {
-		t.Fatalf("local ServerHello = %+v, want version=%d codec=raw", hello, protocol.Version)
+	if hello.Version != protocol.Version || hello.Codec != string(media.CodecRaw) || hello.IdleLossless {
+		t.Fatalf("local ServerHello = %+v, want version=%d codec=raw idle_lossless=false", hello, protocol.Version)
 	}
 
 	runDone := make(chan error, 1)

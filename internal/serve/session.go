@@ -30,6 +30,7 @@ type sessionStream struct {
 	bitrateCtrl      *media.BitrateController
 	status           *sessionStatusTracker
 	captureFormat    chrome.ScreencastFormat
+	idleLossless     bool
 	keyFrameRequests <-chan struct{}
 }
 
@@ -151,6 +152,7 @@ func (d *Daemon) prepareSessionStream(ctx context.Context, vs *ViewingSession, c
 		bitrateCtrl:      bitrateCtrl,
 		status:           status,
 		captureFormat:    captureFormatForCodec(codec),
+		idleLossless:     vs.ServerHello.IdleLossless,
 		keyFrameRequests: vs.KeyFrameRequests,
 	}, nil
 }
@@ -182,7 +184,8 @@ type sessionSources struct {
 
 func startSessionSources(ctx context.Context, stream sessionStream) (sessionSources, error) {
 	frames, err := stream.client.StartCaptureWithOptions(ctx, chrome.CaptureOptions{
-		Format: stream.captureFormat,
+		Format:       stream.captureFormat,
+		IdleLossless: stream.idleLossless,
 	})
 	if err != nil {
 		return sessionSources{}, fmt.Errorf("%w: %w", errBrowserDisconnected, err)

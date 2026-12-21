@@ -36,6 +36,8 @@ type fakeCDPServer struct {
 	startCh       chan struct{}
 	startParams   chan map[string]any
 	screenshotPNG []byte
+	extraPages    []map[string]any
+	onScreenshot  func(ctx context.Context, sessionID string) []byte
 }
 
 func newFakeCDPServer(t *testing.T, screenshotColor color.RGBA) *fakeCDPServer {
@@ -86,13 +88,20 @@ func (f *fakeCDPServer) respond(ctx context.Context, conn *websocket.Conn, req f
 	var result map[string]any
 	switch req.Method {
 	case "Target.getTargets":
-		result = map[string]any{
-			"targetInfos": []map[string]any{
-				{"targetId": "page-1", "type": "page", "url": "about:blank"},
-			},
+		infos := []map[string]any{
+			{"targetId": "page-1", "type": "page", "url": "about:blank"},
 		}
+		f.mu.Lock()
+		infos = append(infos, f.extraPages...)
+		f.mu.Unlock()
+		result = map[string]any{"targetInfos": infos}
 	case "Target.attachToTarget":
-		result = map[string]any{"sessionId": "session-1"}
+		tid, _ := req.Params["targetId"].(string)
+		sid := "session-1"
+		if tid != "" && tid != "page-1" {
+			sid = "session-" + tid
+		}
+		result = map[string]any{"sessionId": sid}
 	case "Page.startScreencast":
 		result = map[string]any{}
 		select {
@@ -109,8 +118,25 @@ func (f *fakeCDPServer) respond(ctx context.Context, conn *websocket.Conn, req f
 		}
 		result = map[string]any{}
 	case "Page.captureScreenshot":
+		f.mu.Lock()
+		hook := f.onScreenshot
+		fallbackPNG := f.screenshotPNG
+		f.mu.Unlock()
+		if hook != nil {
+			go func(id int64, sid string) {
+				pngBytes := hook(ctx, sid)
+				resp, _ := json.Marshal(fakeCDPMessage{
+					ID:     id,
+					Result: map[string]any{"data": base64.StdEncoding.EncodeToString(pngBytes)},
+				})
+				f.mu.Lock()
+				_ = conn.Write(ctx, websocket.MessageText, resp)
+				f.mu.Unlock()
+			}(req.ID, req.SessionID)
+			return
+		}
 		result = map[string]any{
-			"data": base64.StdEncoding.EncodeToString(f.screenshotPNG),
+			"data": base64.StdEncoding.EncodeToString(fallbackPNG),
 		}
 	default:
 		result = map[string]any{}

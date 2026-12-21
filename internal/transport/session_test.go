@@ -42,3 +42,60 @@ func TestSessionRawFramesOverwriteOldestWithoutInterFrameGating(t *testing.T) {
 		t.Fatalf("RecvVideo() = %+v, want raw packet", got)
 	}
 }
+
+func TestSessionPNGPacketPreservesInterFrameGOPGate(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	c1, c2 := net.Pipe()
+	sender := transport.NewStreamSession(c1)
+	receiver := transport.NewStreamSession(c2)
+	t.Cleanup(func() {
+		_ = sender.Close()
+		_ = receiver.Close()
+	})
+
+	// Overflow the H.264 send queue while the receiver is paused so sendGate enters awaitingKeyFrame.
+	if err := sender.SendVideo(ctx, transport.VideoPacket{Codec: "h264", Data: []byte("k0"), KeyFrame: true}); err != nil {
+		t.Fatalf("SendVideo(k0) error = %v", err)
+	}
+	for i := range 24 {
+		if err := sender.SendVideo(ctx, transport.VideoPacket{Codec: "h264", Data: []byte{byte(i)}, KeyFrame: false}); err != nil {
+			t.Fatalf("SendVideo(p%d) error = %v", i, err)
+		}
+	}
+
+	// Send a lossless PNG frame while H.264 GOP is broken, followed by a broken H.264 P-frame and a fresh H.264 keyframe.
+	if err := sender.SendVideo(ctx, transport.VideoPacket{Codec: "png", Data: []byte("png-settle"), KeyFrame: true}); err != nil {
+		t.Fatalf("SendVideo(png) error = %v", err)
+	}
+	if err := sender.SendVideo(ctx, transport.VideoPacket{Codec: "h264", Data: []byte("stale-p"), KeyFrame: false}); err != nil {
+		t.Fatalf("SendVideo(stale-p) error = %v", err)
+	}
+
+	// Drain until we see the PNG packet, then send a fresh H.264 keyframe and confirm stale-p never arrived.
+	sawPNG := false
+	for !sawPNG {
+		pkt, err := receiver.RecvVideo(ctx)
+		if err != nil {
+			t.Fatalf("RecvVideo() error = %v", err)
+		}
+		if pkt.Codec == "h264" && string(pkt.Data) == "stale-p" {
+			t.Fatal("broken H.264 P-frame leaked through after PNG packet")
+		}
+		if pkt.Codec == "png" && string(pkt.Data) == "png-settle" {
+			sawPNG = true
+		}
+	}
+
+	if err := sender.SendVideo(ctx, transport.VideoPacket{Codec: "h264", Data: []byte("k1"), KeyFrame: true}); err != nil {
+		t.Fatalf("SendVideo(k1) error = %v", err)
+	}
+	got, err := receiver.RecvVideo(ctx)
+	if err != nil {
+		t.Fatalf("RecvVideo(k1) error = %v", err)
+	}
+	if got.Codec != "h264" || !got.KeyFrame || string(got.Data) != "k1" {
+		t.Fatalf("after PNG expected fresh H.264 keyframe k1, got codec=%q key=%v data=%q", got.Codec, got.KeyFrame, string(got.Data))
+	}
+}

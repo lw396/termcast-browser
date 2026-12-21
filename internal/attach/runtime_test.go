@@ -1,8 +1,11 @@
 package attach_test
 
 import (
+	"bytes"
 	"context"
 	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -211,10 +214,10 @@ func startFakeAgentSpaceDaemon(t *testing.T, ctx context.Context, sockPath strin
 	if err != nil {
 		t.Fatalf("NewDaemon() error = %v", err)
 	}
-	dCtx, dCancel := context.WithCancel(ctx)
-	dDone := make(chan error, 1)
-	go func() { dDone <- daemon.Run(dCtx) }()
-	t.Cleanup(func() { dCancel(); <-dDone })
+	runCtx, runCancel := context.WithCancel(ctx)
+	runDone := make(chan error, 1)
+	go func() { runDone <- daemon.Run(runCtx) }()
+	t.Cleanup(func() { runCancel(); <-runDone })
 	<-daemon.Ready()
 }
 
@@ -572,9 +575,142 @@ func startFakeClipboardDaemon(t *testing.T, ctx context.Context, sockPath string
 	if err != nil {
 		t.Fatalf("NewDaemon() error = %v", err)
 	}
+	runCtx, runCancel := context.WithCancel(ctx)
+	runDone := make(chan error, 1)
+	go func() { runDone <- daemon.Run(runCtx) }()
+	t.Cleanup(func() { runCancel(); <-runDone })
+	<-daemon.Ready()
+}
+
+func TestAttachMixedCodecVideoAndPNGPreservesFrameForAgentResizeRedraw(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping subprocess build test in short mode")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+
+	exactColor := color.RGBA{R: 25, G: 220, B: 140, A: 255}
+	sendPNG := make(chan struct{}, 1)
+	gotIdleLossless := make(chan bool, 1)
+
+	env := newAttachTestEnv(t, ctx)
+	daemon, err := serve.NewDaemon(serve.DaemonConfig{
+		SocketPath: env.sockPath,
+		OnSession: func(sessCtx context.Context, vs *serve.ViewingSession) error {
+			gotIdleLossless <- vs.ClientHello.IdleLossless && vs.ServerHello.IdleLossless
+			state := protocol.WorkspaceState{
+				FocusedPageID: "agent-1",
+				Pages: []protocol.PageSummary{
+					{PageID: "agent-1", Space: "agent", Kind: protocol.WorkspaceAgent, Title: "Task", URL: "https://agent.test", Width: 1200, Height: 600},
+				},
+			}
+			if err := vs.Session.SendControl(sessCtx, protocol.ControlMessage{
+				Type: protocol.MessageTypeWorkspaceState, WorkspaceState: &state,
+			}); err != nil {
+				return err
+			}
+			if err := sendSingleBlueFrame(sessCtx, vs, image.Pt(1200, 600)); err != nil {
+				return err
+			}
+			select {
+			case <-sendPNG:
+			case <-sessCtx.Done():
+				return nil
+			}
+			pngBytes := encodeSolidRGBAAsPNG(t, image.Pt(1200, 600), exactColor)
+			if err := vs.Session.SendVideo(sessCtx, transport.VideoPacket{
+				Codec:     string(media.CodecPNG),
+				Data:      pngBytes,
+				Timestamp: 200 * time.Millisecond,
+				KeyFrame:  true,
+			}); err != nil {
+				return err
+			}
+			<-sessCtx.Done()
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewDaemon() error = %v", err)
+	}
 	dCtx, dCancel := context.WithCancel(ctx)
 	dDone := make(chan error, 1)
 	go func() { dDone <- daemon.Run(dCtx) }()
 	t.Cleanup(func() { dCancel(); <-dDone })
 	<-daemon.Ready()
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	rc := startRunningAttachClient(t, runCtx, env, term.WinSize{Cols: 60, Rows: 20, WidthPx: 600, HeightPx: 400})
+
+	select {
+	case ok := <-gotIdleLossless:
+		if !ok {
+			t.Fatal("remote lossy session did not negotiate IdleLossless=true")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for handshake")
+	}
+
+	waitForLetterboxedBlueFrame(t, rc.out, image.Pt(600, 360))
+
+	// Send lossless PNG refinement in the same Viewing Session and verify exact canvas color.
+	sendPNG <- struct{}{}
+	waitForFramedExactColor(t, rc.out, image.Pt(600, 360), exactColor, true)
+
+	// Resize without any new server frame: Viewer must redraw cached lossless PNG with Agent Space aspect-fit.
+	rc.winSrc.push(term.WinSize{Cols: 100, Rows: 17, WidthPx: 1000, HeightPx: 340})
+	waitForFramedExactColor(t, rc.out, image.Pt(1000, 300), exactColor, false)
+
+	runCancel()
+	if err := <-rc.runDone; err != nil {
+		t.Fatalf("client.Run() shutdown error = %v", err)
+	}
+}
+
+func encodeSolidRGBAAsPNG(t *testing.T, size image.Point, c color.RGBA) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, size.X, size.Y))
+	for y := range size.Y {
+		for x := range size.X {
+			img.SetRGBA(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("png.Encode() error = %v", err)
+	}
+	return buf.Bytes()
+}
+
+func waitForFramedExactColor(t *testing.T, out *syncBuffer, want image.Point, c color.RGBA, letterbox bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, f := range decodeAllKittyFrames(out.String()) {
+			if f.width != want.X || f.height != want.Y || len(f.rgba) != want.X*want.Y*4 {
+				continue
+			}
+			midIdx := ((f.height/2)*f.width + f.width/2) * 4
+			midMatch := f.rgba[midIdx] == c.R && f.rgba[midIdx+1] == c.G && f.rgba[midIdx+2] == c.B
+			if !midMatch {
+				continue
+			}
+			if letterbox {
+				topIdx := (10*f.width + f.width/2) * 4
+				botIdx := ((f.height-10)*f.width + f.width/2) * 4
+				if f.rgba[topIdx] < 15 && f.rgba[botIdx] < 15 {
+					return
+				}
+			} else {
+				leftIdx := ((f.height/2)*f.width + 20) * 4
+				rightIdx := ((f.height/2)*f.width + (f.width - 20)) * 4
+				if f.rgba[leftIdx] < 15 && f.rgba[rightIdx] < 15 {
+					return
+				}
+			}
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %dx%d exact color %v (letterbox=%v)", want.X, want.Y, c, letterbox)
 }

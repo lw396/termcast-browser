@@ -27,6 +27,7 @@ type Codec string
 
 const (
 	CodecRaw     Codec = "raw"
+	CodecPNG     Codec = "png"
 	CodecH264    Codec = "h264"
 	CodecVP8     Codec = "vp8"
 	DefaultCodec Codec = CodecH264
@@ -66,7 +67,8 @@ var ffmpegCodecs = map[Codec]codecSpec{
 }
 
 func (c Codec) IsInterFrame() bool {
-	return c != "" && c != CodecRaw
+	_, ok := ffmpegCodecs[c]
+	return ok
 }
 
 func DefaultCodecForMode(local bool) Codec {
