@@ -141,7 +141,7 @@ func (c *Client) syncAgentPages(agentPages []protocol.PageSummary) {
 	}
 	if res.refocusID != "" {
 		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), cdpAckTimeout)
+			ctx, cancel := context.WithTimeout(c.clientCtx, cdpOpTimeout)
 			defer cancel()
 			_ = c.SelectPage(ctx, res.refocusID)
 		}()

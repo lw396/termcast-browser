@@ -1,13 +1,19 @@
 package ssh
 
 import (
+	"bufio"
 	"bytes"
 	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/netip"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -73,14 +79,17 @@ func (p *Pipe) StopLiveStderr() {
 	p.stderr.stopLive()
 }
 
+func baseSSHArgs(host string) []string {
+	return []string{"-T", "-e", "none", "--", host}
+}
+
 func BuildArgs(cfg ConnectConfig) ([]string, error) {
 	if strings.TrimSpace(cfg.Host) == "" {
 		return nil, errors.New("ssh: host is required")
 	}
 
 	remoteBin := cmp.Or(cfg.RemoteBin, DefaultRemoteBin)
-	args := make([]string, 0, 9)
-	args = append(args, "-T", "-e", "none", "--", cfg.Host, quoteRemoteArg(remoteBin), "connect")
+	args := append(baseSSHArgs(cfg.Host), quoteRemoteArg(remoteBin), "connect")
 	if cfg.SocketPath != "" {
 		args = append(args, "--socket", quoteRemoteArg(cfg.SocketPath))
 	}
@@ -88,6 +97,106 @@ func BuildArgs(cfg ConnectConfig) ([]string, error) {
 		args = append(args, "--no-auto-install")
 	}
 	return args, nil
+}
+
+func ResolveHostAddrs(ctx context.Context, sshHost string, port int) []string {
+	hostname := ExtractHostname(sshHost)
+	if hostname == "" || port <= 0 {
+		return nil
+	}
+	portStr := strconv.Itoa(port)
+
+	if ip, err := netip.ParseAddr(hostname); err == nil {
+		return []string{net.JoinHostPort(ip.Unmap().String(), portStr)}
+	}
+
+	if configured := lookupConfigHostName(hostname); configured != "" {
+		hostname = configured
+		if ip, err := netip.ParseAddr(hostname); err == nil {
+			return []string{net.JoinHostPort(ip.Unmap().String(), portStr)}
+		}
+	}
+
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", hostname)
+	if err != nil || len(ips) == 0 {
+		return nil
+	}
+	addrs := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		addrs = append(addrs, net.JoinHostPort(ip.Unmap().String(), portStr))
+	}
+	return addrs
+}
+
+func ExtractHostname(target string) string {
+	host := strings.TrimSpace(target)
+	if host == "" {
+		return ""
+	}
+	if len(host) >= 6 && strings.EqualFold(host[:6], "ssh://") {
+		host = host[6:]
+	}
+	host = strings.TrimRight(host, "/")
+	if _, after, ok := strings.Cut(host, "@"); ok {
+		host = after
+	}
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		return strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		return h
+	}
+	return host
+}
+
+func lookupConfigHostName(alias string) string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	f, err := os.Open(filepath.Join(home, ".ssh", "config"))
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+
+	matched := false
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		key := strings.ToLower(fields[0])
+		if key == "host" {
+			matched = matchHostPatterns(alias, fields[1:])
+			continue
+		}
+		if matched && key == "hostname" {
+			return fields[1]
+		}
+	}
+	return ""
+}
+
+func matchHostPatterns(alias string, patterns []string) bool {
+	matched := false
+	for _, pat := range patterns {
+		if negated, ok := strings.CutPrefix(pat, "!"); ok {
+			if ok, _ := filepath.Match(negated, alias); ok {
+				return false
+			}
+			continue
+		}
+		if ok, _ := filepath.Match(pat, alias); ok {
+			matched = true
+		}
+	}
+	return matched
 }
 
 func Connect(ctx context.Context, cfg ConnectConfig) (*Pipe, error) {

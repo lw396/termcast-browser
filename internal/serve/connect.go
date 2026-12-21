@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lw396/termcast-browser/internal/paths"
 	"github.com/lw396/termcast-browser/internal/protocol"
 	"github.com/lw396/termcast-browser/internal/transport"
 )
@@ -24,6 +25,7 @@ const (
 type ConnectConfig struct {
 	SocketPath      string
 	AutoStart       bool
+	NoAutoInstall   bool
 	DaemonBin       string
 	DaemonArgs      []string
 	StartTimeout    time.Duration
@@ -32,6 +34,10 @@ type ConnectConfig struct {
 	Stdout          io.Writer
 	OnDownEOF       func()
 	BeforeAutostart func(ctx context.Context) error
+}
+
+type writeCloser interface {
+	CloseWrite() error
 }
 
 func RunConnect(ctx context.Context, cfg ConnectConfig) error {
@@ -45,7 +51,7 @@ func RunConnect(ctx context.Context, cfg ConnectConfig) error {
 }
 
 func DialOrStartDaemon(ctx context.Context, cfg ConnectConfig) (net.Conn, error) {
-	cfg.SocketPath = cmp.Or(cfg.SocketPath, DefaultSocketPath())
+	cfg.SocketPath = cmp.Or(cfg.SocketPath, paths.SocketPath())
 	cfg.StartTimeout = cmp.Or(cfg.StartTimeout, defaultStartTimeout)
 
 	conn, err := DialSocket(ctx, cfg.SocketPath)
@@ -120,7 +126,7 @@ func bridgeStdio(ctx context.Context, conn net.Conn, cfg ConnectConfig) error {
 	go func() {
 		err := copyUpstream(conn, cfg.Stdin, sshConn)
 		if err == nil {
-			if wc, ok := conn.(interface{ CloseWrite() error }); ok {
+			if wc, ok := conn.(writeCloser); ok {
 				_ = wc.CloseWrite()
 			}
 		}
@@ -184,7 +190,7 @@ func awaitBridgeCompletion(ctx context.Context, st bridgeState) error {
 			_ = downErr
 			return normalizeBridgeErr(ctx, err)
 		}
-		if _, ok := st.conn.(interface{ CloseWrite() error }); !ok {
+		if _, ok := st.conn.(writeCloser); !ok {
 			_ = st.conn.Close()
 		}
 		select {

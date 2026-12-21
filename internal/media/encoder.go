@@ -26,8 +26,6 @@ const (
 	maxStderrCaptureSize = 4096
 )
 
-var errEncoderClosed = errors.New("media: encoder closed")
-
 type EncoderConfig struct {
 	Codec       Codec
 	Width       int
@@ -132,7 +130,7 @@ func NewFFmpegEncoder(cfg EncoderConfig) (*FFmpegEncoder, error) {
 		return nil, err
 	}
 
-	videoEnc := softwareEncoderForCodec(cfg.Codec)
+	videoEnc := spec.softwareEncoder
 	var vaapiDev string
 	usingHW := false
 	if hwMode == HWAccelAuto && cfg.Codec == CodecH264 {
@@ -210,16 +208,31 @@ func (e *FFmpegEncoder) Encode(frame *Frame) (*EncodedPacket, error) {
 
 func (e *FFmpegEncoder) encodeRawFrameLocked(rawRGBA []byte, width, height int) (codedFrame, error) {
 	coded, err := e.writeAndReadFrameLocked(rawRGBA)
-	if err == nil || !e.usingHW {
-		return coded, err
+	if err == nil {
+		return coded, nil
 	}
-	// Runtime hardware encoder failure: silently fall back to software without breaking the stream.
+	e.resetProcLocked()
+	if !e.usingHW {
+		return codedFrame{}, err
+	}
 	e.switchToSoftwareLocked()
 	if startErr := e.startLocked(width, height); startErr != nil {
 		return codedFrame{}, startErr
 	}
 	e.forceKeyFrame = false
-	return e.writeAndReadFrameLocked(rawRGBA)
+	coded, err = e.writeAndReadFrameLocked(rawRGBA)
+	if err != nil {
+		e.resetProcLocked()
+	}
+	return coded, err
+}
+
+func (e *FFmpegEncoder) resetProcLocked() {
+	if e.proc != nil {
+		e.proc.stop()
+		e.proc = nil
+	}
+	e.streamHeader = nil
 }
 
 func (e *FFmpegEncoder) writeAndReadFrameLocked(rawRGBA []byte) (codedFrame, error) {
@@ -244,7 +257,7 @@ func (e *FFmpegEncoder) startWithFallbackLocked(width, height int) error {
 
 func (e *FFmpegEncoder) switchToSoftwareLocked() {
 	e.usingHW = false
-	e.videoEncoder = softwareEncoderForCodec(e.cfg.Codec)
+	e.videoEncoder = e.spec.softwareEncoder
 	e.vaapiDevice = ""
 }
 
@@ -309,13 +322,7 @@ func (e *FFmpegEncoder) startLocked(width, height int) error {
 func (e *FFmpegEncoder) readEncodedFrameLocked() (codedFrame, error) {
 	needHeader := len(e.streamHeader) == 0
 
-	var coded codedFrame
-	var err error
-	if e.spec.container == "flv" {
-		coded, err = readFLVPacket(e.proc.stdout, needHeader)
-	} else {
-		coded, err = readIVFPacket(e.proc.stdout, needHeader)
-	}
+	coded, err := e.spec.readPacket(e.proc.stdout, needHeader)
 	if err != nil {
 		return codedFrame{}, err
 	}
@@ -335,7 +342,6 @@ func (e *FFmpegEncoder) readEncodedFrameLocked() (codedFrame, error) {
 
 func (e *FFmpegEncoder) buildEncoderArgs(width, height int) []string {
 	return buildVideoEncoderArgs(videoArgsSpec{
-		codec:       e.cfg.Codec,
 		encoder:     e.videoEncoder,
 		vaapiDevice: e.vaapiDevice,
 		width:       width,
@@ -347,7 +353,11 @@ func (e *FFmpegEncoder) buildEncoderArgs(width, height int) []string {
 }
 
 func startFFmpegProc(role, bin string, args []string) (*ffmpegProc, error) {
-	cmd := exec.Command(bin, args...)
+	return startFFmpegProcCtx(context.Background(), role, bin, args)
+}
+
+func startFFmpegProcCtx(ctx context.Context, role, bin string, args []string) (*ffmpegProc, error) {
+	cmd := exec.CommandContext(ctx, bin, args...)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, fmt.Errorf("media: ffmpeg stdin pipe: %w", err)

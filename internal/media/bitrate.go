@@ -100,24 +100,17 @@ func (c *BitrateController) TargetKbps() int {
 
 func (c *BitrateController) Observe(obs SendObservation) (int, bool) {
 	now := c.cfg.Now()
-	if target, changed := c.applyViewportChange(obs, now); changed {
-		c.updateStreaks(obs)
+	target, vpChanged := c.applyViewportChange(obs, now)
+	congested, healthy := c.updateStreaks(obs)
+	if vpChanged {
 		return target, true
 	}
-
-	congested, healthy := c.classifyObservation(obs)
 	if congested {
-		c.congestedStreak++
-		c.healthyStreak = 0
 		return c.tryStepDown(now)
 	}
 	if healthy {
-		c.healthyStreak++
-		c.congestedStreak = 0
 		return c.tryStepUp(now)
 	}
-	c.congestedStreak = 0
-	c.healthyStreak = 0
 	return c.currentKbps, false
 }
 
@@ -141,20 +134,21 @@ func (c *BitrateController) applyViewportChange(obs SendObservation, now time.Ti
 	return c.currentKbps, true
 }
 
-func (c *BitrateController) updateStreaks(obs SendObservation) {
-	congested, healthy := c.classifyObservation(obs)
+func (c *BitrateController) updateStreaks(obs SendObservation) (congested, healthy bool) {
+	congested, healthy = c.classifyObservation(obs)
 	if congested {
 		c.congestedStreak++
 		c.healthyStreak = 0
-		return
+		return true, false
 	}
 	if healthy {
 		c.healthyStreak++
 		c.congestedStreak = 0
-		return
+		return false, true
 	}
 	c.congestedStreak = 0
 	c.healthyStreak = 0
+	return false, false
 }
 
 func (c *BitrateController) classifyObservation(obs SendObservation) (congested, healthy bool) {

@@ -32,10 +32,6 @@ func String() string {
 	return Current().String()
 }
 
-func (i Info) IsDev() bool {
-	return normalize(i).Version == DefaultVersion
-}
-
 func (i Info) String() string {
 	info := normalize(i)
 	if info.Commit != "" && info.Date != "" {

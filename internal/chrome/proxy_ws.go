@@ -104,9 +104,48 @@ func (p *Proxy) proxyWebSocket(w http.ResponseWriter, r *http.Request, target ws
 	sess.run(r.Context())
 }
 
+func (p *Proxy) registerWSSession(cancel context.CancelFunc) func() {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		cancel()
+		return func() {}
+	}
+	p.nextWSID++
+	id := p.nextWSID
+	p.wsCancels[id] = cancel
+	p.mu.Unlock()
+	return func() {
+		p.mu.Lock()
+		delete(p.wsCancels, id)
+		p.mu.Unlock()
+	}
+}
+
+func (p *Proxy) drainWSCancelsLocked() []context.CancelFunc {
+	if len(p.wsCancels) == 0 {
+		return nil
+	}
+	cancels := make([]context.CancelFunc, 0, len(p.wsCancels))
+	for _, cancel := range p.wsCancels {
+		cancels = append(cancels, cancel)
+	}
+	clear(p.wsCancels)
+	return cancels
+}
+
+func takeoverErrorMessage(space, method string) string {
+	return fmt.Sprintf(
+		"Human takeover in progress for Agent Space %q: write method %s is paused until the user resumes agent control",
+		space, method,
+	)
+}
+
 func (s *wsProxySession) run(ctx context.Context) {
 	sessCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	unreg := s.proxy.registerWSSession(cancel)
+	defer unreg()
 
 	var wg sync.WaitGroup
 	wg.Go(func() {
@@ -321,27 +360,31 @@ func (s *wsProxySession) sendInternalCommand(ctx context.Context, req cdpRequest
 	return s.writeUpstream(ctx, payload)
 }
 
+type cdpProxyReply struct {
+	ID        int64          `json:"id"`
+	SessionID string         `json:"sessionId,omitempty"`
+	Result    map[string]any `json:"result,omitzero"`
+	Error     *cdpError      `json:"error,omitzero"`
+}
+
 func (s *wsProxySession) replyEmptySuccess(ctx context.Context, msg cdpMessage) error {
-	resp := map[string]any{"id": msg.ID, "result": map[string]any{}}
-	if msg.SessionID != "" {
-		resp["sessionId"] = msg.SessionID
-	}
-	data, err := json.Marshal(resp)
-	if err != nil {
-		return err
-	}
-	return s.writeClient(ctx, data)
+	return s.writeProxyReply(ctx, cdpProxyReply{
+		ID:        msg.ID,
+		SessionID: msg.SessionID,
+		Result:    map[string]any{},
+	})
 }
 
 func (s *wsProxySession) replyCDPError(ctx context.Context, msg cdpMessage, message string) error {
-	resp := map[string]any{
-		"id":    msg.ID,
-		"error": cdpError{Code: cdpServerErrorCode, Message: message},
-	}
-	if msg.SessionID != "" {
-		resp["sessionId"] = msg.SessionID
-	}
-	data, err := json.Marshal(resp)
+	return s.writeProxyReply(ctx, cdpProxyReply{
+		ID:        msg.ID,
+		SessionID: msg.SessionID,
+		Error:     &cdpError{Code: cdpServerErrorCode, Message: message},
+	})
+}
+
+func (s *wsProxySession) writeProxyReply(ctx context.Context, reply cdpProxyReply) error {
+	data, err := json.Marshal(reply)
 	if err != nil {
 		return err
 	}

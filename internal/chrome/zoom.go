@@ -111,10 +111,15 @@ func (c *Client) recordZoom(base, eff protocol.ResizeEvent, zoom float64) {
 		c.lastViewport = base
 	}
 	c.zoomFactor = zoom
-	if page, ok := c.pages[c.focusedPageID]; ok && page.kind == protocol.WorkspaceUser {
-		page.width = eff.Width
-		page.height = eff.Height
+	for _, page := range c.pages {
+		if page.kind != protocol.WorkspaceUser {
+			continue
+		}
 		page.zoom = zoom
+		if page.pageID == c.focusedPageID {
+			page.width = eff.Width
+			page.height = eff.Height
+		}
 	}
 	c.mu.Unlock()
 	c.notifyViewport()

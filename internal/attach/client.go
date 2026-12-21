@@ -70,68 +70,76 @@ type Config struct {
 }
 
 type Client struct {
-	cfg    Config
-	sshCfg ssh.ConnectConfig
+	cfg Config
 
-	mu          sync.Mutex
-	conn        io.ReadWriteCloser
-	switchable  *transport.SwitchableSession
-	session     transport.Session
-	serverHello protocol.ServerHello
+	mu                 sync.Mutex
+	liveStderrDisabled bool
+	switchable         *transport.SwitchableSession
+	serverHello        protocol.ServerHello
 }
 
 func NewClient(cfg Config) *Client {
-	return &Client{
-		cfg: cfg,
-		sshCfg: ssh.ConnectConfig{
-			Host:          cfg.Host,
-			SSHBin:        cfg.SSHBin,
-			RemoteBin:     cfg.RemoteBin,
-			SocketPath:    cfg.SocketPath,
-			NoAutoInstall: cfg.NoAutoInstall,
-			LiveStderr:    cfg.LiveStderr,
-		},
-	}
+	return &Client{cfg: cfg}
 }
 
 func (c *Client) isLocal() bool {
 	return c.cfg.Host == ""
 }
 
+type dialedSession struct {
+	sw    *transport.SwitchableSession
+	hello protocol.ServerHello
+}
+
 func (c *Client) Connect(ctx context.Context) (protocol.ServerHello, error) {
-	if c.cfg.Codec != "" && !media.IsSupportedCodec(c.cfg.Codec) {
-		return protocol.ServerHello{}, fmt.Errorf("attach: unsupported codec %q", c.cfg.Codec)
+	c.mu.Lock()
+	vp := c.cfg.Viewport
+	c.mu.Unlock()
+
+	dialed, err := c.dialSession(ctx, vp)
+	if err != nil {
+		return protocol.ServerHello{}, err
+	}
+	c.setActiveSession(dialed.sw, dialed.hello)
+	return dialed.hello, nil
+}
+
+func (c *Client) dialSession(ctx context.Context, vp protocol.Viewport) (dialedSession, error) {
+	if err := media.ValidateCodec(c.cfg.Codec); err != nil {
+		return dialedSession{}, fmt.Errorf("attach: %w", err)
 	}
 	conn, err := c.dial(ctx)
 	if err != nil {
-		return protocol.ServerHello{}, err
+		return dialedSession{}, err
 	}
 
-	hello, err := c.performHandshake(ctx, conn)
+	hello, err := c.performHandshake(ctx, conn, vp)
 	if err != nil {
-		return protocol.ServerHello{}, err
+		return dialedSession{}, err
 	}
 	if stopper, ok := conn.(liveStderrStopper); ok {
 		stopper.StopLiveStderr()
 	}
+	return dialedSession{
+		sw:    transport.NewSwitchableSession(transport.NewStreamSession(conn)),
+		hello: hello,
+	}, nil
+}
 
-	sw := transport.NewSwitchableSession(transport.NewStreamSession(conn))
-
+func (c *Client) setActiveSession(sw *transport.SwitchableSession, hello protocol.ServerHello) {
 	c.mu.Lock()
-	c.conn = conn
+	prev := c.switchable
 	c.switchable = sw
-	c.session = sw
 	c.serverHello = hello
 	c.mu.Unlock()
-	return hello, nil
+	if prev != nil && prev != sw {
+		_ = prev.Close()
+	}
 }
 
 func (c *Client) dial(ctx context.Context) (io.ReadWriteCloser, error) {
 	if !c.isLocal() {
-		c.mu.Lock()
-		sshCfg := c.sshCfg
-		c.mu.Unlock()
-		return ssh.Connect(ctx, sshCfg)
+		return ssh.Connect(ctx, c.sshConnectConfig())
 	}
 	if c.cfg.DialLocal != nil {
 		return c.cfg.DialLocal(ctx)
@@ -143,10 +151,32 @@ func (c *Client) dial(ctx context.Context) (io.ReadWriteCloser, error) {
 	return nil, errors.New("attach: local mode requires DialLocal or SocketPath")
 }
 
+func (c *Client) sshConnectConfig() ssh.ConnectConfig {
+	c.mu.Lock()
+	liveStderr := c.cfg.LiveStderr
+	if c.liveStderrDisabled {
+		liveStderr = nil
+	}
+	c.mu.Unlock()
+
+	return ssh.ConnectConfig{
+		Host:          c.cfg.Host,
+		SSHBin:        c.cfg.SSHBin,
+		RemoteBin:     c.cfg.RemoteBin,
+		SocketPath:    c.cfg.SocketPath,
+		NoAutoInstall: c.cfg.NoAutoInstall,
+		LiveStderr:    liveStderr,
+	}
+}
+
 func (c *Client) Session() transport.Session {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.session
+	sw := c.switchable
+	c.mu.Unlock()
+	if sw == nil {
+		return nil
+	}
+	return sw
 }
 
 func (c *Client) Run(ctx context.Context) error {
@@ -228,15 +258,20 @@ func (c *Client) buildViewerRuntime(uiCtx context.Context, setup runtimeSetup) *
 		resizeCh, _ = setup.winSrc.Watch(uiCtx)
 	}
 
+	c.mu.Lock()
+	vp := c.cfg.Viewport
+	c.mu.Unlock()
+
 	physW, physH := setup.initialWS.CanvasPhysicalSize(term.TopBarRows)
 	if physW <= 0 || physH <= 0 {
-		physW, physH = c.cfg.Viewport.Width, c.cfg.Viewport.Height
+		physW, physH = vp.Width, vp.Height
 	}
 	rt := &viewerRuntime{
 		sess:            c.Session(),
 		dec:             setup.dec,
 		renderer:        setup.renderer,
 		topBar:          topBar,
+		toast:           newToastController(topBar),
 		parser:          parser,
 		inputChunks:     inputChunks,
 		resizeCh:        resizeCh,
@@ -244,9 +279,10 @@ func (c *Client) buildViewerRuntime(uiCtx context.Context, setup runtimeSetup) *
 		dprOverride:     c.cfg.DPR,
 		canvasW:         physW,
 		canvasH:         physH,
-		viewport:        c.cfg.Viewport,
+		viewport:        vp,
 		quicUpgrade:     c.quicUpgradeFunc(),
 		reconnect:       c.reconnectSession,
+		acceptSession:   c.setActiveSession,
 		reconnectPolicy: c.cfg.Reconnect,
 	}
 	rt.syncInputTransform()
@@ -255,30 +291,25 @@ func (c *Client) buildViewerRuntime(uiCtx context.Context, setup runtimeSetup) *
 
 func (c *Client) disableLiveStderr() {
 	c.mu.Lock()
-	c.sshCfg.LiveStderr = nil
+	c.liveStderrDisabled = true
 	c.mu.Unlock()
 }
 
 func (c *Client) reconnectSession(ctx context.Context, vp protocol.Viewport) (reconnectedSession, error) {
-	_ = c.Close()
-	c.mu.Lock()
-	if vp.Width > 0 && vp.Height > 0 {
-		c.cfg.Viewport = vp
-	}
-	c.mu.Unlock()
-
-	if _, err := c.Connect(ctx); err != nil {
+	dialed, err := c.dialSession(ctx, vp)
+	if err != nil {
 		return reconnectedSession{}, err
 	}
-	dec, err := c.newDecoder()
+	dec, err := c.newDecoderForCodec(dialed.hello.Codec)
 	if err != nil {
-		_ = c.Close()
+		_ = dialed.sw.Close()
 		return reconnectedSession{}, err
 	}
 	return reconnectedSession{
-		sess:        c.Session(),
+		sw:          dialed.sw,
+		hello:       dialed.hello,
 		dec:         dec,
-		quicUpgrade: c.quicUpgradeFunc(),
+		quicUpgrade: c.quicUpgradeFuncFor(dialed.sw, dialed.hello.QUIC),
 	}, nil
 }
 
@@ -306,31 +337,26 @@ func (c *Client) initRenderer(ctx context.Context, out io.Writer) (*term.Rendere
 
 func (c *Client) Close() error {
 	c.mu.Lock()
-	sess := c.session
-	conn := c.conn
+	sw := c.switchable
 	c.switchable = nil
-	c.session = nil
-	c.conn = nil
 	c.mu.Unlock()
 
-	if sess != nil {
-		return sess.Close()
-	}
-	if conn != nil {
-		return conn.Close()
+	if sw != nil {
+		return sw.Close()
 	}
 	return nil
 }
 
 func (c *Client) quicUpgradeFunc() func(context.Context) {
-	if c.isLocal() || c.cfg.DisableQUIC {
-		return nil
-	}
 	c.mu.Lock()
 	sw := c.switchable
 	offer := c.serverHello.QUIC
 	c.mu.Unlock()
-	if sw == nil || offer == nil {
+	return c.quicUpgradeFuncFor(sw, offer)
+}
+
+func (c *Client) quicUpgradeFuncFor(sw *transport.SwitchableSession, offer *protocol.QUICBootstrap) func(context.Context) {
+	if c.isLocal() || c.cfg.DisableQUIC || sw == nil || offer == nil {
 		return nil
 	}
 	params := quicUpgradeParams{
@@ -345,7 +371,11 @@ func (c *Client) quicUpgradeFunc() func(context.Context) {
 }
 
 func (c *Client) newDecoder() (media.Decoder, error) {
-	codec := media.Codec(cmp.Or(c.negotiatedCodec(), string(c.cfg.Codec)))
+	return c.newDecoderForCodec(c.negotiatedCodec())
+}
+
+func (c *Client) newDecoderForCodec(negotiated string) (media.Decoder, error) {
+	codec := media.Codec(cmp.Or(negotiated, string(c.cfg.Codec)))
 	return media.NewDecoder(media.DecoderConfig{
 		Codec:     codec,
 		FFmpegBin: c.cfg.FFmpegBin,
@@ -361,9 +391,11 @@ func (c *Client) prepareInitialViewport() (WinSizeSource, term.WinSize) {
 	if err != nil {
 		return winSrc, term.WinSize{}
 	}
+	c.mu.Lock()
 	if c.cfg.Viewport.Width <= 0 || c.cfg.Viewport.Height <= 0 {
 		c.cfg.Viewport = ws.CanvasViewportWithDPR(term.TopBarRows, c.cfg.DPR)
 	}
+	c.mu.Unlock()
 	return winSrc, ws
 }
 
@@ -389,24 +421,15 @@ func (c *Client) negotiatedCodec() string {
 }
 
 func (c *Client) preferredCodecs() []string {
-	if c.cfg.Codec != "" {
-		return media.PreferredCodecs(c.cfg.Codec)
-	}
-	if c.isLocal() {
-		return media.PreferredCodecs(media.CodecRaw)
-	}
-	return media.PreferredCodecs(media.DefaultCodec)
+	primary := cmp.Or(c.cfg.Codec, media.DefaultCodecForMode(c.isLocal()))
+	return media.PreferredCodecs(primary)
 }
 
-func (c *Client) performHandshake(ctx context.Context, conn io.ReadWriteCloser) (protocol.ServerHello, error) {
+func (c *Client) performHandshake(ctx context.Context, conn io.ReadWriteCloser, vp protocol.Viewport) (protocol.ServerHello, error) {
 	stopCancel := context.AfterFunc(ctx, func() {
 		_ = conn.Close()
 	})
 	defer stopCancel()
-
-	c.mu.Lock()
-	vp := c.cfg.Viewport
-	c.mu.Unlock()
 
 	req := protocol.ClientHello{
 		Version:  protocol.Version,

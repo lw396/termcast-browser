@@ -97,6 +97,59 @@ func (p *InputParser) SetCanvasTransform(tr CanvasTransform) {
 	p.mu.Unlock()
 }
 
+func (p *InputParser) Reset() {
+	p.mu.Lock()
+	p.buf = nil
+	p.inPaste = false
+	p.pasteBuf.Reset()
+	p.mu.Unlock()
+}
+
+func CoalesceInputEvents(events []InputEvent) []InputEvent {
+	if len(events) <= 1 {
+		return events
+	}
+	out := make([]InputEvent, 0, len(events))
+	for _, ev := range events {
+		if len(out) > 0 && mergeMouseInputEvent(&out[len(out)-1], ev) {
+			continue
+		}
+		out = append(out, ev)
+	}
+	return out
+}
+
+func mergeMouseInputEvent(prev *InputEvent, next InputEvent) bool {
+	if prev.Kind != InputEventControl || next.Kind != InputEventControl {
+		return false
+	}
+	if prev.Control == nil || next.Control == nil || prev.Control.Type != protocol.MessageTypeMouse || next.Control.Type != protocol.MessageTypeMouse {
+		return false
+	}
+	pm, nm := prev.Control.Mouse, next.Control.Mouse
+	if pm == nil || nm == nil || pm.Action != nm.Action || pm.Modifiers != nm.Modifiers {
+		return false
+	}
+	switch pm.Action {
+	case protocol.MouseMove:
+		if pm.Button != nm.Button {
+			return false
+		}
+		cloned := *nm
+		prev.Control = &protocol.ControlMessage{Type: protocol.MessageTypeMouse, Mouse: &cloned}
+		return true
+	case protocol.MouseWheel:
+		merged := *pm
+		merged.X, merged.Y = nm.X, nm.Y
+		merged.DeltaX += nm.DeltaX
+		merged.DeltaY += nm.DeltaY
+		prev.Control = &protocol.ControlMessage{Type: protocol.MessageTypeMouse, Mouse: &merged}
+		return true
+	default:
+		return false
+	}
+}
+
 func (p *InputParser) FeedEvents(data []byte) ([]InputEvent, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()

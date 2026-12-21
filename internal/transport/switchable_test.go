@@ -2,6 +2,7 @@ package transport
 
 import (
 	"context"
+	"io"
 	"net"
 	"sync"
 	"testing"
@@ -82,14 +83,60 @@ func TestSwitchableSessionProxiesInitialAndUpgradesAtomically(t *testing.T) {
 	}
 }
 
+type deterministicCloseSession struct {
+	recvErrCh chan error
+	closedCh  chan struct{}
+	stats     VideoSendStats
+}
+
+func newDeterministicCloseSession(stats VideoSendStats) *deterministicCloseSession {
+	return &deterministicCloseSession{
+		recvErrCh: make(chan error, 1),
+		closedCh:  make(chan struct{}),
+		stats:     stats,
+	}
+}
+
+func (s *deterministicCloseSession) SendVideo(context.Context, VideoPacket) error { return nil }
+func (s *deterministicCloseSession) RecvVideo(ctx context.Context) (VideoPacket, error) {
+	select {
+	case <-ctx.Done():
+		return VideoPacket{}, ctx.Err()
+	case <-s.closedCh:
+		return VideoPacket{}, ErrSessionClosed
+	}
+}
+func (s *deterministicCloseSession) SendControl(context.Context, protocol.ControlMessage) error {
+	return nil
+}
+func (s *deterministicCloseSession) RecvControl(ctx context.Context) (protocol.ControlMessage, error) {
+	select {
+	case err := <-s.recvErrCh:
+		return protocol.ControlMessage{}, err
+	case <-ctx.Done():
+		return protocol.ControlMessage{}, ctx.Err()
+	case <-s.closedCh:
+		return protocol.ControlMessage{}, ErrSessionClosed
+	}
+}
+func (s *deterministicCloseSession) Close() error {
+	select {
+	case <-s.closedCh:
+	default:
+		close(s.closedCh)
+	}
+	return nil
+}
+func (s *deterministicCloseSession) VideoSendStats() VideoSendStats { return s.stats }
+
 func TestSwitchableSessionBeginUpgradeSurvivesEarlyOldClose(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
-	s1A, s1B := newPipeSessionPair(t)
+	s1 := newDeterministicCloseSession(VideoSendStats{})
 	s2A, s2B := newPipeSessionPair(t)
 
-	sw := NewSwitchableSession(s1A)
+	sw := NewSwitchableSession(s1)
 	defer sw.Close()
 
 	pending, err := sw.BeginUpgrade()
@@ -97,9 +144,8 @@ func TestSwitchableSessionBeginUpgradeSurvivesEarlyOldClose(t *testing.T) {
 		t.Fatalf("BeginUpgrade() error = %v", err)
 	}
 
-	// Simulate peer closing old SSH pipe before Commit completes.
-	_ = s1B.Close()
-	time.Sleep(30 * time.Millisecond)
+	s1.recvErrCh <- io.EOF
+	waitDeferredErr(t, sw)
 
 	if err := pending.Commit(s2A); err != nil {
 		t.Fatalf("Commit() error = %v", err)
@@ -118,8 +164,8 @@ func TestSwitchableSessionBeginUpgradeAbortPropagatesOldClose(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
-	s1A, s1B := newPipeSessionPair(t)
-	sw := NewSwitchableSession(s1A)
+	s1 := newDeterministicCloseSession(VideoSendStats{})
+	sw := NewSwitchableSession(s1)
 	defer sw.Close()
 
 	pending, err := sw.BeginUpgrade()
@@ -127,13 +173,28 @@ func TestSwitchableSessionBeginUpgradeAbortPropagatesOldClose(t *testing.T) {
 		t.Fatalf("BeginUpgrade() error = %v", err)
 	}
 
-	_ = s1B.Close()
-	time.Sleep(30 * time.Millisecond)
+	s1.recvErrCh <- io.EOF
+	waitDeferredErr(t, sw)
 	pending.Abort()
 
 	if _, err := sw.RecvControl(ctx); err == nil {
 		t.Fatal("RecvControl() succeeded after aborted upgrade with closed initial session, want error")
 	}
+}
+
+func waitDeferredErr(t *testing.T, sw *SwitchableSession) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		sw.mu.Lock()
+		hasErr := sw.deferredErr != nil
+		sw.mu.Unlock()
+		if hasErr {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("timed out waiting for deferredErr to be recorded during upgrade")
 }
 
 func newPipeSessionPair(t *testing.T) (*StreamSession, *StreamSession) {
@@ -148,15 +209,24 @@ func newPipeSessionPair(t *testing.T) (*StreamSession, *StreamSession) {
 	return s1, s2
 }
 
-func TestSwitchableSessionForwardsVideoSendStats(t *testing.T) {
-	s1A, _ := newPipeSessionPair(t)
-	sw := NewSwitchableSession(s1A)
+func TestSwitchableSessionPreservesMonotonicDroppedFramesAcrossUpgrade(t *testing.T) {
+	s1 := newDeterministicCloseSession(VideoSendStats{QueuedFrames: 2, QueueCapacity: 16, DroppedFrames: 5})
+	s2 := newDeterministicCloseSession(VideoSendStats{QueuedFrames: 1, QueueCapacity: 4, DroppedFrames: 3})
+
+	sw := NewSwitchableSession(s1)
 	defer sw.Close()
 
-	var provider VideoSendStatsProvider = sw
-	stats := provider.VideoSendStats()
-	if stats.QueueCapacity != defaultVideoQueueSize {
-		t.Fatalf("SwitchableSession.VideoSendStats().QueueCapacity = %d, want %d", stats.QueueCapacity, defaultVideoQueueSize)
+	before := sw.VideoSendStats()
+	if before.QueuedFrames != 2 || before.QueueCapacity != 16 || before.DroppedFrames != 5 {
+		t.Fatalf("before upgrade VideoSendStats() = %+v, want {2 16 5}", before)
+	}
+
+	if err := sw.Upgrade(s2); err != nil {
+		t.Fatalf("Upgrade() error = %v", err)
+	}
+	after := sw.VideoSendStats()
+	if after.QueuedFrames != 1 || after.QueueCapacity != 4 || after.DroppedFrames != 8 {
+		t.Fatalf("after upgrade VideoSendStats() = %+v, want {1 4 8} (monotonic drops)", after)
 	}
 }
 

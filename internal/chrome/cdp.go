@@ -16,7 +16,7 @@ import (
 
 const (
 	cdpReadLimit  = 64 << 20
-	cdpAckTimeout = 2 * time.Second
+	cdpOpTimeout  = 2 * time.Second
 	aboutBlankURL = "about:blank"
 )
 
@@ -106,6 +106,44 @@ type ClientConfig struct {
 	PreferredFocus string
 }
 
+type watcherHub[T any] struct {
+	mu       sync.Mutex
+	nextID   int64
+	watchers map[int64]chan T
+}
+
+func (h *watcherHub[T]) subscribe() (<-chan T, func()) {
+	h.mu.Lock()
+	h.nextID++
+	id := h.nextID
+	if h.watchers == nil {
+		h.watchers = make(map[int64]chan T)
+	}
+	ch := make(chan T, 1)
+	h.watchers[id] = ch
+	h.mu.Unlock()
+
+	return ch, func() {
+		h.mu.Lock()
+		delete(h.watchers, id)
+		h.mu.Unlock()
+	}
+}
+
+func (h *watcherHub[T]) hasWatchers() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.watchers) > 0
+}
+
+func (h *watcherHub[T]) publish(val T) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, ch := range h.watchers {
+		publishLatest(ch, val)
+	}
+}
+
 type Client struct {
 	cdpAddr        string
 	proxy          *Proxy
@@ -119,20 +157,23 @@ type Client struct {
 	pending map[int64]chan cdpResponse
 	subs    []eventSubscription
 
-	focusedPageID    string
-	sessionID        string
-	pages            map[string]*managedPage
-	pageOrder        []string
-	sessionToPage    map[string]string
-	lastViewport     protocol.ResizeEvent
-	zoomFactor       float64
-	stateWatchers    map[int64]chan protocol.WorkspaceState
-	focusWatchers    map[int64]chan string
-	viewportWatchers map[int64]chan struct{}
+	focusedPageID string
+	sessionID     string
+	pages         map[string]*managedPage
+	pageOrder     []string
+	sessionToPage map[string]string
+	lastViewport  protocol.ResizeEvent
+	zoomFactor    float64
 
-	done      chan struct{}
-	readDone  chan struct{}
-	closeOnce sync.Once
+	stateWatchers    watcherHub[protocol.WorkspaceState]
+	focusWatchers    watcherHub[string]
+	viewportWatchers watcherHub[struct{}]
+
+	clientCtx    context.Context
+	clientCancel context.CancelFunc
+	done         chan struct{}
+	readDone     chan struct{}
+	closeOnce    sync.Once
 }
 
 func NewClient(cdpAddr string) *Client {
@@ -140,17 +181,17 @@ func NewClient(cdpAddr string) *Client {
 }
 
 func NewClientWithConfig(cfg ClientConfig) *Client {
+	clientCtx, clientCancel := context.WithCancel(context.Background())
 	return &Client{
-		cdpAddr:          cfg.CDPAddr,
-		proxy:            cfg.Proxy,
-		preferredFocus:   cfg.PreferredFocus,
-		pending:          make(map[int64]chan cdpResponse),
-		pages:            make(map[string]*managedPage),
-		sessionToPage:    make(map[string]string),
-		stateWatchers:    make(map[int64]chan protocol.WorkspaceState),
-		focusWatchers:    make(map[int64]chan string),
-		viewportWatchers: make(map[int64]chan struct{}),
-		done:             make(chan struct{}),
+		cdpAddr:        cfg.CDPAddr,
+		proxy:          cfg.Proxy,
+		preferredFocus: cfg.PreferredFocus,
+		pending:        make(map[int64]chan cdpResponse),
+		pages:          make(map[string]*managedPage),
+		sessionToPage:  make(map[string]string),
+		clientCtx:      clientCtx,
+		clientCancel:   clientCancel,
+		done:           make(chan struct{}),
 	}
 }
 
@@ -212,7 +253,15 @@ func (c *Client) Close() error {
 	return closeErr
 }
 
+func (c *Client) SetAgentPaused(space string, paused bool) error {
+	if c.proxy == nil {
+		return nil
+	}
+	return c.proxy.SetAgentPaused(space, paused)
+}
+
 func (c *Client) shutdownConnection() error {
+	c.clientCancel()
 	close(c.done)
 
 	c.mu.Lock()
@@ -228,48 +277,15 @@ func (c *Client) shutdownConnection() error {
 }
 
 func (c *Client) WatchState() (<-chan protocol.WorkspaceState, func()) {
-	id := c.nextID.Add(1)
-	ch := make(chan protocol.WorkspaceState, 1)
-
-	c.mu.Lock()
-	c.stateWatchers[id] = ch
-	c.mu.Unlock()
-
-	return ch, func() {
-		c.mu.Lock()
-		delete(c.stateWatchers, id)
-		c.mu.Unlock()
-	}
+	return c.stateWatchers.subscribe()
 }
 
 func (c *Client) watchFocus() (<-chan string, func()) {
-	id := c.nextID.Add(1)
-	ch := make(chan string, 1)
-
-	c.mu.Lock()
-	c.focusWatchers[id] = ch
-	c.mu.Unlock()
-
-	return ch, func() {
-		c.mu.Lock()
-		delete(c.focusWatchers, id)
-		c.mu.Unlock()
-	}
+	return c.focusWatchers.subscribe()
 }
 
 func (c *Client) watchViewport() (<-chan struct{}, func()) {
-	id := c.nextID.Add(1)
-	ch := make(chan struct{}, 1)
-
-	c.mu.Lock()
-	c.viewportWatchers[id] = ch
-	c.mu.Unlock()
-
-	return ch, func() {
-		c.mu.Lock()
-		delete(c.viewportWatchers, id)
-		c.mu.Unlock()
-	}
+	return c.viewportWatchers.subscribe()
 }
 
 func (c *Client) subscribe(method string, handler func(cdpEvent)) func() {
@@ -330,9 +346,6 @@ func (c *Client) sendAsync(ctx context.Context, req cdpRequest) error {
 	c.mu.Lock()
 	conn := c.conn
 	c.mu.Unlock()
-	if conn == nil {
-		return ErrClientClosed
-	}
 	return c.writeMessage(ctx, conn, req)
 }
 

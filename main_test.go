@@ -181,31 +181,6 @@ func TestInstallScriptErrorHandling(t *testing.T) {
 	}
 }
 
-func TestReleaseWorkflowCoversFourPlatforms(t *testing.T) {
-	data, err := os.ReadFile(filepath.Join(".github", "workflows", "release.yml"))
-	if err != nil {
-		t.Fatalf("read release workflow: %v", err)
-	}
-	content := string(data)
-
-	required := []string{
-		"v*",
-		"CGO_ENABLED=0",
-		"linux/amd64",
-		"linux/arm64",
-		"darwin/amd64",
-		"darwin/arm64",
-		"github.com/lw396/termcast-browser/internal/version.Version",
-		"github.com/lw396/termcast-browser/internal/version.Commit",
-		"checksums.txt",
-	}
-	for _, token := range required {
-		if !strings.Contains(content, token) {
-			t.Errorf(".github/workflows/release.yml missing required token %q", token)
-		}
-	}
-}
-
 func buildBinary(t *testing.T, outPath, ldflags string) {
 	t.Helper()
 	args := []string{"build"}

@@ -10,9 +10,28 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 )
+
+type InteractiveProbeResult struct {
+	Interactive bool
+	Mode        GraphicsMode
+}
+
+func ProbeInteractiveGraphics(ctx context.Context, in io.Reader, out io.Writer) (InteractiveProbeResult, error) {
+	if !isTerminalReader(in) || !IsTerminalWriter(out) {
+		return InteractiveProbeResult{}, nil
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, interactiveProbeTimeout)
+	defer cancel()
+
+	renderer := NewRenderer(out)
+	res, err := renderer.Probe(probeCtx, in)
+	if err != nil {
+		return InteractiveProbeResult{Interactive: true}, err
+	}
+	return InteractiveProbeResult{Interactive: true, Mode: res.Mode}, nil
+}
 
 type ProbeResult struct {
 	Mode   GraphicsMode
@@ -21,19 +40,17 @@ type ProbeResult struct {
 }
 
 const (
-	oscPrefix           = "\x1b]"
-	oscColorQuerySeq    = "\x1b]10;?\x1b\\\x1b]11;?\x1b\\"
-	defaultProbeTimeout = 150 * time.Millisecond
-	probePollStep       = 5 * time.Millisecond
-	probeQueryIDSHM     = 31
-	probeQueryIDFile    = 32
-	maxProbeAPCLen      = 4096
+	oscPrefix               = "\x1b]"
+	ansiST                  = "\x1b\\"
+	oscColorQuerySeq        = "\x1b]10;?\x1b\\\x1b]11;?\x1b\\"
+	defaultProbeTimeout     = 150 * time.Millisecond
+	interactiveProbeTimeout = 500 * time.Millisecond
+	probeQueryIDSHM         = 31
+	probeQueryIDFile        = 32
+	maxProbeAPCLen          = 4096
 )
 
-var (
-	errProbeTimeout = errors.New("term: probe timed out")
-	globalSHMSeq    atomic.Uint64
-)
+var errProbeTimeout = errors.New("term: probe timed out")
 
 type kittyProbeSpec struct {
 	queryID          int
@@ -82,8 +99,7 @@ func (r *Renderer) detectModeLocked(ctx context.Context, pr *probeReader, scanne
 }
 
 func (r *Renderer) probeSHMLocked(ctx context.Context, pr *probeReader, scanner *probeScanner) bool {
-	name := fmt.Sprintf("/tb-%d-q%d", os.Getpid(), globalSHMSeq.Add(1))
-	buf, err := NewSHMBuffer(name, 4)
+	buf, err := NewSHMBuffer(nextProbeSHMName(), 4)
 	if err != nil {
 		return false
 	}
@@ -266,14 +282,14 @@ func (s *probeScanner) consumeOSCColor() bool {
 
 func findOSCTerminator(data []byte) (int, int) {
 	belIdx := bytes.IndexByte(data, 0x07)
-	stIdx := bytes.Index(data, []byte(kittyAPCSuffix))
+	stIdx := bytes.Index(data, []byte(ansiST))
 	if belIdx < 0 && stIdx < 0 {
 		return -1, 0
 	}
 	if belIdx >= 0 && (stIdx < 0 || belIdx < stIdx) {
 		return belIdx, 1
 	}
-	return stIdx, len(kittyAPCSuffix)
+	return stIdx, len(ansiST)
 }
 
 func (s *probeScanner) consumeKittyAPC(queryID int) apcScanResult {
@@ -475,23 +491,4 @@ func (r *continuationReader) Read(p []byte) (int, error) {
 		return n, res.err
 	}
 	return r.in.Read(p)
-}
-
-func waitProbePollTick(ctx context.Context, deadline time.Time) error {
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	remaining := time.Until(deadline)
-	if remaining <= 0 {
-		return errProbeTimeout
-	}
-	timer := time.NewTimer(min(remaining, probePollStep))
-	defer timer.Stop()
-
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
 }

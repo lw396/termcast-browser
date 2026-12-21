@@ -25,11 +25,128 @@ const (
 	copiedToastText      = "Copied"
 )
 
+type toastController struct {
+	topBar *term.TopBar
+
+	mu             sync.Mutex
+	timer          *time.Timer
+	seq            uint64
+	ctrlCHintTimer *time.Timer
+	ctrlCHintSeq   uint64
+	stopped        bool
+}
+
+func newToastController(topBar *term.TopBar) *toastController {
+	return &toastController{topBar: topBar}
+}
+
+func (t *toastController) show(text string, alert bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.showLocked(text, alert)
+}
+
+func (t *toastController) showLocked(text string, alert bool) {
+	if t.stopped {
+		return
+	}
+	t.cancelCtrlCHintLocked()
+	t.seq++
+	seq := t.seq
+	if t.timer != nil {
+		t.timer.Stop()
+	}
+	t.topBar.SetToast(text, alert)
+	_ = t.topBar.Render()
+	t.timer = time.AfterFunc(defaultToastDuration, func() {
+		t.clearIfCurrent(seq)
+	})
+}
+
+func (t *toastController) showPersistent(text string, alert bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.stopped {
+		return
+	}
+	t.cancelCtrlCHintLocked()
+	t.seq++
+	if t.timer != nil {
+		t.timer.Stop()
+		t.timer = nil
+	}
+	t.topBar.SetToast(text, alert)
+	_ = t.topBar.Render()
+}
+
+func (t *toastController) clear() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.stopped {
+		return
+	}
+	t.seq++
+	if t.timer != nil {
+		t.timer.Stop()
+		t.timer = nil
+	}
+	t.topBar.ClearToast()
+	_ = t.topBar.Render()
+}
+
+func (t *toastController) scheduleCtrlCQuitHint() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.stopped {
+		return
+	}
+	t.cancelCtrlCHintLocked()
+	seq := t.ctrlCHintSeq
+	t.ctrlCHintTimer = time.AfterFunc(ctrlCQuitHintDelay, func() {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		if t.stopped || t.ctrlCHintSeq != seq {
+			return
+		}
+		t.showLocked(quitHintToastText, true)
+	})
+}
+
+func (t *toastController) cancelCtrlCHintLocked() {
+	t.ctrlCHintSeq++
+	if t.ctrlCHintTimer != nil {
+		t.ctrlCHintTimer.Stop()
+		t.ctrlCHintTimer = nil
+	}
+}
+
+func (t *toastController) clearIfCurrent(seq uint64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.stopped || t.seq != seq {
+		return
+	}
+	t.topBar.ClearToast()
+	_ = t.topBar.Render()
+}
+
+func (t *toastController) stop() {
+	t.mu.Lock()
+	t.stopped = true
+	t.cancelCtrlCHintLocked()
+	if t.timer != nil {
+		t.timer.Stop()
+		t.timer = nil
+	}
+	t.mu.Unlock()
+}
+
 type viewerRuntime struct {
 	sess            transport.Session
 	dec             media.Decoder
 	renderer        *term.Renderer
 	topBar          *term.TopBar
+	toast           *toastController
 	parser          *term.InputParser
 	inputChunks     <-chan inputChunk
 	resizeCh        <-chan term.WinSize
@@ -38,9 +155,13 @@ type viewerRuntime struct {
 	quicUpgrade     func(context.Context)
 	sessCancel      context.CancelFunc
 	reconnect       reconnectFunc
+	acceptSession   func(*transport.SwitchableSession, protocol.ServerHello)
 	reconnectPolicy ReconnectPolicy
 	exitRequested   atomic.Bool
 	preempted       atomic.Bool
+
+	renderMu sync.Mutex
+	scaleBuf []byte
 
 	stateMu              sync.Mutex
 	canvasW              int
@@ -51,17 +172,34 @@ type viewerRuntime struct {
 	focusedPage          protocol.PageSummary
 	pendingRestorePageID string
 	lastFrame            *media.Frame
-	renderMu             sync.Mutex
 
 	pliMu   sync.Mutex
 	lastPLI time.Time
+}
 
-	toastMu        sync.Mutex
-	toastTimer     *time.Timer
-	toastSeq       uint64
-	ctrlCHintTimer *time.Timer
-	ctrlCHintSeq   uint64
-	toastStopped   bool
+func (v *viewerRuntime) run(ctx context.Context) error {
+	defer v.toast.stop()
+	defer v.closeSessionCancel()
+	defer v.closeDecoder()
+
+	_ = v.topBar.Render()
+
+	for {
+		outcome, err := v.runSession(ctx)
+		switch outcome {
+		case sessionEndExit, sessionEndPreempted:
+			return nil
+		case sessionEndFatal:
+			return err
+		case sessionEndDisconnected:
+			if v.reconnect == nil || ctx.Err() != nil {
+				return nil
+			}
+			if !v.reconnectLoop(ctx) {
+				return nil
+			}
+		}
+	}
 }
 
 func (v *viewerRuntime) closeDecoder() {
@@ -104,7 +242,7 @@ func (v *viewerRuntime) runSession(ctx context.Context) (sessionEndKind, error) 
 		wg.Go(func() { v.watchVideoDrops(loopCtx, notifier.VideoDrops()) })
 	}
 
-	ctrlErr := v.pumpControlFromServer(loopCtx)
+	_ = v.pumpControlFromServer(loopCtx)
 	cancel()
 	_ = v.sess.Close()
 	wg.Wait()
@@ -115,11 +253,8 @@ func (v *viewerRuntime) runSession(ctx context.Context) (sessionEndKind, error) 
 	if v.preempted.Load() {
 		return sessionEndPreempted, nil
 	}
-	if videoErr := <-videoErrCh; videoErr != nil && !errors.Is(videoErr, errTransportClosed) && !isExpectedClose(ctx, videoErr) {
+	if videoErr := <-videoErrCh; videoErr != nil && !errors.Is(videoErr, errTransportClosed) {
 		return sessionEndFatal, videoErr
-	}
-	if ctrlErr == nil {
-		return sessionEndExit, nil
 	}
 	return sessionEndDisconnected, nil
 }
@@ -149,7 +284,7 @@ func (v *viewerRuntime) pumpControlFromServer(ctx context.Context) error {
 
 func (v *viewerRuntime) handleClipboard(text string) {
 	_ = term.WriteClipboardOSC52(v.out, text)
-	v.showToast(copiedToastText, false)
+	v.toast.show(copiedToastText, false)
 }
 
 func (v *viewerRuntime) applyWorkspaceState(state protocol.WorkspaceState) {
@@ -158,6 +293,7 @@ func (v *viewerRuntime) applyWorkspaceState(state protocol.WorkspaceState) {
 
 	nextFocused, _ := state.FocusedPage()
 
+	v.renderMu.Lock()
 	v.stateMu.Lock()
 	samePage := v.focusedPage.PageID == nextFocused.PageID && nextFocused.PageID != ""
 	if v.focusedPage.PageID != nextFocused.PageID {
@@ -172,9 +308,10 @@ func (v *viewerRuntime) applyWorkspaceState(state protocol.WorkspaceState) {
 	}
 	v.parser.SetCanvasTransform(v.currentTransformLocked(srcW, srcH))
 	v.stateMu.Unlock()
+	v.renderMu.Unlock()
 
 	if zoomToast != "" {
-		v.showToast(zoomToast, false)
+		v.toast.show(zoomToast, false)
 	}
 }
 
@@ -290,82 +427,8 @@ func (v *viewerRuntime) handleCanvasResize(physW, physH int, vp protocol.Viewpor
 	v.stateMu.Unlock()
 
 	if rerender != nil {
-		_ = v.renderFrameWithTransform(rerender, tr, isAgent)
+		_ = v.renderFrameWithTransformLocked(rerender, tr, isAgent)
 	}
-}
-
-func (v *viewerRuntime) showToast(text string, alert bool) {
-	v.toastMu.Lock()
-	defer v.toastMu.Unlock()
-	v.showToastLocked(text, alert)
-}
-
-func (v *viewerRuntime) showToastLocked(text string, alert bool) {
-	if v.toastStopped {
-		return
-	}
-	v.cancelCtrlCQuitHintLocked()
-	v.toastSeq++
-	seq := v.toastSeq
-	if v.toastTimer != nil {
-		v.toastTimer.Stop()
-	}
-	v.topBar.SetToast(text, alert)
-	_ = v.topBar.Render()
-	v.toastTimer = time.AfterFunc(defaultToastDuration, func() {
-		v.clearToastIfCurrent(seq)
-	})
-}
-
-func (v *viewerRuntime) scheduleCtrlCQuitHint() {
-	v.toastMu.Lock()
-	defer v.toastMu.Unlock()
-	if v.toastStopped {
-		return
-	}
-	v.cancelCtrlCQuitHintLocked()
-	seq := v.ctrlCHintSeq
-	v.ctrlCHintTimer = time.AfterFunc(ctrlCQuitHintDelay, func() {
-		v.showQuitHintIfCurrent(seq)
-	})
-}
-
-func (v *viewerRuntime) showQuitHintIfCurrent(seq uint64) {
-	v.toastMu.Lock()
-	defer v.toastMu.Unlock()
-	if v.toastStopped || v.ctrlCHintSeq != seq {
-		return
-	}
-	v.showToastLocked(quitHintToastText, true)
-}
-
-func (v *viewerRuntime) cancelCtrlCQuitHintLocked() {
-	v.ctrlCHintSeq++
-	if v.ctrlCHintTimer != nil {
-		v.ctrlCHintTimer.Stop()
-		v.ctrlCHintTimer = nil
-	}
-}
-
-func (v *viewerRuntime) clearToastIfCurrent(seq uint64) {
-	v.toastMu.Lock()
-	defer v.toastMu.Unlock()
-	if v.toastStopped || v.toastSeq != seq {
-		return
-	}
-	v.topBar.ClearToast()
-	_ = v.topBar.Render()
-}
-
-func (v *viewerRuntime) stopToast() {
-	v.toastMu.Lock()
-	v.toastStopped = true
-	v.cancelCtrlCQuitHintLocked()
-	if v.toastTimer != nil {
-		v.toastTimer.Stop()
-		v.toastTimer = nil
-	}
-	v.toastMu.Unlock()
 }
 
 func (v *viewerRuntime) watchVideoDrops(ctx context.Context, drops <-chan struct{}) {
@@ -414,7 +477,7 @@ func (v *viewerRuntime) renderVideoStream(ctx context.Context) error {
 			continue
 		}
 		if err != nil {
-			if media.Codec(pkt.Codec) != media.CodecRaw && ctx.Err() == nil {
+			if media.Codec(pkt.Codec).IsInterFrame() && ctx.Err() == nil {
 				v.maybeSendPLI(ctx, "decode_error")
 				continue
 			}
@@ -437,25 +500,22 @@ func (v *viewerRuntime) renderDecodedFrame(frame *media.Frame) error {
 	v.parser.SetCanvasTransform(tr)
 	v.stateMu.Unlock()
 
-	return v.renderFrameWithTransform(frame, tr, isAgent)
+	return v.renderFrameWithTransformLocked(frame, tr, isAgent)
 }
 
-func (v *viewerRuntime) renderFrameWithTransform(frame *media.Frame, tr term.CanvasTransform, scaleToFit bool) error {
+func (v *viewerRuntime) renderFrameWithTransformLocked(frame *media.Frame, tr term.CanvasTransform, scaleToFit bool) error {
 	width, height, data := frame.Width, frame.Height, frame.Data
 	if scaleToFit && tr.Active() {
-		scaled := term.ScaleAspectFitRGBA(term.RGBAImage{
+		scaled := term.ScaleAspectFitRGBATo(v.scaleBuf, term.RGBAImage{
 			Width:  frame.Width,
 			Height: frame.Height,
 			Data:   frame.Data,
 		}, tr)
+		aliased := len(scaled.Data) > 0 && len(frame.Data) > 0 && &scaled.Data[0] == &frame.Data[0]
+		if !aliased && cap(scaled.Data) >= cap(v.scaleBuf) && len(scaled.Data) == tr.CanvasWidth*tr.CanvasHeight*4 {
+			v.scaleBuf = scaled.Data
+		}
 		width, height, data = scaled.Width, scaled.Height, scaled.Data
 	}
 	return v.renderer.RenderRGBA(width, height, data)
-}
-
-func isExpectedClose(ctx context.Context, err error) bool {
-	if err == nil || ctx.Err() != nil {
-		return true
-	}
-	return errors.Is(err, io.EOF) || errors.Is(err, transport.ErrSessionClosed) || errors.Is(err, context.Canceled)
 }

@@ -4,6 +4,7 @@ package term_test
 
 import (
 	"context"
+	"math"
 	"os"
 	"syscall"
 	"testing"
@@ -97,8 +98,8 @@ func TestWatchResizeEmitsUpdatedWinSizeOnSIGWINCH(t *testing.T) {
 func TestWinSizeCellAndCanvasViewport(t *testing.T) {
 	ws := term.WinSize{Cols: 80, Rows: 24, WidthPx: 801, HeightPx: 481}
 	cw, ch := ws.CellSizePx()
-	if cw < 10.0 || ch < 20.0 {
-		t.Fatalf("CellSizePx() = (%v, %v), want ~10.01x20.04", cw, ch)
+	if math.Abs(cw-801.0/80.0) > 1e-9 || math.Abs(ch-481.0/24.0) > 1e-9 {
+		t.Fatalf("CellSizePx() = (%v, %v), want (%v, %v)", cw, ch, 801.0/80.0, 481.0/24.0)
 	}
 	vp := ws.CanvasViewport(term.TopBarRows)
 	want := protocol.Viewport{Width: 800, Height: 440, DeviceScaleFactor: 1}

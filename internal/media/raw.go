@@ -2,7 +2,6 @@ package media
 
 import (
 	"bytes"
-	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -15,10 +14,7 @@ const (
 	maxRawFrameBytes = 60 << 20
 )
 
-var (
-	rawFrameMagic    = [4]byte{'T', 'C', 'B', 'R'}
-	errDecoderClosed = errors.New("media: decoder closed")
-)
+var rawFrameMagic = [4]byte{'T', 'C', 'B', 'R'}
 
 func NewEncoder(cfg EncoderConfig) (Encoder, error) {
 	if cfg.Codec == CodecRaw {
@@ -49,23 +45,16 @@ func (e *RawEncoder) Encode(frame *Frame) (*EncodedPacket, error) {
 	if frame == nil {
 		return nil, errors.New("media: nil frame")
 	}
-	if frame.Format != PixelFormatRGBA {
-		return nil, fmt.Errorf("media: unsupported pixel format %q (want rgba)", frame.Format)
-	}
 	pixelBytes, err := rawPixelByteCount(frame.Width, frame.Height)
+	if err != nil {
+		return nil, err
+	}
+	stride, err := validateRGBAFrame(frame, frame.Width, frame.Height)
 	if err != nil {
 		return nil, err
 	}
 
 	rowBytes := frame.Width * 4
-	stride := cmp.Or(frame.Stride, rowBytes)
-	if stride < rowBytes {
-		return nil, fmt.Errorf("media: invalid frame stride %d (min %d)", stride, rowBytes)
-	}
-	if len(frame.Data) < stride*frame.Height {
-		return nil, fmt.Errorf("media: frame buffer too short (%d bytes)", len(frame.Data))
-	}
-
 	buf := make([]byte, rawHeaderSize+pixelBytes)
 	copy(buf[0:4], rawFrameMagic[:])
 	binary.BigEndian.PutUint32(buf[4:8], uint32(frame.Width))

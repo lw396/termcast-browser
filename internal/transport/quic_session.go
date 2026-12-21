@@ -2,7 +2,6 @@ package transport
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -43,7 +42,9 @@ type QUICSession struct {
 	activeVideoKeyFrame bool
 
 	nextVideoSeq    atomic.Uint64
-	lastRecvSeq     atomic.Uint64
+	recvSeqMu       sync.Mutex
+	lastRecvSeq     uint64
+	lastKeyFrameSeq uint64
 	droppedVideoOut atomic.Uint64
 }
 
@@ -81,18 +82,12 @@ func (s *QUICSession) VideoSendStats() VideoSendStats {
 }
 
 func (s *QUICSession) SendVideo(ctx context.Context, pkt VideoPacket) error {
-	if len(pkt.Codec) > 255 {
-		return fmt.Errorf("video codec name too long: %d", len(pkt.Codec))
+	cloned, err := cloneValidatedVideoPacket(pkt)
+	if err != nil {
+		return err
 	}
 	if err := checkSessionSendable(ctx, s.done, s.errState.get); err != nil {
 		return err
-	}
-
-	cloned := VideoPacket{
-		Codec:     pkt.Codec,
-		Data:      bytes.Clone(pkt.Data),
-		Timestamp: pkt.Timestamp,
-		KeyFrame:  pkt.KeyFrame,
 	}
 
 	if cloned.KeyFrame {
@@ -277,7 +272,7 @@ func (s *QUICSession) writeVideoUniStream(pkt VideoPacket) bool {
 	if err == nil {
 		return true
 	}
-	if _, ok := errors.AsType[*quic.StreamError](err); ok {
+	if streamErr, ok := errors.AsType[*quic.StreamError](err); ok && streamErr.ErrorCode == quicErrVideoSuperseded {
 		return true
 	}
 	if s.loopCtx.Err() == nil {
@@ -319,15 +314,32 @@ func (s *QUICSession) readVideoUniStream(stream *quic.ReceiveStream) {
 		return
 	}
 
-	prevSeq, accepted := s.advanceRecvSeq(seq)
-	if !accepted {
-		return
+	s.deliverInboundVideo(seq, pkt)
+}
+
+func (s *QUICSession) deliverInboundVideo(seq uint64, pkt VideoPacket) {
+	s.recvSeqMu.Lock()
+	defer s.recvSeqMu.Unlock()
+
+	if pkt.KeyFrame {
+		if seq <= s.lastKeyFrameSeq {
+			return
+		}
+		s.lastKeyFrameSeq = seq
+		s.lastRecvSeq = seq
+	} else {
+		if seq <= s.lastRecvSeq {
+			return
+		}
+		prevSeq := s.lastRecvSeq
+		s.lastRecvSeq = seq
+		if prevSeq > 0 && seq > prevSeq+1 && isInterFrameCodec(pkt.Codec) {
+			s.recvGate.markBroken()
+			s.notifyVideoDrop()
+			return
+		}
 	}
-	if prevSeq > 0 && seq > prevSeq+1 && !pkt.KeyFrame && isInterFrameCodec(pkt.Codec) {
-		s.recvGate.markBroken()
-		s.notifyVideoDrop()
-		return
-	}
+
 	_ = s.recvGate.enqueue(context.Background(), videoEnqueueTarget{
 		ch:     s.videoIn,
 		done:   s.done,
@@ -336,28 +348,8 @@ func (s *QUICSession) readVideoUniStream(stream *quic.ReceiveStream) {
 	}, pkt)
 }
 
-func (s *QUICSession) advanceRecvSeq(seq uint64) (uint64, bool) {
-	for {
-		prev := s.lastRecvSeq.Load()
-		if seq <= prev {
-			return prev, false
-		}
-		if s.lastRecvSeq.CompareAndSwap(prev, seq) {
-			return prev, true
-		}
-	}
-}
-
 func (s *QUICSession) notifyVideoDrop() {
-	select {
-	case <-s.done:
-		return
-	default:
-	}
-	select {
-	case s.videoDrops <- struct{}{}:
-	default:
-	}
+	notifyDrop(s.done, s.videoDrops)
 }
 
 func writeQUICVideoStreamPayload(w io.Writer, seq uint64, pkt VideoPacket) error {

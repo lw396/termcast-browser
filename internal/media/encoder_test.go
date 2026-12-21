@@ -1,6 +1,7 @@
 package media_test
 
 import (
+	"errors"
 	"image"
 	"image/color"
 	"testing"
@@ -121,10 +122,11 @@ func TestFFmpegEncoderRequestKeyFrame(t *testing.T) {
 			}
 			defer freshDec.Close()
 
-			if !delta.KeyFrame {
-				if _, err := freshDec.Decode(delta); err == nil {
-					t.Fatal("fresh decoder decoded non-keyframe delta, want ErrAwaitingKeyFrame")
-				}
+			if delta.KeyFrame {
+				t.Fatal("expected second frame before RequestKeyFrame to be a delta frame")
+			}
+			if _, err := freshDec.Decode(delta); !errors.Is(err, media.ErrAwaitingKeyFrame) {
+				t.Fatalf("fresh decoder Decode(delta) error = %v, want ErrAwaitingKeyFrame", err)
 			}
 
 			// RequestKeyFrame forces the next frame to be a self-contained keyframe with stream header.

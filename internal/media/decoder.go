@@ -58,7 +58,7 @@ func (d *FFmpegDecoder) Decode(pkt *EncodedPacket) (*Frame, error) {
 	defer d.mu.Unlock()
 
 	if d.closed {
-		return nil, errors.New("media: decoder closed")
+		return nil, errDecoderClosed
 	}
 
 	codec := cmp.Or(pkt.Codec, d.codec)
@@ -104,7 +104,7 @@ func (d *FFmpegDecoder) preparePacketLocked(codec Codec, spec codecSpec, data []
 		}
 		d.codec = codec
 		d.spec = spec
-		d.streamHeader = extractStreamHeader(spec, data)
+		d.streamHeader = spec.extractHeader(data)
 		if err := d.restartLocked(); err != nil {
 			return nil, err
 		}
@@ -116,20 +116,21 @@ func (d *FFmpegDecoder) preparePacketLocked(codec Codec, spec codecSpec, data []
 	if len(d.streamHeader) > 0 && bytes.HasPrefix(data, d.streamHeader) && len(data) > len(d.streamHeader) {
 		return data[len(d.streamHeader):], nil
 	}
-	d.streamHeader = extractStreamHeader(spec, data)
+	d.streamHeader = spec.extractHeader(data)
 	if err := d.restartLocked(); err != nil {
 		return nil, err
 	}
 	return data, nil
 }
 
-func extractStreamHeader(spec codecSpec, data []byte) []byte {
-	if spec.container == "ivf" {
-		if len(data) < ivfHeaderSize {
-			return nil
-		}
-		return bytes.Clone(data[:ivfHeaderSize])
+func extractIVFHeader(data []byte) []byte {
+	if len(data) < ivfHeaderSize {
+		return nil
 	}
+	return bytes.Clone(data[:ivfHeaderSize])
+}
+
+func extractFLVHeader(data []byte) []byte {
 	if len(data) < flvHeaderSize {
 		return nil
 	}

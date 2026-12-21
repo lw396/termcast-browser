@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	xterm "golang.org/x/term"
+	"github.com/lw396/termcast-browser/internal/term"
 )
 
 const (
@@ -24,6 +24,7 @@ const (
 	progressMinPercentStep   = 5
 	bytesPerMB               = 1024.0 * 1024.0
 	defaultDownloadUserAgent = "termcast-browser-setup"
+	maxChecksumBytes         = 256 << 10
 )
 
 var (
@@ -202,7 +203,7 @@ func newProgressWriter(req DownloadRequest, total int64) *progressWriter {
 		step:        req.Step,
 		component:   cmp.Or(req.Component, "dependency"),
 		total:       total,
-		isTTY:       isTerminalWriter(req.Progress),
+		isTTY:       term.IsTerminalWriter(req.Progress),
 		started:     time.Now(),
 		lastPercent: -1,
 	}
@@ -297,13 +298,38 @@ func (p *progressWriter) formatLine(final bool) string {
 		prefix, p.component, mbDone, speed)
 }
 
-func isTerminalWriter(w io.Writer) bool {
-	if w == nil {
-		return false
+type httpResponse struct {
+	body   []byte
+	status int
+}
+
+func httpGetBytes(ctx context.Context, client *http.Client, url string, maxBytes int64) ([]byte, error) {
+	res, err := httpGetOptional(ctx, client, url, maxBytes)
+	if err != nil {
+		return nil, err
 	}
-	f, ok := w.(*os.File)
-	if !ok {
-		return false
+	if res.status != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d from %s", res.status, url)
 	}
-	return xterm.IsTerminal(int(f.Fd()))
+	return res.body, nil
+}
+
+func httpGetOptional(ctx context.Context, client *http.Client, url string, maxBytes int64) (httpResponse, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return httpResponse{}, err
+	}
+	req.Header.Set("User-Agent", defaultDownloadUserAgent)
+
+	resp, err := cmp.Or(client, http.DefaultClient).Do(req)
+	if err != nil {
+		return httpResponse{}, normalizeCancelErr(ctx, err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
+	if err != nil {
+		return httpResponse{status: resp.StatusCode}, normalizeCancelErr(ctx, err)
+	}
+	return httpResponse{body: body, status: resp.StatusCode}, nil
 }

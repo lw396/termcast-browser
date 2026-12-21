@@ -10,12 +10,10 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/lw396/termcast-browser/internal/chrome"
 	"github.com/lw396/termcast-browser/internal/media"
 	"github.com/lw396/termcast-browser/internal/term"
-	xterm "golang.org/x/term"
 )
 
 type CheckStatus string
@@ -51,12 +49,6 @@ type DoctorOptions struct {
 
 type DoctorReport struct {
 	Checks []CheckResult
-}
-
-func (r DoctorReport) HasFailures() bool {
-	return slices.ContainsFunc(r.Checks, func(c CheckResult) bool {
-		return c.Status == StatusFail
-	})
 }
 
 func RunDoctor(ctx context.Context, opts DoctorOptions) DoctorReport {
@@ -104,6 +96,9 @@ type SharedLibDiagnosis struct {
 func DiagnoseBrowserLibs(ctx context.Context, binaryPath string) (SharedLibDiagnosis, error) {
 	out, err := runSystemLdd(ctx, binaryPath)
 	if err != nil {
+		if strings.Contains(strings.ToLower(out), "not a dynamic executable") {
+			return SharedLibDiagnosis{}, nil
+		}
 		return SharedLibDiagnosis{}, err
 	}
 	missing := ParseMissingSharedLibs(out)
@@ -287,11 +282,20 @@ func checkTerminal(ctx context.Context, opts DoctorOptions) CheckResult {
 	}
 
 	if opts.ProbeTerminal && termEnv != "unknown" && termEnv != "dumb" {
-		if mode, ok := probeTerminalGraphics(ctx, opts.Stdin, opts.Stdout); ok {
+		res, err := term.ProbeInteractiveGraphics(ctx, opts.Stdin, opts.Stdout)
+		if res.Interactive {
+			if err != nil {
+				return CheckResult{
+					Name:    "Terminal",
+					Status:  StatusWarn,
+					Summary: fmt.Sprintf("Kitty Graphics probe failed: %v", err),
+					Detail:  detail,
+				}
+			}
 			return CheckResult{
 				Name:    "Terminal",
 				Status:  StatusOK,
-				Summary: fmt.Sprintf("Kitty Graphics supported (mode=%s)", mode),
+				Summary: fmt.Sprintf("Kitty Graphics supported (mode=%s)", res.Mode),
 				Detail:  detail,
 			}
 		}
@@ -306,29 +310,6 @@ func checkTerminal(ctx context.Context, opts DoctorOptions) CheckResult {
 		Summary: summary,
 		Detail:  detail,
 	}
-}
-
-func probeTerminalGraphics(ctx context.Context, in io.Reader, out io.Writer) (term.GraphicsMode, bool) {
-	inFile, okIn := in.(*os.File)
-	outFile, okOut := out.(*os.File)
-	if !okIn || !okOut || !xterm.IsTerminal(int(inFile.Fd())) || !xterm.IsTerminal(int(outFile.Fd())) {
-		return "", false
-	}
-	state, err := xterm.MakeRaw(int(inFile.Fd()))
-	if err != nil {
-		return "", false
-	}
-	defer func() { _ = xterm.Restore(int(inFile.Fd()), state) }()
-
-	probeCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
-	defer cancel()
-
-	renderer := term.NewRenderer(outFile)
-	res, err := renderer.Probe(probeCtx, inFile)
-	if err != nil {
-		return "", false
-	}
-	return res.Mode, true
 }
 
 func runSystemLdd(ctx context.Context, binaryPath string) (string, error) {

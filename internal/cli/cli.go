@@ -17,11 +17,7 @@ type appIO struct {
 }
 
 func Run(ctx context.Context, args []string) error {
-	return RunWithWriter(ctx, args, os.Stdout)
-}
-
-func RunWithWriter(ctx context.Context, args []string, stdout io.Writer) error {
-	return runWithIO(ctx, args, appIO{stdout: stdout, stderr: os.Stderr})
+	return runWithIO(ctx, args, appIO{stdout: os.Stdout, stderr: os.Stderr})
 }
 
 func runWithIO(ctx context.Context, args []string, streams appIO) error {

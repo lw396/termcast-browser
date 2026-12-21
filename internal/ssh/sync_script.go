@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"strings"
+
+	"github.com/lw396/termcast-browser/internal/version"
 )
 
 const (
@@ -61,7 +63,7 @@ func ParseVersionOutput(raw string) string {
 }
 
 func validateVersionToken(token string) string {
-	if token == "dev" {
+	if token == version.DefaultVersion {
 		return token
 	}
 	if len(token) >= 2 && token[0] == 'v' && token[1] >= '0' && token[1] <= '9' {

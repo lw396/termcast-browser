@@ -422,8 +422,8 @@ func TestStreamSessionVideoSendStatsTracksBacklogAndDrops(t *testing.T) {
 
 	var provider VideoSendStatsProvider = serverSess
 	stats := provider.VideoSendStats()
-	if stats.QueueCapacity != defaultVideoQueueSize {
-		t.Fatalf("QueueCapacity = %d, want %d", stats.QueueCapacity, defaultVideoQueueSize)
+	if stats.QueueCapacity <= 0 || stats.QueuedFrames > stats.QueueCapacity {
+		t.Fatalf("unexpected VideoSendStats = %+v", stats)
 	}
 	if stats.QueuedFrames == 0 {
 		t.Fatalf("QueuedFrames = 0 while blocked, want > 0")

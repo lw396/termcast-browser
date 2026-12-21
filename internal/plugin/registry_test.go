@@ -3,11 +3,9 @@ package plugin_test
 import (
 	"context"
 	"errors"
-	"strings"
 	"testing"
 
 	"github.com/lw396/termcast-browser/internal/plugin"
-	"github.com/lw396/termcast-browser/internal/setup"
 )
 
 type stubAdapter struct {
@@ -69,55 +67,9 @@ func TestRegistryRegistrationDetectionAndOpen(t *testing.T) {
 	if err != nil || res.Target != "local" {
 		t.Fatalf("Open(beta) = (%+v, %v), want local result", res, err)
 	}
-}
 
-func TestRegistryDoctorCheckFuncs(t *testing.T) {
-	reg := plugin.NewRegistry(
-		&stubAdapter{
-			name: "rex",
-			status: plugin.StatusResult{
-				Name:       "rex",
-				Detected:   true,
-				Installed:  true,
-				BinaryPath: "/usr/bin/rex",
-				ConfigPath: "/home/u/.config/rex/init.lua",
-			},
-		},
-		&stubAdapter{
-			name: "herdr",
-			status: plugin.StatusResult{
-				Name:       "herdr",
-				Detected:   true,
-				Installed:  false,
-				BinaryPath: "/usr/local/bin/herdr",
-				ConfigPath: "/home/u/.config/herdr/config.toml",
-			},
-		},
-		&stubAdapter{
-			name: "tmux",
-			status: plugin.StatusResult{
-				Name:      "tmux",
-				Detected:  false,
-				Installed: false,
-			},
-		},
-	)
-
-	fns := reg.DoctorCheckFuncs()
-	if len(fns) != 3 {
-		t.Fatalf("len(DoctorCheckFuncs) = %d, want 3", len(fns))
-	}
-
-	c0 := fns[0](t.Context())
-	if c0.Status != setup.StatusOK || !strings.Contains(c0.Name, "rex") || !strings.Contains(c0.Summary, "installed") {
-		t.Fatalf("rex check = %+v", c0)
-	}
-	c1 := fns[1](t.Context())
-	if c1.Status != setup.StatusInfo || !strings.Contains(c1.Hint, "setup --plugin herdr") {
-		t.Fatalf("herdr check = %+v", c1)
-	}
-	c2 := fns[2](t.Context())
-	if c2.Status != setup.StatusInfo || !strings.Contains(c2.Summary, "not detected") {
-		t.Fatalf("tmux check = %+v", c2)
+	allForUninstall, err := reg.ResolveForUninstall(t.Context(), "all")
+	if err != nil || len(allForUninstall) != 2 {
+		t.Fatalf("ResolveForUninstall(all) = (%v, %v), want 2 adapters", allForUninstall, err)
 	}
 }

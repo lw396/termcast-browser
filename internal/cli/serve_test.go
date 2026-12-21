@@ -1,42 +1,51 @@
 package cli
 
 import (
-	"slices"
+	"bytes"
+	"path/filepath"
+	"strings"
 	"testing"
-
-	"github.com/urfave/cli/v2"
 )
 
-func TestServeFlagsIncludeQUICAddrAndEnv(t *testing.T) {
-	for _, flag := range serveFlags() {
-		sf, ok := flag.(*cli.StringFlag)
-		if !ok || sf.Name != "quic-addr" {
-			continue
+func TestServeValidatesHWAccelFlagAndEnv(t *testing.T) {
+	t.Run("flag rejects invalid mode", func(t *testing.T) {
+		var stderr bytes.Buffer
+		err := runWithIO(t.Context(), []string{"termcast-browser", "serve", "--hwaccel", "bogus"}, appIO{stderr: &stderr})
+		if err == nil || !strings.Contains(err.Error(), "hwaccel") {
+			t.Fatalf("serve --hwaccel bogus error = %v, want hwaccel error", err)
 		}
-		if sf.Value != "" {
-			t.Fatalf("quic-addr default Value = %q, want empty string so daemon applies :9223/:0 fallback", sf.Value)
+	})
+
+	t.Run("env overrides hwaccel mode", func(t *testing.T) {
+		t.Setenv("TERMCAST_HWACCEL", "bogus")
+		var stderr bytes.Buffer
+		err := runWithIO(t.Context(), []string{"termcast-browser", "serve"}, appIO{stderr: &stderr})
+		if err == nil || !strings.Contains(err.Error(), "hwaccel") {
+			t.Fatalf("serve with TERMCAST_HWACCEL=bogus error = %v, want hwaccel error", err)
 		}
-		if !slices.Contains(sf.EnvVars, "TERMCAST_QUIC_ADDR") {
-			t.Fatalf("quic-addr EnvVars = %v, want TERMCAST_QUIC_ADDR", sf.EnvVars)
-		}
-		return
-	}
-	t.Fatal("serveFlags() missing --quic-addr flag")
+	})
 }
 
-func TestServeFlagsIncludeHWAccelAndEnv(t *testing.T) {
-	for _, flag := range serveFlags() {
-		sf, ok := flag.(*cli.StringFlag)
-		if !ok || sf.Name != "hwaccel" {
-			continue
+func TestServeValidatesCodecAndQUICAddrEnv(t *testing.T) {
+	t.Run("rejects invalid codec before browser ensure", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		var stderr bytes.Buffer
+		err := runWithIO(t.Context(), []string{"termcast-browser", "serve", "--codec", "invalid", "--no-auto-install"}, appIO{stderr: &stderr})
+		if err == nil || !strings.Contains(err.Error(), "unsupported codec") {
+			t.Fatalf("serve --codec invalid error = %v, want unsupported codec", err)
 		}
-		if sf.Value != "auto" {
-			t.Fatalf("hwaccel default Value = %q, want auto", sf.Value)
+	})
+
+	t.Run("TERMCAST_QUIC_ADDR is honored by serve", func(t *testing.T) {
+		t.Setenv("TERMCAST_QUIC_ADDR", "not-a-valid-udp-addr")
+		var stderr bytes.Buffer
+		err := runWithIO(t.Context(), []string{
+			"termcast-browser", "serve",
+			"--socket", filepath.Join(t.TempDir(), "s.sock"),
+			"--cdp-url", "ws://127.0.0.1:1/devtools/browser/fake",
+		}, appIO{stderr: &stderr})
+		if err == nil || !strings.Contains(err.Error(), "listen quic udp") {
+			t.Fatalf("serve with invalid TERMCAST_QUIC_ADDR error = %v, want listen quic udp error", err)
 		}
-		if !slices.Contains(sf.EnvVars, "TERMCAST_HWACCEL") {
-			t.Fatalf("hwaccel EnvVars = %v, want TERMCAST_HWACCEL", sf.EnvVars)
-		}
-		return
-	}
-	t.Fatal("serveFlags() missing --hwaccel flag")
+	})
 }

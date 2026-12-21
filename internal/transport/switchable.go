@@ -25,6 +25,7 @@ type SwitchableSession struct {
 	ctrlIn     chan protocol.ControlMessage
 	videoIn    chan VideoPacket
 	videoDrops chan struct{}
+	recvGate   gopVideoGate
 
 	done      chan struct{}
 	closeOnce sync.Once
@@ -36,7 +37,7 @@ type SwitchableSession struct {
 	upgradeDone  chan struct{}
 	deferredErr  error
 	closed       bool
-	upgradeCount int
+	priorDropped uint64
 }
 
 type PendingUpgrade struct {
@@ -69,14 +70,17 @@ func (s *SwitchableSession) Done() <-chan struct{} {
 func (s *SwitchableSession) VideoSendStats() VideoSendStats {
 	s.mu.Lock()
 	active := s.active
+	baseDropped := s.priorDropped
 	s.mu.Unlock()
 	if active == nil {
-		return VideoSendStats{}
+		return VideoSendStats{DroppedFrames: baseDropped}
 	}
 	if provider, ok := active.sess.(VideoSendStatsProvider); ok {
-		return provider.VideoSendStats()
+		st := provider.VideoSendStats()
+		st.DroppedFrames += baseDropped
+		return st
 	}
-	return VideoSendStats{}
+	return VideoSendStats{DroppedFrames: baseDropped}
 }
 
 func (s *SwitchableSession) SendVideo(ctx context.Context, pkt VideoPacket) error {
@@ -216,12 +220,16 @@ func (s *SwitchableSession) commitUpgrade(prev *sessionSlot, next Session) error
 	}
 
 	prevDrained := make(chan struct{})
+	if prev != nil {
+		if provider, ok := prev.sess.(VideoSendStatsProvider); ok {
+			s.priorDropped += provider.VideoSendStats().DroppedFrames
+		}
+	}
 	nextSlot := s.startSlot(next, prevDrained)
 	prev.upgraded.Store(true)
 	s.active = nextSlot
 	s.upgrading = false
 	s.deferredErr = nil
-	s.upgradeCount++
 	upgradeDone := s.upgradeDone
 	s.upgradeDone = nil
 	s.mu.Unlock()
@@ -339,12 +347,17 @@ func (s *SwitchableSession) pumpVideo(ctx context.Context, slot *sessionSlot) {
 			s.handleSlotErr(slot, err)
 			return
 		}
-		_ = enqueueLatestVideo(context.Background(), videoEnqueueTarget{
-			ch:    s.videoIn,
-			done:  s.done,
-			errFn: s.errState.get,
+		_ = s.recvGate.enqueue(context.Background(), videoEnqueueTarget{
+			ch:     s.videoIn,
+			done:   s.done,
+			errFn:  s.errState.get,
+			onDrop: s.notifyVideoDrop,
 		}, pkt)
 	}
+}
+
+func (s *SwitchableSession) notifyVideoDrop() {
+	notifyDrop(s.done, s.videoDrops)
 }
 
 func (s *SwitchableSession) pumpDrops(ctx context.Context, drops <-chan struct{}) {
@@ -358,10 +371,7 @@ func (s *SwitchableSession) pumpDrops(ctx context.Context, drops <-chan struct{}
 			if !ok {
 				return
 			}
-			select {
-			case s.videoDrops <- struct{}{}:
-			default:
-			}
+			s.notifyVideoDrop()
 		}
 	}
 }

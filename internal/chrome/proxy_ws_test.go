@@ -92,8 +92,8 @@ func assertUpstreamNoFocusLeak(t *testing.T, upstream *fakeUpstreamCDP) {
 func assertPageWSACL(t *testing.T, proxyAddr, ownTargetID string) {
 	t.Helper()
 	pageA := dialRawCDP(t, fmt.Sprintf("ws://%s/spaces/a/devtools/page/%s", proxyAddr, ownTargetID))
-	if resp := pageA.call("Page.bringToFront", nil); resp.Error != nil {
-		t.Fatalf("page WS Page.bringToFront error = %+v", resp.Error)
+	if resp := pageA.call("Page.bringToFront", nil); resp.Error != nil || string(resp.Result) != "{}" {
+		t.Fatalf("page WS Page.bringToFront = (result=%s, err=%+v), want result={}", string(resp.Result), resp.Error)
 	}
 	assertWSRejected404(t, fmt.Sprintf("ws://%s/spaces/a/devtools/page/user-tab-1", proxyAddr))
 	assertWSRejected404(t, fmt.Sprintf("ws://%s/spaces/b/devtools/page/%s", proxyAddr, ownTargetID))
@@ -105,7 +105,11 @@ func assertWSRejected404(t *testing.T, wsURL string) {
 	if err == nil {
 		t.Fatalf("dialing %s succeeded, want rejection", wsURL)
 	}
-	if resp != nil && resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("dial %s status = %d, want 404", wsURL, resp.StatusCode)
+	if resp == nil || resp.StatusCode != http.StatusNotFound {
+		status := 0
+		if resp != nil {
+			status = resp.StatusCode
+		}
+		t.Fatalf("dial %s status = %d (err=%v), want 404", wsURL, status, err)
 	}
 }

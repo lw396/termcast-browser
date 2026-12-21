@@ -136,6 +136,19 @@ func TestInputParserAppliesCanvasTransformAndDropsLetterboxClicks(t *testing.T) 
 	}
 }
 
+func TestScaleAspectFitRGBAToDoesNotCorruptAliasedSource(t *testing.T) {
+	src := makeQuadrantRGBA(8, 4)
+	tr := term.ComputeAspectFit(term.AspectFitInput{SrcW: 8, SrcH: 4, CanvasW: 4, CanvasH: 4})
+
+	out := term.ScaleAspectFitRGBATo(src.Data, src, tr)
+	if got := pixelAt(out, 0, 2); got[0] < 180 {
+		t.Fatalf("scaled left pixel = %v, want red (aliased buffer corrupted src)", got)
+	}
+	if got := pixelAt(src, 0, 0); got != ([4]byte{220, 20, 20, 255}) {
+		t.Fatalf("source pixel mutated to %v, want original red", got)
+	}
+}
+
 func makeQuadrantRGBA(w, h int) term.RGBAImage {
 	data := make([]byte, w*h*4)
 	for y := range h {

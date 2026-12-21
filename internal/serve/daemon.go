@@ -11,6 +11,7 @@ import (
 
 	"github.com/lw396/termcast-browser/internal/chrome"
 	"github.com/lw396/termcast-browser/internal/media"
+	"github.com/lw396/termcast-browser/internal/paths"
 	"github.com/lw396/termcast-browser/internal/protocol"
 	"github.com/lw396/termcast-browser/internal/transport"
 )
@@ -18,12 +19,9 @@ import (
 const (
 	DefaultCDPProxyAddr  = chrome.DefaultProxyListenAddr
 	handshakeTimeout     = 10 * time.Second
-	browserRetryDelay    = 150 * time.Millisecond
 	preemptNotifyTimeout = 200 * time.Millisecond
 	preemptGraceTimeout  = 150 * time.Millisecond
 )
-
-var errBrowserDisconnected = errors.New("serve: browser disconnected")
 
 type ViewingSession struct {
 	ClientHello      protocol.ClientHello
@@ -52,7 +50,6 @@ type DaemonConfig struct {
 }
 
 type activeSession struct {
-	session    transport.Session
 	switchable *transport.SwitchableSession
 	keyFrameCh chan struct{}
 	cancel     context.CancelFunc
@@ -64,30 +61,26 @@ func (a *activeSession) stop() {
 	if a.cancel != nil {
 		a.cancel()
 	}
-	if a.session != nil {
-		_ = a.session.Close()
+	if a.switchable != nil {
+		_ = a.switchable.Close()
 	}
 	<-a.done
 }
 
 func (a *activeSession) preempt() {
-	if a.session != nil {
+	if a.switchable != nil {
 		notifyCtx, cancel := context.WithTimeout(context.Background(), preemptNotifyTimeout)
-		err := a.session.SendControl(notifyCtx, protocol.ControlMessage{
+		err := a.switchable.SendControl(notifyCtx, protocol.ControlMessage{
 			Type: protocol.MessageTypeSessionPreempted,
 		})
 		cancel()
 		if err == nil {
-			var peerClosed <-chan struct{}
-			if a.switchable != nil {
-				peerClosed = a.switchable.Done()
-			}
 			timer := time.NewTimer(preemptGraceTimeout)
 			select {
 			case <-a.done:
 				timer.Stop()
 				return
-			case <-peerClosed:
+			case <-a.switchable.Done():
 				timer.Stop()
 			case <-timer.C:
 			}
@@ -116,9 +109,9 @@ type Daemon struct {
 }
 
 func NewDaemon(cfg DaemonConfig) (*Daemon, error) {
-	cfg.SocketPath = cmp.Or(cfg.SocketPath, DefaultSocketPath())
+	cfg.SocketPath = cmp.Or(cfg.SocketPath, paths.SocketPath())
 	cfg.CDPProxyAddr = cmp.Or(cfg.CDPProxyAddr, DefaultCDPProxyAddr)
-	cfg.UserDataDir = cmp.Or(cfg.UserDataDir, DefaultProfileDir())
+	cfg.UserDataDir = cmp.Or(cfg.UserDataDir, paths.ProfileDir())
 	cfg.Codec = cmp.Or(cfg.Codec, media.DefaultCodec)
 	if !media.IsSupportedCodec(cfg.Codec) {
 		return nil, fmt.Errorf("serve: unsupported codec %q", cfg.Codec)
@@ -204,7 +197,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		}()
 		defer func() {
 			cancelQUIC()
-			_ = quicSrv.Close()
+			d.closeQUICServer()
 			<-quicDone
 		}()
 	}
@@ -265,7 +258,7 @@ func (d *Daemon) syncProxyUpstream() {
 	if d.proxy == nil || d.browser == nil {
 		return
 	}
-	d.proxy.SetUpstream(cmp.Or(d.browser.BrowserWSURL(), d.browser.CDPAddr()))
+	d.proxy.SetUpstream(d.browser.Endpoint())
 }
 
 func (d *Daemon) watchProxyUpstream(ctx context.Context) {
@@ -298,9 +291,7 @@ func (d *Daemon) handleConnection(ctx context.Context, conn net.Conn) {
 		return
 	}
 
-	sw := transport.NewSwitchableSession(transport.NewStreamSession(conn))
-	current.switchable = sw
-	current.session = sw
+	current.switchable = transport.NewSwitchableSession(transport.NewStreamSession(conn))
 	d.runViewingSession(ctx, res, current)
 }
 
@@ -330,7 +321,7 @@ func (d *Daemon) runViewingSession(ctx context.Context, res transport.HandshakeR
 	defer func() {
 		cancel()
 		d.revokeQUICTokens(current)
-		_ = current.session.Close()
+		_ = current.switchable.Close()
 		d.clearActive(current)
 		close(current.done)
 	}()
@@ -347,7 +338,7 @@ func (d *Daemon) runViewingSession(ctx context.Context, res transport.HandshakeR
 	vs := &ViewingSession{
 		ClientHello:      res.Client,
 		ServerHello:      res.Server,
-		Session:          current.session,
+		Session:          current.switchable,
 		KeyFrameRequests: current.keyFrameCh,
 	}
 	handler := d.cfg.OnSession

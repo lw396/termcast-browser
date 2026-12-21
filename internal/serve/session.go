@@ -16,11 +16,12 @@ import (
 )
 
 const (
-	minPLIInterval      = 150 * time.Millisecond
-	dropRecoverDelay    = 120 * time.Millisecond
-	cdpInputTimeout     = 500 * time.Millisecond
-	cdpControlTimeout   = 2 * time.Second
+	browserRetryDelay = 150 * time.Millisecond
+	cdpInputTimeout   = 500 * time.Millisecond
+	cdpControlTimeout = 2 * time.Second
 )
+
+var errBrowserDisconnected = errors.New("serve: browser disconnected")
 
 type sessionStream struct {
 	sess             transport.Session
@@ -28,14 +29,15 @@ type sessionStream struct {
 	enc              media.Encoder
 	captureFormat    chrome.ScreencastFormat
 	keyFrameRequests <-chan struct{}
+	initialWidth     int
+	initialHeight    int
 }
 
 func (d *Daemon) serveBrowserSession(ctx context.Context, vs *ViewingSession) error {
 	for {
 		restarted := d.browser.Changed()
 		d.syncProxyUpstream()
-		cdpEndpoint := cmp.Or(d.browser.BrowserWSURL(), d.browser.CDPAddr())
-		err := d.attachAndStream(ctx, vs, cdpEndpoint)
+		err := d.attachAndStream(ctx, vs, d.browser.Endpoint())
 		if err == nil || ctx.Err() != nil {
 			return nil
 		}
@@ -68,7 +70,8 @@ func (d *Daemon) attachAndStream(ctx context.Context, vs *ViewingSession, cdpAdd
 		return err
 	}
 
-	enc, err := d.newSessionEncoder(vs, client)
+	width, height := resolveInitialVideoSize(vs, client)
+	enc, err := d.newSessionEncoder(vs, width, height)
 	if err != nil {
 		return err
 	}
@@ -84,27 +87,13 @@ func (d *Daemon) attachAndStream(ctx context.Context, vs *ViewingSession, cdpAdd
 		enc:              enc,
 		captureFormat:    captureFormat,
 		keyFrameRequests: vs.KeyFrameRequests,
+		initialWidth:     width,
+		initialHeight:    height,
 	})
 }
 
 func (d *Daemon) negotiatedCodec(vs *ViewingSession) media.Codec {
 	return media.Codec(cmp.Or(vs.ServerHello.Codec, string(d.cfg.Codec)))
-}
-
-func (d *Daemon) newSessionEncoder(vs *ViewingSession, client *chrome.Client) (media.Encoder, error) {
-	width := vs.ClientHello.Viewport.Width
-	height := vs.ClientHello.Viewport.Height
-	if focused, ok := client.FocusedPage(); ok && focused.Width > 0 && focused.Height > 0 {
-		width, height = focused.Width, focused.Height
-	}
-	return media.NewEncoder(media.EncoderConfig{
-		Codec:       d.negotiatedCodec(vs),
-		Width:       width,
-		Height:      height,
-		BitrateKbps: media.ViewportBaseBitrateKbps(width, height),
-		FFmpegBin:   d.cfg.FFmpegBin,
-		HWAccel:     d.cfg.HWAccel,
-	})
 }
 
 func applyInitialViewport(ctx context.Context, client *chrome.Client, vp protocol.Viewport) error {
@@ -142,18 +131,15 @@ func (d *Daemon) streamSession(ctx context.Context, stream sessionStream) error 
 
 	videoErrCh := make(chan error, 1)
 	wg.Go(func() {
-		err := pumpCapturedFrames(streamCtx, framePump{
+		defer cancel()
+		videoErrCh <- pumpCapturedFrames(streamCtx, framePump{
 			sess:             stream.sess,
 			frames:           frames,
 			enc:              stream.enc,
 			keyFrameRequests: stream.keyFrameRequests,
 			pliRequests:      pliCh,
-			bitrateCtrl:      newSessionBitrateController(stream.enc, stream.client),
+			bitrateCtrl:      newSessionBitrateController(stream.enc, stream.initialWidth, stream.initialHeight),
 		})
-		videoErrCh <- err
-		if err != nil {
-			cancel()
-		}
 	})
 
 	ctrlErr := d.pumpControlMessages(streamCtx, stream.sess, stream.client, pliCh)
@@ -162,6 +148,16 @@ func (d *Daemon) streamSession(ctx context.Context, stream sessionStream) error 
 
 	if browserDropped.Load() && ctx.Err() == nil {
 		return errBrowserDisconnected
+	}
+	select {
+	case <-stream.client.Done():
+		if ctx.Err() == nil {
+			return errBrowserDisconnected
+		}
+	default:
+	}
+	if errors.Is(ctrlErr, errBrowserDisconnected) && ctx.Err() == nil {
+		return ctrlErr
 	}
 	if videoErr := <-videoErrCh; videoErr != nil && ctx.Err() == nil {
 		return videoErr
@@ -178,188 +174,13 @@ func watchBrowserDrop(ctx context.Context, done <-chan struct{}, dropped *atomic
 	}
 }
 
-type framePump struct {
-	sess             transport.Session
-	frames           <-chan chrome.CapturedFrame
-	enc              media.Encoder
-	keyFrameRequests <-chan struct{}
-	pliRequests      <-chan struct{}
-	bitrateCtrl      *media.BitrateController
-}
-
-func newSessionBitrateController(enc media.Encoder, client *chrome.Client) *media.BitrateController {
-	if _, ok := enc.(media.BitrateSetter); !ok {
-		return nil
-	}
-	var w, h int
-	if focused, ok := client.FocusedPage(); ok {
-		w, h = focused.Width, focused.Height
-	}
-	return media.NewBitrateController(media.BitrateConfig{}, w, h)
-}
-
-type bitrateFeedback struct {
-	ctrl        *media.BitrateController
-	setter      media.BitrateSetter
-	stats       transport.VideoSendStatsProvider
-	prevDropped uint64
-}
-
-func newBitrateFeedback(p framePump) *bitrateFeedback {
-	if p.bitrateCtrl == nil {
-		return nil
-	}
-	setter, ok := p.enc.(media.BitrateSetter)
-	if !ok {
-		return nil
-	}
-	fb := &bitrateFeedback{
-		ctrl:   p.bitrateCtrl,
-		setter: setter,
-	}
-	if stats, ok := p.sess.(transport.VideoSendStatsProvider); ok {
-		fb.stats = stats
-		fb.prevDropped = stats.VideoSendStats().DroppedFrames
-	}
-	return fb
-}
-
-func (f *bitrateFeedback) observe(frame chrome.CapturedFrame, sendDur time.Duration) {
-	if f == nil {
-		return
-	}
-	obs := media.SendObservation{
-		Width:        frame.Width,
-		Height:       frame.Height,
-		SendDuration: sendDur,
-	}
-	if f.stats != nil {
-		st := f.stats.VideoSendStats()
-		obs.QueuedFrames = st.QueuedFrames
-		obs.QueueCapacity = st.QueueCapacity
-		if st.DroppedFrames >= f.prevDropped {
-			obs.DroppedFrames = st.DroppedFrames - f.prevDropped
-		} else {
-			obs.DroppedFrames = st.DroppedFrames
-		}
-		f.prevDropped = st.DroppedFrames
-	}
-	if target, changed := f.ctrl.Observe(obs); changed {
-		f.setter.SetBitrate(target)
-	}
-}
-
-func pumpCapturedFrames(ctx context.Context, p framePump) error {
-	var lastFrame *chrome.CapturedFrame
-	var lastPLI time.Time
-	feedback := newBitrateFeedback(p)
-	prevDropped := currentDroppedVideoFrames(p.sess)
-	recoverTimer := time.NewTimer(time.Hour)
-	recoverTimer.Stop()
-	defer recoverTimer.Stop()
-	recoverPending := false
-
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-p.keyFrameRequests:
-			recoverPending = false
-			recoverTimer.Stop()
-			if err := forceAndReencodeKeyFrame(ctx, p.sess, p.enc, lastFrame); err != nil {
-				return err
-			}
-			prevDropped = currentDroppedVideoFrames(p.sess)
-		case <-p.pliRequests:
-			if time.Since(lastPLI) < minPLIInterval {
-				continue
-			}
-			lastPLI = time.Now()
-			recoverPending = false
-			recoverTimer.Stop()
-			if err := forceAndReencodeKeyFrame(ctx, p.sess, p.enc, lastFrame); err != nil {
-				return err
-			}
-			prevDropped = currentDroppedVideoFrames(p.sess)
-		case <-recoverTimer.C:
-			if !recoverPending {
-				continue
-			}
-			recoverPending = false
-			if err := forceAndReencodeKeyFrame(ctx, p.sess, p.enc, lastFrame); err != nil {
-				return err
-			}
-			prevDropped = currentDroppedVideoFrames(p.sess)
-		case captured, ok := <-p.frames:
-			if !ok {
-				return nil
-			}
-			frameCopy := captured
-			lastFrame = &frameCopy
-			sendDur, err := encodeAndSendFrame(ctx, p.sess, p.enc, captured)
-			if err != nil {
-				return err
-			}
-			feedback.observe(captured, sendDur)
-			if cur := currentDroppedVideoFrames(p.sess); cur > prevDropped {
-				prevDropped = cur
-				if !recoverPending {
-					recoverPending = true
-					recoverTimer.Reset(dropRecoverDelay)
-				}
-			}
-		}
-	}
-}
-
-func currentDroppedVideoFrames(sess transport.Session) uint64 {
-	provider, ok := sess.(transport.VideoSendStatsProvider)
-	if !ok {
-		return 0
-	}
-	return provider.VideoSendStats().DroppedFrames
-}
-
-func forceAndReencodeKeyFrame(ctx context.Context, sess transport.Session, enc media.Encoder, lastFrame *chrome.CapturedFrame) error {
-	if req, ok := enc.(media.KeyFrameRequester); ok {
-		req.RequestKeyFrame()
-	}
-	if lastFrame == nil {
-		return nil
-	}
-	_, err := encodeAndSendFrame(ctx, sess, enc, *lastFrame)
-	return err
-}
-
-func encodeAndSendFrame(ctx context.Context, sess transport.Session, enc media.Encoder, captured chrome.CapturedFrame) (time.Duration, error) {
-	pkt, err := enc.Encode(&media.Frame{
-		Width:     captured.Width,
-		Height:    captured.Height,
-		Stride:    captured.Width * 4,
-		Format:    media.PixelFormatRGBA,
-		Data:      captured.Data,
-		Timestamp: captured.Timestamp,
-	})
-	if err != nil {
-		return 0, err
-	}
-	sendStart := time.Now()
-	err = sess.SendVideo(ctx, transport.VideoPacket{
-		Codec:     string(pkt.Codec),
-		Data:      pkt.Data,
-		Timestamp: pkt.Timestamp,
-		KeyFrame:  pkt.KeyFrame,
-	})
-	return time.Since(sendStart), err
-}
-
 func (d *Daemon) pumpControlMessages(ctx context.Context, sess transport.Session, client *chrome.Client, pliCh chan<- struct{}) error {
 	for {
 		msg, err := sess.RecvControl(ctx)
 		if err != nil {
 			return err
 		}
-		if err := d.handleControlMessage(ctx, msg, client, pliCh); err != nil {
+		if err := handleControlMessage(ctx, msg, client, pliCh); err != nil {
 			if errors.Is(err, chrome.ErrClientClosed) {
 				return fmt.Errorf("%w: %w", errBrowserDisconnected, err)
 			}
@@ -376,7 +197,7 @@ func callWithTimeout(ctx context.Context, timeout time.Duration, fn func(context
 	return fn(callCtx)
 }
 
-func (d *Daemon) handleControlMessage(ctx context.Context, msg protocol.ControlMessage, client *chrome.Client, pliCh chan<- struct{}) error {
+func handleControlMessage(ctx context.Context, msg protocol.ControlMessage, client *chrome.Client, pliCh chan<- struct{}) error {
 	switch msg.Type {
 	case protocol.MessageTypeMouse:
 		if msg.Mouse == nil {
@@ -404,10 +225,10 @@ func (d *Daemon) handleControlMessage(ctx context.Context, msg protocol.ControlM
 		}
 		return callWithTimeout(ctx, cdpControlTimeout, func(c context.Context) error { return handleTabControl(c, client, *msg.Tab) })
 	case protocol.MessageTypeTakeover:
-		if msg.Takeover == nil || d.proxy == nil {
+		if msg.Takeover == nil {
 			return nil
 		}
-		return d.proxy.SetAgentPaused(msg.Takeover.Space, msg.Takeover.Paused)
+		return client.SetAgentPaused(msg.Takeover.Space, msg.Takeover.Paused)
 	case protocol.MessageTypePaste:
 		if msg.Paste == nil || msg.Paste.Text == "" {
 			return nil

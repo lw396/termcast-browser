@@ -46,11 +46,11 @@ func TestCLIVersionFlagsOutputInjectedVersion(t *testing.T) {
 	for _, flag := range []string{"--version", "-v"} {
 		t.Run(flag, func(t *testing.T) {
 			var out bytes.Buffer
-			if err := RunWithWriter(t.Context(), []string{"termcast-browser", flag}, &out); err != nil {
-				t.Fatalf("RunWithWriter(%s) error = %v", flag, err)
+			if err := runWithIO(t.Context(), []string{"termcast-browser", flag}, appIO{stdout: &out}); err != nil {
+				t.Fatalf("runWithIO(%s) error = %v", flag, err)
 			}
 			if got := out.String(); got != want {
-				t.Fatalf("RunWithWriter(%s) output = %q, want %q", flag, got, want)
+				t.Fatalf("runWithIO(%s) output = %q, want %q", flag, got, want)
 			}
 		})
 	}

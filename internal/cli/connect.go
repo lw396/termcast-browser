@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 
+	"github.com/lw396/termcast-browser/internal/paths"
 	"github.com/lw396/termcast-browser/internal/serve"
 	"github.com/lw396/termcast-browser/internal/setup"
 	"github.com/urfave/cli/v2"
@@ -19,7 +20,7 @@ func connectCommand() *cli.Command {
 			&cli.StringFlag{
 				Name:  "socket",
 				Usage: "Local Unix Domain Socket path of the Host Daemon",
-				Value: serve.DefaultSocketPath(),
+				Value: paths.SocketPath(),
 			},
 			&cli.BoolFlag{
 				Name:  "no-autostart",
@@ -62,11 +63,12 @@ func runConnect(c *cli.Context) error {
 	}
 
 	return serve.RunConnect(c.Context, serve.ConnectConfig{
-		SocketPath: sockPath,
-		AutoStart:  autoStart,
-		Stdin:      stdin,
-		Stdout:     stdout,
-		OnDownEOF:  onDownEOF,
+		SocketPath:    sockPath,
+		AutoStart:     autoStart,
+		NoAutoInstall: noAutoInstall,
+		Stdin:         stdin,
+		Stdout:        stdout,
+		OnDownEOF:     onDownEOF,
 		BeforeAutostart: func(ctx context.Context) error {
 			_, err := setup.EnsureDependencies(ctx, setup.EnsureOptions{
 				NeedBrowser:   true,

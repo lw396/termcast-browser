@@ -144,7 +144,7 @@ func runPluginSetup(ctx context.Context, w io.Writer, sel setupSelection) error 
 }
 
 func runPluginUninstall(ctx context.Context, w io.Writer, reg *plugin.Registry, sel setupSelection) error {
-	adapters, err := resolveUninstallAdapters(ctx, reg, sel.pluginSpec)
+	adapters, err := reg.ResolveForUninstall(ctx, sel.pluginSpec)
 	if err != nil {
 		return err
 	}
@@ -163,14 +163,6 @@ func runPluginUninstall(ctx context.Context, w io.Writer, reg *plugin.Registry, 
 		_, _ = fmt.Fprintf(w, "Plugins: nothing to uninstall\n")
 	}
 	return nil
-}
-
-func resolveUninstallAdapters(ctx context.Context, reg *plugin.Registry, spec string) ([]plugin.Adapter, error) {
-	trimmed := strings.ToLower(strings.TrimSpace(spec))
-	if trimmed == "" || trimmed == "all" {
-		return reg.All(), nil
-	}
-	return reg.Resolve(ctx, trimmed)
 }
 
 func printSetupSummary(w io.Writer, res setup.EnsureResult, sel setupSelection) {

@@ -16,13 +16,38 @@ import (
 	"strings"
 
 	"github.com/lw396/termcast-browser/internal/chrome"
+	"github.com/lw396/termcast-browser/internal/paths"
 )
 
 const (
+	EnvChromeBaseURL     = "TERMCAST_CHROME_BASE_URL"
+	DefaultChromeBaseURL = "https://googlechromelabs.github.io/chrome-for-testing"
+
 	cftManifestFilename = "last-known-good-versions-with-downloads.json"
 	maxManifestBytes    = 8 << 20
-	maxChecksumBytes    = 256 << 10
 )
+
+func ChromeBaseURL() string {
+	if raw := strings.TrimSpace(os.Getenv(EnvChromeBaseURL)); raw != "" {
+		return strings.TrimRight(raw, "/")
+	}
+	return DefaultChromeBaseURL
+}
+
+func ChromePlatform(goos, goarch string) (string, error) {
+	switch goos + "/" + goarch {
+	case "linux/amd64":
+		return "linux64", nil
+	case "linux/arm64":
+		return "linux-arm64", nil
+	case "darwin/amd64":
+		return "mac-x64", nil
+	case "darwin/arm64":
+		return "mac-arm64", nil
+	default:
+		return "", fmt.Errorf("setup: unsupported Chrome for Testing platform %s/%s", goos, goarch)
+	}
+}
 
 type ChromeOptions struct {
 	BaseURL       string
@@ -87,7 +112,7 @@ func EnsureBrowser(ctx context.Context, opts ChromeOptions) (string, error) {
 		return "", err
 	}
 
-	browsersDir := cmp.Or(opts.BrowsersDir, BrowsersDir())
+	browsersDir := cmp.Or(opts.BrowsersDir, paths.BrowsersDir())
 	return downloadAndInstallChrome(ctx, opts, chromeInstallSpec{
 		browsersDir: browsersDir,
 		version:     rel.version,
@@ -151,13 +176,13 @@ func extractChromeArchive(ctx context.Context, browsersDir, archivePath, version
 		return "", err
 	}
 
-	targetDir := filepath.Join(browsersDir, "chrome-"+version)
+	targetDir := chrome.ManagedVersionDir(browsersDir, version)
 	if err := replaceDirectory(stageDir, targetDir); err != nil {
 		return "", err
 	}
 	installed = true
 
-	binPath := findExtractedChromeBinary(targetDir)
+	binPath := chrome.FindExtractedManagedBinary(targetDir)
 	if binPath == "" {
 		return "", fmt.Errorf("setup: extracted Chrome archive in %s does not contain an executable browser binary", targetDir)
 	}
@@ -272,12 +297,12 @@ func extractZipEntry(f *zip.File, cleanDest string) error {
 		return err
 	}
 	if f.Mode()&os.ModeSymlink != 0 {
-		return extractZipSymlink(f, targetPath)
+		return extractZipSymlink(f, targetPath, cleanDest)
 	}
 	return extractZipFile(f, targetPath)
 }
 
-func extractZipSymlink(f *zip.File, targetPath string) error {
+func extractZipSymlink(f *zip.File, targetPath, cleanDest string) error {
 	rc, err := f.Open()
 	if err != nil {
 		return err
@@ -288,8 +313,17 @@ func extractZipSymlink(f *zip.File, targetPath string) error {
 	if err != nil {
 		return err
 	}
+	linkTarget := string(linkBytes)
+	resolved := linkTarget
+	if !filepath.IsAbs(resolved) {
+		resolved = filepath.Join(filepath.Dir(targetPath), linkTarget)
+	}
+	rel, err := filepath.Rel(cleanDest, filepath.Clean(resolved))
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("setup: archive symlink %q -> %q escapes target directory", f.Name, linkTarget)
+	}
 	_ = os.Remove(targetPath)
-	return os.Symlink(string(linkBytes), targetPath)
+	return os.Symlink(linkTarget, targetPath)
 }
 
 func extractZipFile(f *zip.File, targetPath string) error {
@@ -332,58 +366,4 @@ func replaceDirectory(stageDir, targetDir string) error {
 		return fmt.Errorf("setup: install %s: %w", targetDir, err)
 	}
 	return nil
-}
-
-func findExtractedChromeBinary(versionDir string) string {
-	candidates := []string{
-		filepath.Join("chrome-linux64", "chrome"),
-		filepath.Join("chrome-linux-arm64", "chrome"),
-		filepath.Join("chrome-linux", "chrome"),
-		filepath.Join("chrome-mac-arm64", "Google Chrome for Testing.app", "Contents", "MacOS", "Google Chrome for Testing"),
-		filepath.Join("chrome-mac-x64", "Google Chrome for Testing.app", "Contents", "MacOS", "Google Chrome for Testing"),
-		"chrome",
-	}
-	for _, rel := range candidates {
-		p := filepath.Join(versionDir, rel)
-		if info, err := os.Stat(p); err == nil && !info.IsDir() {
-			return p
-		}
-	}
-	return ""
-}
-
-type httpResponse struct {
-	body   []byte
-	status int
-}
-
-func httpGetBytes(ctx context.Context, client *http.Client, url string, maxBytes int64) ([]byte, error) {
-	res, err := httpGetOptional(ctx, client, url, maxBytes)
-	if err != nil {
-		return nil, err
-	}
-	if res.status != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d from %s", res.status, url)
-	}
-	return res.body, nil
-}
-
-func httpGetOptional(ctx context.Context, client *http.Client, url string, maxBytes int64) (httpResponse, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return httpResponse{}, err
-	}
-	req.Header.Set("User-Agent", defaultDownloadUserAgent)
-
-	resp, err := cmp.Or(client, http.DefaultClient).Do(req)
-	if err != nil {
-		return httpResponse{}, normalizeCancelErr(ctx, err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
-	if err != nil {
-		return httpResponse{status: resp.StatusCode}, normalizeCancelErr(ctx, err)
-	}
-	return httpResponse{body: body, status: resp.StatusCode}, nil
 }

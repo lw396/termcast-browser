@@ -47,7 +47,7 @@ type StreamSession struct {
 	writeStopped    atomic.Bool
 	writerDone      chan struct{}
 	writeHalfClosed atomic.Bool
-	writeCloseErr   sessionErrState
+	writeCloseErr   error
 	errState        sessionErrState
 	droppedVideoOut atomic.Uint64
 }
@@ -74,30 +74,16 @@ func (s *StreamSession) VideoDrops() <-chan struct{} {
 }
 
 func (s *StreamSession) notifyVideoDrop() {
-	select {
-	case <-s.done:
-		return
-	default:
-	}
-	select {
-	case s.videoDrops <- struct{}{}:
-	default:
-	}
+	notifyDrop(s.done, s.videoDrops)
 }
 
 func (s *StreamSession) SendVideo(ctx context.Context, pkt VideoPacket) error {
-	if len(pkt.Codec) > 255 {
-		return fmt.Errorf("video codec name too long: %d", len(pkt.Codec))
+	cloned, err := cloneValidatedVideoPacket(pkt)
+	if err != nil {
+		return err
 	}
 	if err := s.checkSendable(ctx); err != nil {
 		return err
-	}
-
-	cloned := VideoPacket{
-		Codec:     pkt.Codec,
-		Data:      bytes.Clone(pkt.Data),
-		Timestamp: pkt.Timestamp,
-		KeyFrame:  pkt.KeyFrame,
 	}
 	return s.sendGate.enqueue(ctx, videoEnqueueTarget{
 		ch:          s.videoOut,
@@ -161,10 +147,7 @@ func (s *StreamSession) FlushAndCloseWrite(ctx context.Context) (bool, error) {
 		if !s.writeHalfClosed.Load() {
 			return false, nil
 		}
-		if err := s.writeCloseErr.get(); !errors.Is(err, ErrSessionClosed) {
-			return true, err
-		}
-		return true, nil
+		return true, s.writeCloseErr
 	case <-s.done:
 		return false, nil
 	case <-ctx.Done():
@@ -272,9 +255,7 @@ func (s *StreamSession) finishWriteShutdown(bw *bufio.Writer) {
 	}
 	if wc, ok := s.conn.(writeCloser); ok {
 		s.writeHalfClosed.Store(true)
-		if err := wc.CloseWrite(); err != nil {
-			s.writeCloseErr.record(err)
-		}
+		s.writeCloseErr = wc.CloseWrite()
 	}
 }
 

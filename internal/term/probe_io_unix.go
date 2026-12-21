@@ -11,8 +11,11 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
 	xterm "golang.org/x/term"
 )
+
+const probePollSlice = 25 * time.Millisecond
 
 func enterProbeTTY(f *os.File) func() {
 	if f == nil {
@@ -76,6 +79,9 @@ func setRawNonblock(rawConn syscall.RawConn) (func(), error) {
 
 func pollRawRead(ctx context.Context, rawConn syscall.RawConn, deadline time.Time, buf []byte) (int, error) {
 	for {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
 		var n int
 		var readErr error
 		if err := rawConn.Control(func(fd uintptr) {
@@ -95,8 +101,31 @@ func pollRawRead(ctx context.Context, rawConn syscall.RawConn, deadline time.Tim
 		if !errors.Is(readErr, syscall.EAGAIN) && !errors.Is(readErr, syscall.EWOULDBLOCK) {
 			return 0, readErr
 		}
-		if err := waitProbePollTick(ctx, deadline); err != nil {
+		if err := waitFDReadable(ctx, rawConn, deadline); err != nil {
 			return 0, err
 		}
 	}
+}
+
+func waitFDReadable(ctx context.Context, rawConn syscall.RawConn, deadline time.Time) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return errProbeTimeout
+	}
+	waitMs := max(int(min(remaining, probePollSlice).Milliseconds()), 1)
+
+	var pollErr error
+	if err := rawConn.Control(func(fd uintptr) {
+		fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+		_, pollErr = unix.Poll(fds, waitMs)
+	}); err != nil {
+		return err
+	}
+	if pollErr != nil && !errors.Is(pollErr, unix.EINTR) {
+		return pollErr
+	}
+	return nil
 }

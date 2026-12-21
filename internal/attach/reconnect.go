@@ -65,7 +65,8 @@ func (p ReconnectPolicy) Delay(attempt int) time.Duration {
 }
 
 type reconnectedSession struct {
-	sess        transport.Session
+	sw          *transport.SwitchableSession
+	hello       protocol.ServerHello
 	dec         media.Decoder
 	quicUpgrade func(context.Context)
 	cancel      context.CancelFunc
@@ -89,31 +90,6 @@ const (
 	reconnectAbort
 )
 
-func (v *viewerRuntime) run(ctx context.Context) error {
-	defer v.stopToast()
-	defer v.closeSessionCancel()
-	defer v.closeDecoder()
-
-	_ = v.topBar.Render()
-
-	for {
-		outcome, err := v.runSession(ctx)
-		switch outcome {
-		case sessionEndExit, sessionEndPreempted:
-			return nil
-		case sessionEndFatal:
-			return err
-		case sessionEndDisconnected:
-			if v.reconnect == nil || ctx.Err() != nil {
-				return nil
-			}
-			if !v.reconnectLoop(ctx) {
-				return nil
-			}
-		}
-	}
-}
-
 func (v *viewerRuntime) reconnectLoop(ctx context.Context) bool {
 	prevPageID := v.currentFocusedPageID()
 	v.exitAddressFocusIfNeeded()
@@ -125,13 +101,14 @@ func (v *viewerRuntime) reconnectLoop(ctx context.Context) bool {
 			return false
 		}
 
-		v.showPersistentToast(reconnectingNowText, true)
-		next, action := v.dialReconnect(ctx, policy.DialTimeout)
+		v.toast.showPersistent(reconnectingNowText, true)
+		dialedVP := v.currentViewport()
+		next, action := v.dialReconnect(ctx, dialedVP, policy.DialTimeout)
 		if action == reconnectAbort {
 			return false
 		}
 		if next != nil {
-			v.applyReconnectedSession(*next, prevPageID)
+			v.applyReconnectedSession(ctx, *next, prevPageID, dialedVP)
 			return true
 		}
 	}
@@ -139,7 +116,7 @@ func (v *viewerRuntime) reconnectLoop(ctx context.Context) bool {
 
 func (v *viewerRuntime) waitReconnectDelay(ctx context.Context, delay, tickInterval time.Duration) reconnectAction {
 	deadline := time.Now().Add(delay)
-	v.showPersistentToast(formatReconnectWaitToast(delay), true)
+	v.toast.showPersistent(formatReconnectWaitToast(delay), true)
 
 	waitTimer := time.NewTimer(delay)
 	defer waitTimer.Stop()
@@ -154,7 +131,7 @@ func (v *viewerRuntime) waitReconnectDelay(ctx context.Context, delay, tickInter
 			return reconnectRetry
 		case <-ticker.C:
 			if rem := time.Until(deadline); rem > 0 {
-				v.showPersistentToast(formatReconnectWaitToast(rem), true)
+				v.toast.showPersistent(formatReconnectWaitToast(rem), true)
 			}
 		case ws, ok := <-v.resizeCh:
 			if !ok {
@@ -182,13 +159,12 @@ type dialReconnectResult struct {
 	err  error
 }
 
-func (v *viewerRuntime) dialReconnect(ctx context.Context, timeout time.Duration) (*reconnectedSession, reconnectAction) {
+func (v *viewerRuntime) dialReconnect(ctx context.Context, vp protocol.Viewport, timeout time.Duration) (*reconnectedSession, reconnectAction) {
 	connCtx, cancelConn := context.WithCancel(ctx)
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 
 	resCh := make(chan dialReconnectResult, 1)
-	vp := v.currentViewport()
 	go func() {
 		next, err := v.reconnect(connCtx, vp)
 		resCh <- dialReconnectResult{next: next, err: err}
@@ -205,11 +181,11 @@ func (v *viewerRuntime) dialReconnect(ctx context.Context, timeout time.Duration
 			return &res.next, reconnectRetry
 		case <-timer.C:
 			cancelConn()
-			drainAbortedDial(resCh)
+			go drainAbortedDial(resCh)
 			return nil, reconnectRetry
 		case <-ctx.Done():
 			cancelConn()
-			drainAbortedDial(resCh)
+			go drainAbortedDial(resCh)
 			return nil, reconnectAbort
 		case ws, ok := <-v.resizeCh:
 			if !ok {
@@ -224,7 +200,7 @@ func (v *viewerRuntime) dialReconnect(ctx context.Context, timeout time.Duration
 			}
 			if action, handled := v.handleReconnectInput(chunk.data, false); handled && action == reconnectAbort {
 				cancelConn()
-				drainAbortedDial(resCh)
+				go drainAbortedDial(resCh)
 				return nil, reconnectAbort
 			}
 			if chunk.err != nil {
@@ -239,8 +215,8 @@ func drainAbortedDial(resCh <-chan dialReconnectResult) {
 	if res.err != nil {
 		return
 	}
-	if res.next.sess != nil {
-		_ = res.next.sess.Close()
+	if res.next.sw != nil {
+		_ = res.next.sw.Close()
 	}
 	if res.next.dec != nil {
 		_ = res.next.dec.Close()
@@ -276,14 +252,18 @@ func isRetryNowEvent(ev term.InputEvent) bool {
 	return k.Key == "r" || k.Key == "R"
 }
 
-func (v *viewerRuntime) applyReconnectedSession(next reconnectedSession, prevPageID string) {
+func (v *viewerRuntime) applyReconnectedSession(ctx context.Context, next reconnectedSession, prevPageID string, dialedVP protocol.Viewport) {
 	v.closeSessionCancel()
 	v.closeDecoder()
-	v.sess = next.sess
+	if v.acceptSession != nil {
+		v.acceptSession(next.sw, next.hello)
+	}
+	v.sess = next.sw
 	v.dec = next.dec
 	v.quicUpgrade = next.quicUpgrade
 	v.sessCancel = next.cancel
 	v.preempted.Store(false)
+	v.parser.Reset()
 
 	v.pliMu.Lock()
 	v.lastPLI = time.Time{}
@@ -292,9 +272,17 @@ func (v *viewerRuntime) applyReconnectedSession(next reconnectedSession, prevPag
 	v.stateMu.Lock()
 	v.pendingRestorePageID = prevPageID
 	v.lastFrame = nil
+	v.lastZoom = 0
+	curVP := v.viewport
 	v.stateMu.Unlock()
 
-	v.clearToast()
+	if curVP.Width > 0 && curVP.Height > 0 && curVP != dialedVP {
+		_ = v.sess.SendControl(ctx, protocol.ControlMessage{
+			Type:   protocol.MessageTypeResize,
+			Resize: &curVP,
+		})
+	}
+	v.toast.clear()
 }
 
 func (v *viewerRuntime) maybeRestoreFocusedPage(ctx context.Context, state protocol.WorkspaceState) {
@@ -340,35 +328,4 @@ func (v *viewerRuntime) currentViewport() protocol.Viewport {
 	v.stateMu.Lock()
 	defer v.stateMu.Unlock()
 	return v.viewport
-}
-
-func (v *viewerRuntime) showPersistentToast(text string, alert bool) {
-	v.toastMu.Lock()
-	defer v.toastMu.Unlock()
-	if v.toastStopped {
-		return
-	}
-	v.cancelCtrlCQuitHintLocked()
-	v.toastSeq++
-	if v.toastTimer != nil {
-		v.toastTimer.Stop()
-		v.toastTimer = nil
-	}
-	v.topBar.SetToast(text, alert)
-	_ = v.topBar.Render()
-}
-
-func (v *viewerRuntime) clearToast() {
-	v.toastMu.Lock()
-	defer v.toastMu.Unlock()
-	if v.toastStopped {
-		return
-	}
-	v.toastSeq++
-	if v.toastTimer != nil {
-		v.toastTimer.Stop()
-		v.toastTimer = nil
-	}
-	v.topBar.ClearToast()
-	_ = v.topBar.Render()
 }

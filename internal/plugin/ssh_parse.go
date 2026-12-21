@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-const sshValueOptions = "BbcDEeFIiJLlmoOpQRSWw"
+const sshValueOptions = "BbcDEeFIiJLlmoOpPQRSWw"
 
 func IsSSHBinary(arg0 string) bool {
 	if arg0 == "" {

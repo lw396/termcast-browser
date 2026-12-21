@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/lw396/termcast-browser/internal/paths"
 )
 
 const (
@@ -32,7 +34,7 @@ func (a *HerdrAdapter) ConfigPath() string {
 	if custom := strings.TrimSpace(os.Getenv("HERDR_CONFIG_PATH")); custom != "" {
 		return custom
 	}
-	return filepath.Join(userConfigDir(), "herdr", "config.toml")
+	return filepath.Join(paths.ConfigDir(), "herdr", "config.toml")
 }
 
 func (a *HerdrAdapter) Detect(_ context.Context) DetectResult {
@@ -48,7 +50,6 @@ func (a *HerdrAdapter) Detect(_ context.Context) DetectResult {
 		return DetectResult{
 			Detected:   true,
 			ConfigPath: cfgPath,
-			Reason:     "HERDR_ENV=1",
 		}
 	}
 	return DetectResult{
@@ -86,7 +87,7 @@ func (a *HerdrAdapter) Install(_ context.Context, opts InstallOptions) (InstallR
 	if !edit.Changed {
 		return res, nil
 	}
-	backupPath, err := ApplyConfigEdit(cfgPath, edit.Content, false)
+	backupPath, err := ApplyConfigEdit(cfgPath, edit.Content)
 	if err != nil {
 		return InstallResult{}, err
 	}
@@ -120,7 +121,7 @@ func (a *HerdrAdapter) Uninstall(_ context.Context, opts UninstallOptions) (Unin
 	if !edit.Changed {
 		return res, nil
 	}
-	backupPath, err := RemoveOrWriteConfig(cfgPath, edit.Content, false)
+	backupPath, err := RemoveOrWriteConfig(cfgPath, edit.Content)
 	if err != nil {
 		return UninstallResult{}, err
 	}

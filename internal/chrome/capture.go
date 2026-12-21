@@ -100,6 +100,7 @@ type captureRunner struct {
 	opts        CaptureOptions
 	box         *latestFrameBox
 	out         chan CapturedFrame
+	wg          sync.WaitGroup
 }
 
 func (r *captureRunner) currentSession() (string, uint64) {
@@ -108,22 +109,19 @@ func (r *captureRunner) currentSession() (string, uint64) {
 	return r.session, r.gen
 }
 
-func (r *captureRunner) swapSession(next string) (string, uint64) {
+func (r *captureRunner) swapSession(next string) string {
 	r.mu.Lock()
 	prev := r.session
 	r.session = next
 	r.gen++
-	gen := r.gen
 	r.mu.Unlock()
-	return prev, gen
+	return prev
 }
 
-func (r *captureRunner) bumpGeneration() uint64 {
+func (r *captureRunner) bumpGeneration() {
 	r.mu.Lock()
 	r.gen++
-	gen := r.gen
 	r.mu.Unlock()
-	return gen
 }
 
 func (r *captureRunner) markReceived(sessionID string, gen uint64) bool {
@@ -153,9 +151,9 @@ func (r *captureRunner) isCurrentReceived() bool {
 }
 
 func (c *Client) CaptureScreenshot(ctx context.Context) (CapturedFrame, error) {
-	sessionID := c.focusedSessionID()
-	if sessionID == "" {
-		return CapturedFrame{}, errNoFocusedPage
+	sessionID, err := c.requireFocusedSession()
+	if err != nil {
+		return CapturedFrame{}, err
 	}
 	return c.captureScreenshotForSession(ctx, sessionID)
 }
@@ -184,9 +182,9 @@ func (c *Client) StartCapture(ctx context.Context) (<-chan CapturedFrame, error)
 }
 
 func (c *Client) StartCaptureWithOptions(ctx context.Context, opts CaptureOptions) (<-chan CapturedFrame, error) {
-	sessionID := c.focusedSessionID()
-	if sessionID == "" {
-		return nil, errNoFocusedPage
+	sessionID, err := c.requireFocusedSession()
+	if err != nil {
+		return nil, err
 	}
 
 	runner := &captureRunner{
@@ -209,9 +207,8 @@ func (c *Client) StartCaptureWithOptions(ctx context.Context, opts CaptureOption
 	}
 
 	captureCtx, cancel := context.WithCancel(ctx)
-	var wg sync.WaitGroup
-	wg.Go(func() { runner.decodeLoop(captureCtx) })
-	wg.Go(func() {
+	runner.wg.Go(func() { runner.decodeLoop(captureCtx) })
+	runner.wg.Go(func() {
 		runner.focusAndFallbackLoop(captureCtx, captureSignals{
 			focus:    focusCh,
 			viewport: viewportCh,
@@ -229,7 +226,7 @@ func (c *Client) StartCaptureWithOptions(ctx context.Context, opts CaptureOption
 		unsub()
 		lastSession, _ := runner.currentSession()
 		c.stopScreencastBestEffort(lastSession)
-		wg.Wait()
+		runner.wg.Wait()
 		close(runner.out)
 	}()
 
@@ -256,7 +253,7 @@ func (r *captureRunner) handleEvent(evt cdpEvent) {
 	}
 
 	// Ack before any base64 or image decoding so Chromium can pipeline the next frame immediately.
-	ackCtx, cancel := context.WithTimeout(context.Background(), cdpAckTimeout)
+	ackCtx, cancel := context.WithTimeout(r.client.clientCtx, cdpOpTimeout)
 	_ = r.client.sendAsync(ackCtx, cdpRequest{
 		Method:    "Page.screencastFrameAck",
 		SessionID: curSession,
@@ -377,9 +374,9 @@ func (r *captureRunner) focusAndFallbackLoop(ctx context.Context, sig captureSig
 				continue
 			}
 			cancelFallback()
-			prevSession, _ := r.swapSession(nextSession)
+			prevSession := r.swapSession(nextSession)
 			r.client.stopScreencastBestEffort(prevSession)
-			startCtx, startCancel := context.WithTimeout(ctx, cdpAckTimeout)
+			startCtx, startCancel := context.WithTimeout(ctx, cdpOpTimeout)
 			_ = r.client.startScreencastCommand(startCtx, nextSession, r.opts.Format)
 			startCancel()
 			timer.Reset(r.opts.FirstFrameFallback)
@@ -395,7 +392,7 @@ func (r *captureRunner) focusAndFallbackLoop(ctx context.Context, sig captureSig
 			sessionID, gen := r.currentSession()
 			shotCtx, cancel := context.WithTimeout(ctx, fallbackScreenshotTimeout)
 			fallbackCancel = cancel
-			go r.runFallbackScreenshot(shotCtx, cancel, sessionID, gen)
+			r.wg.Go(func() { r.runFallbackScreenshot(shotCtx, cancel, sessionID, gen) })
 		}
 	}
 }

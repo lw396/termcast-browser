@@ -12,10 +12,14 @@ import (
 )
 
 const (
-	frameTypeClientHello byte = 1
-	frameTypeServerHello byte = 2
-	frameTypeControl     byte = 3
-	frameTypeVideo       byte = 4
+	frameTypeClientHello    byte = 1
+	frameTypeServerHello    byte = 2
+	frameTypeControl        byte = 3
+	frameTypeVideo          byte = 4
+	frameTypeQUICAuth       byte = 5
+	frameTypeQUICAuthAck    byte = 6
+	frameTypeQUICAuthCommit byte = 7
+	frameTypeQUICAuthDone   byte = 8
 
 	frameHeaderSize     = 5
 	maxFramePayloadSize = 64 << 20

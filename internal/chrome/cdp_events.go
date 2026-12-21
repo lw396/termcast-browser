@@ -55,7 +55,7 @@ func (c *Client) handleTargetCreated(evt cdpEvent) {
 	c.notifyState()
 	if shouldFocus {
 		go func(targetID string) {
-			ctx, cancel := context.WithTimeout(context.Background(), cdpAckTimeout)
+			ctx, cancel := context.WithTimeout(c.clientCtx, cdpOpTimeout)
 			defer cancel()
 			_ = c.SelectPage(ctx, targetID)
 		}(info.TargetID)
@@ -101,7 +101,7 @@ func (c *Client) handleTargetDestroyed(evt cdpEvent) {
 	}
 	if replacementID != "" {
 		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), cdpAckTimeout)
+			ctx, cancel := context.WithTimeout(c.clientCtx, cdpOpTimeout)
 			defer cancel()
 			_ = c.SelectPage(ctx, replacementID)
 		}()
@@ -144,7 +144,7 @@ func (c *Client) handlePageLoaded(evt cdpEvent) {
 }
 
 func (c *Client) refreshSessionMetadata(sessionID string) {
-	ctx, cancel := context.WithTimeout(context.Background(), cdpAckTimeout)
+	ctx, cancel := context.WithTimeout(c.clientCtx, cdpOpTimeout)
 	defer cancel()
 
 	raw, err := c.call(ctx, cdpRequest{
@@ -185,7 +185,7 @@ func (c *Client) refreshSessionMetadata(sessionID string) {
 }
 
 func (c *Client) refreshTargetInfo(targetID string) {
-	ctx, cancel := context.WithTimeout(context.Background(), cdpAckTimeout)
+	ctx, cancel := context.WithTimeout(c.clientCtx, cdpOpTimeout)
 	defer cancel()
 
 	raw, err := c.call(ctx, cdpRequest{
@@ -351,46 +351,24 @@ func (c *Client) recordViewport(base, eff protocol.ResizeEvent) {
 }
 
 func (c *Client) notifyViewport() {
-	c.mu.Lock()
-	watchers := make([]chan struct{}, 0, len(c.viewportWatchers))
-	for _, ch := range c.viewportWatchers {
-		watchers = append(watchers, ch)
-	}
-	c.mu.Unlock()
-
-	for _, ch := range watchers {
-		publishLatest(ch, struct{}{})
-	}
+	c.viewportWatchers.publish(struct{}{})
 }
 
 func (c *Client) notifyState() {
+	if !c.stateWatchers.hasWatchers() {
+		return
+	}
 	c.mu.Lock()
 	snap := c.workspaceStateLocked()
-	watchers := make([]chan protocol.WorkspaceState, 0, len(c.stateWatchers))
-	for _, ch := range c.stateWatchers {
-		watchers = append(watchers, ch)
-	}
+	c.stateWatchers.publish(snap)
 	c.mu.Unlock()
-
-	for _, ch := range watchers {
-		publishLatest(ch, snap)
-	}
 }
 
 func (c *Client) notifyFocus(sessionID string) {
 	if sessionID == "" {
 		return
 	}
-	c.mu.Lock()
-	watchers := make([]chan string, 0, len(c.focusWatchers))
-	for _, ch := range c.focusWatchers {
-		watchers = append(watchers, ch)
-	}
-	c.mu.Unlock()
-
-	for _, ch := range watchers {
-		publishLatest(ch, sessionID)
-	}
+	c.focusWatchers.publish(sessionID)
 }
 
 func publishLatest[T any](ch chan T, val T) {

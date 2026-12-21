@@ -15,17 +15,24 @@ func TestCLIAttachLocalModeAndNoArgsUseLocalDaemon(t *testing.T) {
 		name string
 		args []string
 	}{
-		{name: "zero args", args: []string{"termcast-browser"}},
-		{name: "attach without host", args: []string{"termcast-browser", "attach"}},
+		{name: "zero args", args: []string{"termcast-browser", "--no-auto-install"}},
+		{name: "attach without host", args: []string{"termcast-browser", "attach", "--no-auto-install"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(t.Context())
-			cancel()
+			root := t.TempDir()
+			t.Setenv("XDG_RUNTIME_DIR", filepath.Join(root, "run"))
+			t.Setenv("XDG_DATA_HOME", filepath.Join(root, "data"))
+			t.Setenv("HOME", filepath.Join(root, "home"))
+			t.Setenv("PATH", filepath.Join(root, "empty-bin"))
+			t.Setenv("PLAYWRIGHT_BROWSERS_PATH", filepath.Join(root, "empty-pw"))
 
-			t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
-			err := Run(ctx, tc.args)
-			if err != nil {
-				t.Fatalf("Run(%v) with canceled ctx error = %v, want nil (clean local cancel)", tc.args, err)
+			var stderr bytes.Buffer
+			err := runWithIO(t.Context(), tc.args, appIO{stderr: &stderr})
+			if err == nil {
+				t.Fatalf("runWithIO(%v) error = nil, want local browser auto-install disabled error", tc.args)
+			}
+			if !strings.Contains(err.Error(), "no Chrome/Chromium") {
+				t.Fatalf("runWithIO(%v) error = %q, want local browser check error", tc.args, err)
 			}
 		})
 	}

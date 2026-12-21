@@ -41,6 +41,7 @@ type quicServer struct {
 	cert      transport.QUICCertificate
 	boundAddr *net.UDPAddr
 	tokenTTL  time.Duration
+	closeOnce sync.Once
 
 	mu     sync.Mutex
 	tokens map[string]quicTokenEntry
@@ -109,14 +110,16 @@ func (q *quicServer) Close() error {
 	if q == nil {
 		return nil
 	}
-	var err error
-	if q.listener != nil {
-		err = q.listener.Close()
-	}
-	if q.pc != nil {
-		_ = q.pc.Close()
-	}
-	return err
+	var closeErr error
+	q.closeOnce.Do(func() {
+		if q.listener != nil {
+			closeErr = q.listener.Close()
+		}
+		if q.pc != nil {
+			_ = q.pc.Close()
+		}
+	})
+	return closeErr
 }
 
 func (q *quicServer) IssueBootstrap(target *activeSession, sshConnection string) *protocol.QUICBootstrap {
@@ -183,9 +186,6 @@ func (q *quicServer) ClaimToken(token string) (*activeSession, error) {
 		return nil, errors.New("invalid or expired quic token")
 	}
 	delete(q.tokens, matchedKey)
-	if !now.Before(matched.expiresAt) {
-		return nil, errors.New("invalid or expired quic token")
-	}
 	return matched.target, nil
 }
 
@@ -207,12 +207,14 @@ func (q *quicServer) Serve(ctx context.Context, callbacks quicUpgradeCallbacks) 
 	if q == nil {
 		return
 	}
+	var wg sync.WaitGroup
+	defer wg.Wait()
 	for {
 		conn, err := q.listener.Accept(ctx)
 		if err != nil {
 			return
 		}
-		go q.handleConn(ctx, conn, callbacks)
+		wg.Go(func() { q.handleConn(ctx, conn, callbacks) })
 	}
 }
 

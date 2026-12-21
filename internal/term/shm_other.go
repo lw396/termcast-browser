@@ -2,6 +2,10 @@
 
 package term
 
+func nextProbeSHMName() string {
+	return "/tb-unsupported"
+}
+
 type SHMBuffer struct{}
 
 func NewSHMBuffer(_ string, _ int) (*SHMBuffer, error) {

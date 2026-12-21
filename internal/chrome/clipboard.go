@@ -23,7 +23,7 @@ const clipboardHookScript = `(() => {
 
   const emit = (value) => {
     if (typeof value !== 'string' || value.length === 0) return;
-    const send = window.__termcastClipboardCopy;
+    const send = window['` + clipboardBindingName + `'];
     if (typeof send === 'function') {
       try { send(value); } catch (_) {}
     }
@@ -114,11 +114,11 @@ func (c *Client) InsertText(ctx context.Context, text string) error {
 	if text == "" {
 		return nil
 	}
-	sessionID := c.focusedSessionID()
-	if sessionID == "" {
-		return errNoFocusedPage
+	sessionID, err := c.requireFocusedSession()
+	if err != nil {
+		return err
 	}
-	_, err := c.call(ctx, cdpRequest{
+	_, err = c.call(ctx, cdpRequest{
 		Method:    "Input.insertText",
 		SessionID: sessionID,
 		Params:    map[string]any{"text": text},
@@ -127,9 +127,9 @@ func (c *Client) InsertText(ctx context.Context, text string) error {
 }
 
 func (c *Client) StartClipboard(ctx context.Context) (<-chan string, error) {
-	sessionID := c.focusedSessionID()
-	if sessionID == "" {
-		return nil, errNoFocusedPage
+	sessionID, err := c.requireFocusedSession()
+	if err != nil {
+		return nil, err
 	}
 
 	w := &clipboardWatcher{
@@ -196,7 +196,7 @@ func (w *clipboardWatcher) handleBindingCalled(evt cdpEvent) {
 	if w.closed {
 		return
 	}
-	enqueueLatestString(w.out, payload.Payload)
+	publishLatest(w.out, payload.Payload)
 }
 
 func (w *clipboardWatcher) ensureHooked(ctx context.Context, sessionID string) error {
@@ -246,20 +246,4 @@ func (c *Client) installClipboardHook(ctx context.Context, sessionID string) err
 		return err
 	}
 	return nil
-}
-
-func enqueueLatestString(ch chan string, val string) {
-	select {
-	case ch <- val:
-		return
-	default:
-	}
-	select {
-	case <-ch:
-	default:
-	}
-	select {
-	case ch <- val:
-	default:
-	}
 }

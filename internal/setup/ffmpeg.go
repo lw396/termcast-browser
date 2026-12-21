@@ -6,12 +6,41 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 
 	"github.com/lw396/termcast-browser/internal/media"
+	"github.com/lw396/termcast-browser/internal/paths"
 )
+
+const (
+	EnvFFmpegBaseURL     = "TERMCAST_FFMPEG_BASE_URL"
+	DefaultFFmpegBaseURL = "https://github.com/shaka-project/static-ffmpeg-binaries/releases/download/n8.1.2-1"
+)
+
+func FFmpegBaseURL() string {
+	if raw := strings.TrimSpace(os.Getenv(EnvFFmpegBaseURL)); raw != "" {
+		return strings.TrimRight(raw, "/")
+	}
+	return DefaultFFmpegBaseURL
+}
+
+func FFmpegAssetName(goos, goarch string) (string, error) {
+	switch goos + "/" + goarch {
+	case "linux/amd64":
+		return "ffmpeg-linux-x64", nil
+	case "linux/arm64":
+		return "ffmpeg-linux-arm64", nil
+	case "darwin/amd64":
+		return "ffmpeg-osx-x64", nil
+	case "darwin/arm64":
+		return "ffmpeg-osx-arm64", nil
+	default:
+		return "", fmt.Errorf("setup: unsupported static ffmpeg platform %s/%s", goos, goarch)
+	}
+}
 
 var defaultFFmpegChecksums = map[string]string{
 	"ffmpeg-linux-x64":   "9eac5b2b5076db5ff853a6fa0dcd6b8de7d0cac8481eadda6c47cd935825f1ee",
@@ -62,7 +91,7 @@ func EnsureFFmpeg(ctx context.Context, opts FFmpegOptions) (string, error) {
 		return "", err
 	}
 
-	ffmpegDir := cmp.Or(opts.FFmpegDir, FFmpegDir())
+	ffmpegDir := cmp.Or(opts.FFmpegDir, paths.FFmpegDir())
 	destPath := filepath.Join(ffmpegDir, "ffmpeg")
 	_, err = DownloadFile(ctx, DownloadRequest{
 		URL:            baseURL + "/" + assetName,

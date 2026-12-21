@@ -1,13 +1,11 @@
 package media
 
 import (
-	"bufio"
 	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -72,14 +70,11 @@ type HWProbeResult struct {
 }
 
 func (r HWProbeResult) SoftwareEncoder() string {
-	return softwareEncoderForCodec(cmp.Or(r.Codec, DefaultCodec))
-}
-
-func softwareEncoderForCodec(codec Codec) string {
-	if codec == CodecVP8 {
-		return swEncoderVP8
+	spec, err := lookupCodecSpec(cmp.Or(r.Codec, DefaultCodec))
+	if err != nil {
+		return swEncoderH264
 	}
-	return swEncoderH264
+	return spec.softwareEncoder
 }
 
 func hardwareCandidates(goos string, codec Codec) []string {
@@ -150,7 +145,6 @@ type trialEncodeSpec struct {
 }
 
 type videoArgsSpec struct {
-	codec       Codec
 	encoder     string
 	vaapiDevice string
 	width       int
@@ -165,48 +159,37 @@ func trialEncodeSingleFrame(ctx context.Context, spec trialEncodeSpec) error {
 	probeCtx, cancel := context.WithTimeout(ctx, spec.timeout)
 	defer cancel()
 
+	codecInfo := ffmpegCodecs[CodecH264]
 	args := buildVideoEncoderArgs(videoArgsSpec{
-		codec:       CodecH264,
 		encoder:     spec.encoder,
 		vaapiDevice: spec.vaapiDevice,
 		width:       probeFrameWidth,
 		height:      probeFrameHeight,
 		fps:         probeFrameFPS,
 		bitrateKbps: probeBitrateKbps,
-		container:   "flv",
+		container:   codecInfo.container,
 		maxFrames:   1,
 	})
 
-	cmd := exec.CommandContext(probeCtx, spec.bin, args...)
-	stdin, err := cmd.StdinPipe()
+	proc, err := startFFmpegProcCtx(probeCtx, "hwprobe", spec.bin, args)
 	if err != nil {
-		return err
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return err
-	}
-	stderr := &limitedBuffer{}
-	cmd.Stderr = stderr
-
-	if err := cmd.Start(); err != nil {
 		return err
 	}
 
 	frameBytes := makeProbeRGBAFrame(probeFrameWidth, probeFrameHeight)
 	writeDone := make(chan error, 1)
 	go func() {
-		_, wErr := stdin.Write(frameBytes)
-		_ = stdin.Close()
+		_, wErr := proc.stdin.Write(frameBytes)
+		_ = proc.stdin.Close()
 		writeDone <- wErr
 	}()
 
-	coded, readErr := readFLVPacket(bufio.NewReaderSize(stdout, 32*1024), true)
-	waitErr := cmd.Wait()
+	coded, readErr := codecInfo.readPacket(proc.stdout, true)
+	waitErr := proc.cmd.Wait()
 	writeErr := <-writeDone
 
 	if readErr != nil || waitErr != nil || !coded.keyFrame || len(coded.data) == 0 {
-		detail := cmp.Or(stderr.String(), errString(waitErr), errString(readErr), errString(writeErr), "empty output")
+		detail := cmp.Or(proc.stderr.String(), errString(waitErr), errString(readErr), errString(writeErr), "empty output")
 		return errors.New(detail)
 	}
 	return nil

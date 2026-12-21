@@ -26,6 +26,8 @@ const (
 	devtoolsListeningKey = "DevTools listening on "
 )
 
+var ErrLaunchFailed = errors.New("chrome: launch failed")
+
 type ProcessConfig struct {
 	Binary         string
 	CDPAddr        string
@@ -35,7 +37,6 @@ type ProcessConfig struct {
 	InitialWidth   int
 	InitialHeight  int
 	RestartDelay   time.Duration
-	StartTimeout   time.Duration
 }
 
 type managedInstance struct {
@@ -104,6 +105,7 @@ type Process struct {
 
 	mu            sync.Mutex
 	started       bool
+	starting      bool
 	closing       bool
 	external      bool
 	noSandbox     bool
@@ -125,17 +127,43 @@ func NewProcess(cfg ProcessConfig) *Process {
 }
 
 func (p *Process) Start(ctx context.Context) error {
-	p.mu.Lock()
-	if p.started {
-		p.mu.Unlock()
-		return nil
+	already, err := p.claimStart()
+	if err != nil || already {
+		return err
 	}
-	p.mu.Unlock()
-
 	if p.cfg.ExternalCDPURL != "" {
-		return p.startExternal(ctx)
+		err = p.startExternal(ctx)
+	} else {
+		err = p.startManaged(ctx)
 	}
-	return p.startManaged(ctx)
+	if err != nil {
+		p.mu.Lock()
+		p.starting = false
+		p.mu.Unlock()
+	}
+	return err
+}
+
+func (p *Process) claimStart() (bool, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closing {
+		return false, context.Canceled
+	}
+	if p.started {
+		return true, nil
+	}
+	if p.starting {
+		return false, errors.New("chrome: start already in progress")
+	}
+	p.starting = true
+	return false, nil
+}
+
+func (p *Process) Endpoint() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return cmp.Or(p.wsURL, p.cdpAddr, p.cfg.CDPAddr)
 }
 
 func (p *Process) CDPAddr() string {
@@ -205,6 +233,7 @@ func (p *Process) startExternal(ctx context.Context) error {
 
 	p.mu.Lock()
 	p.started = true
+	p.starting = false
 	p.external = true
 	p.cdpAddr = ep.addr
 	p.wsURL = ep.wsURL
@@ -217,14 +246,14 @@ func (p *Process) startManaged(ctx context.Context) error {
 	if bin == "" {
 		discovered, err := DiscoverBinary()
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: %w", ErrLaunchFailed, err)
 		}
 		bin = discovered
 	}
 
 	inst, err := p.launchWithSandboxFallback(ctx, bin)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrLaunchFailed, err)
 	}
 
 	p.mu.Lock()
@@ -234,6 +263,7 @@ func (p *Process) startManaged(ctx context.Context) error {
 		return context.Canceled
 	}
 	p.started = true
+	p.starting = false
 	p.binary = bin
 	p.current = inst
 	p.cdpAddr = inst.cdpAddr
@@ -272,7 +302,7 @@ func (p *Process) restartInstance() (*managedInstance, error) {
 	bin := p.binary
 	p.mu.Unlock()
 
-	startCtx, cancel := context.WithTimeout(context.Background(), p.startTimeout())
+	startCtx, cancel := context.WithTimeout(context.Background(), defaultStartTimeout)
 	defer cancel()
 
 	stopWatch := make(chan struct{})
@@ -368,7 +398,7 @@ func (p *Process) spawnChrome(bin string, noSandbox bool) (spawnedChrome, error)
 }
 
 func (p *Process) finalizeChromeStart(ctx context.Context, inst *managedInstance, mon *stderrMonitor) (*managedInstance, error) {
-	wsURL, err := waitForDevToolsWS(ctx, p.startTimeout(), inst, mon)
+	wsURL, err := waitForDevToolsWS(ctx, defaultStartTimeout, inst, mon)
 	if err != nil {
 		terminateInstance(inst)
 		<-mon.done
@@ -445,10 +475,6 @@ func (p *Process) waitRestartDelay() bool {
 	case <-timer.C:
 		return true
 	}
-}
-
-func (p *Process) startTimeout() time.Duration {
-	return cmp.Or(p.cfg.StartTimeout, defaultStartTimeout)
 }
 
 func waitForDevToolsWS(ctx context.Context, timeout time.Duration, inst *managedInstance, mon *stderrMonitor) (string, error) {

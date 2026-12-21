@@ -47,6 +47,12 @@ func TestScreencastAcceptsHiDPIPhysicalFramesAndRejectsStale(t *testing.T) {
 	})
 	<-fake.ackCh
 
+	select {
+	case stale := <-frames:
+		t.Fatalf("stale pre-resize frame %dx%d was published, want dropped", stale.Width, stale.Height)
+	case <-time.After(80 * time.Millisecond):
+	}
+
 	// Valid HiDPI frame: CSS metadata 400x220, physical pixels 800x440.
 	fake.sendSizedScreencastFrame(t, ctx, fakeScreencastSpec{
 		seq:       2,

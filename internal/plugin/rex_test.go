@@ -1,6 +1,7 @@
 package plugin_test
 
 import (
+	json "encoding/json/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -124,9 +125,18 @@ func TestRexAdapterInstalledConfigPassesRealRexCheck(t *testing.T) {
 		t.Fatalf("Install() error = %v", err)
 	}
 
-	report, err := rexplugin.CheckConfig(t.Context(), realRex, res.ConfigPath)
+	out, err := exec.CommandContext(t.Context(), realRex, "config", "check", "--json", res.ConfigPath).CombinedOutput()
 	if err != nil {
-		t.Fatalf("rex config check failed: %v", err)
+		t.Fatalf("rex config check failed: %v\n%s", err, string(out))
+	}
+	var report struct {
+		Exists      bool  `json:"exists"`
+		Bindings    int   `json:"bindings"`
+		Actions     []any `json:"actions"`
+		Diagnostics []any `json:"diagnostics"`
+	}
+	if err := json.Unmarshal(out, &report); err != nil {
+		t.Fatalf("decode rex config check: %v", err)
 	}
 	if !report.Exists || report.Bindings != 1 || len(report.Actions) != 1 || len(report.Diagnostics) != 0 {
 		t.Fatalf("unexpected rex config check report: %+v", report)

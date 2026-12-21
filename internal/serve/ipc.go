@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -16,24 +15,6 @@ const socketProbeTimeout = 200 * time.Millisecond
 
 func errAlreadyListening(socketPath string) error {
 	return fmt.Errorf("host daemon already listening on %s", socketPath)
-}
-
-func DefaultSocketPath() string {
-	if runtimeDir := os.Getenv("XDG_RUNTIME_DIR"); runtimeDir != "" {
-		return filepath.Join(runtimeDir, "termcast-browser.sock")
-	}
-	return filepath.Join(os.TempDir(), fmt.Sprintf("termcast-browser-%d.sock", os.Getuid()))
-}
-
-func DefaultProfileDir() string {
-	if dataHome := os.Getenv("XDG_DATA_HOME"); dataHome != "" {
-		return filepath.Join(dataHome, "termcast-browser", "profile")
-	}
-	homeDir, err := os.UserHomeDir()
-	if err != nil {
-		return filepath.Join(os.TempDir(), fmt.Sprintf("termcast-browser-%d-profile", os.Getuid()))
-	}
-	return filepath.Join(homeDir, ".local", "share", "termcast-browser", "profile")
 }
 
 type SessionHandler func(ctx context.Context, conn net.Conn)

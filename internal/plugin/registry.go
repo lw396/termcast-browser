@@ -1,18 +1,15 @@
 package plugin
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
-
-	"github.com/lw396/termcast-browser/internal/setup"
 )
+
+const defaultTermcastBin = "termcast-browser"
 
 var (
 	ErrDuplicateAdapter = errors.New("plugin: adapter already registered")
@@ -24,7 +21,6 @@ type DetectResult struct {
 	Detected   bool
 	BinaryPath string
 	ConfigPath string
-	Reason     string
 }
 
 type InstallOptions struct {
@@ -42,7 +38,6 @@ type InstallResult struct {
 	Changed    bool
 	DryRun     bool
 	Preview    string
-	Note       string
 }
 
 type UninstallOptions struct {
@@ -67,8 +62,6 @@ type StatusResult struct {
 	ConfigPath string
 	ScriptPath string
 	Mode       string
-	Detail     string
-	Hint       string
 }
 
 type OpenOptions struct {
@@ -194,6 +187,14 @@ func (r *Registry) Resolve(ctx context.Context, spec string) ([]Adapter, error) 
 	return out, nil
 }
 
+func (r *Registry) ResolveForUninstall(ctx context.Context, spec string) ([]Adapter, error) {
+	trimmed := strings.ToLower(strings.TrimSpace(spec))
+	if trimmed == "" || trimmed == "all" {
+		return r.All(), nil
+	}
+	return r.Resolve(ctx, trimmed)
+}
+
 func (r *Registry) Open(ctx context.Context, name string, opts OpenOptions) (OpenResult, error) {
 	adapter, ok := r.Get(name)
 	if !ok {
@@ -204,79 +205,4 @@ func (r *Registry) Open(ctx context.Context, name string, opts OpenOptions) (Ope
 		return OpenResult{}, fmt.Errorf("%w: %s", ErrOpenNotSupported, adapter.Name())
 	}
 	return opener.Open(ctx, opts)
-}
-
-func (r *Registry) DoctorCheckFuncs() []setup.DoctorCheckFunc {
-	adapters := r.All()
-	fns := make([]setup.DoctorCheckFunc, 0, len(adapters))
-	for _, adapter := range adapters {
-		fns = append(fns, func(ctx context.Context) setup.CheckResult {
-			return statusToDoctorCheck(adapter.Status(ctx))
-		})
-	}
-	return fns
-}
-
-func statusToDoctorCheck(st StatusResult) setup.CheckResult {
-	checkName := fmt.Sprintf("Plugin (%s)", st.Name)
-	if st.Installed && st.Detected {
-		detail := formatStatusDetail(st)
-		return setup.CheckResult{
-			Name:    checkName,
-			Status:  setup.StatusOK,
-			Summary: fmt.Sprintf("installed (%s)", st.ConfigPath),
-			Detail:  detail,
-		}
-	}
-	if st.Installed && !st.Detected {
-		return setup.CheckResult{
-			Name:    checkName,
-			Status:  setup.StatusWarn,
-			Summary: fmt.Sprintf("installed, %s binary not found in PATH", st.Name),
-			Detail:  fmt.Sprintf("config=%s", st.ConfigPath),
-		}
-	}
-	if st.Detected {
-		hint := cmp.Or(st.Hint, fmt.Sprintf("Run `termcast-browser setup --plugin %s` to install", st.Name))
-		return setup.CheckResult{
-			Name:    checkName,
-			Status:  setup.StatusInfo,
-			Summary: fmt.Sprintf("not installed (%s detected)", st.Name),
-			Detail:  formatStatusDetail(st),
-			Hint:    hint,
-		}
-	}
-	return setup.CheckResult{
-		Name:    checkName,
-		Status:  setup.StatusInfo,
-		Summary: "not detected",
-	}
-}
-
-func formatStatusDetail(st StatusResult) string {
-	var parts []string
-	if st.BinaryPath != "" {
-		parts = append(parts, "binary="+st.BinaryPath)
-	}
-	if st.Mode != "" {
-		parts = append(parts, "mode="+st.Mode)
-	}
-	if st.ScriptPath != "" {
-		parts = append(parts, "script="+st.ScriptPath)
-	}
-	if st.Detail != "" {
-		parts = append(parts, st.Detail)
-	}
-	return strings.Join(parts, ", ")
-}
-
-func userConfigDir() string {
-	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
-		return xdg
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return filepath.Join(os.TempDir(), fmt.Sprintf("termcast-browser-%d-config", os.Getuid()))
-	}
-	return filepath.Join(home, ".config")
 }

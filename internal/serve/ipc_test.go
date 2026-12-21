@@ -1,40 +1,61 @@
 package serve
 
 import (
+	"context"
+	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
-func TestDefaultSocketPath(t *testing.T) {
-	t.Run("prefers XDG_RUNTIME_DIR", func(t *testing.T) {
-		dir := t.TempDir()
-		t.Setenv("XDG_RUNTIME_DIR", dir)
+func TestIPCServerCleansUpStaleSocketRejectsDuplicateAndRemovesOnClose(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 
-		got := DefaultSocketPath()
-		want := filepath.Join(dir, "termcast-browser.sock")
-		if got != want {
-			t.Fatalf("DefaultSocketPath() = %q, want %q", got, want)
-		}
-	})
+	sockPath := filepath.Join(t.TempDir(), "daemon.sock")
+	if err := os.WriteFile(sockPath, []byte("stale"), 0o600); err != nil {
+		t.Fatalf("write stale socket file: %v", err)
+	}
 
-	t.Run("falls back to temp dir with uid", func(t *testing.T) {
-		t.Setenv("XDG_RUNTIME_DIR", "")
+	srv := NewIPCServer(sockPath)
+	serveCtx, stopSrv := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.Serve(serveCtx, func(_ context.Context, conn net.Conn) {
+			_, _ = conn.Write([]byte("ok"))
+		})
+	}()
 
-		got := DefaultSocketPath()
-		if !strings.HasPrefix(filepath.Base(got), "termcast-browser-") || !strings.HasSuffix(got, ".sock") {
-			t.Fatalf("unexpected fallback socket path: %q", got)
-		}
-	})
-}
+	select {
+	case <-srv.Ready():
+	case err := <-done:
+		t.Fatalf("Serve() exited before Ready: %v", err)
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for IPCServer Ready")
+	}
 
-func TestDefaultProfileDir(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("XDG_DATA_HOME", dir)
+	dup := NewIPCServer(sockPath)
+	if err := dup.Serve(ctx, func(context.Context, net.Conn) {}); err == nil || !strings.Contains(err.Error(), "already listening") {
+		t.Fatalf("duplicate IPCServer.Serve() error = %v, want already listening", err)
+	}
 
-	got := DefaultProfileDir()
-	want := filepath.Join(dir, "termcast-browser", "profile")
-	if got != want {
-		t.Fatalf("DefaultProfileDir() = %q, want %q", got, want)
+	conn, err := DialSocket(ctx, sockPath)
+	if err != nil {
+		t.Fatalf("DialSocket() error = %v", err)
+	}
+	buf := make([]byte, 2)
+	if _, err := conn.Read(buf); err != nil || string(buf) != "ok" {
+		t.Fatalf("Read() = (%q, %v), want ok", string(buf), err)
+	}
+	_ = conn.Close()
+
+	stopSrv()
+	if err := <-done; err != nil {
+		t.Fatalf("Serve() shutdown error = %v", err)
+	}
+	if _, err := os.Stat(sockPath); !os.IsNotExist(err) {
+		t.Fatalf("socket file %s still exists after Close: %v", sockPath, err)
 	}
 }

@@ -1,16 +1,52 @@
 package rex_test
 
 import (
+	"context"
+	json "encoding/json/v2"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
-
-	"github.com/lw396/termcast-browser/plugins/rex"
 )
+
+type configCheckReport struct {
+	Exists      bool  `json:"exists"`
+	Bindings    int   `json:"bindings"`
+	Actions     []any `json:"actions"`
+	Diagnostics []any `json:"diagnostics"`
+}
+
+func pluginPath() string {
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		return "init.lua"
+	}
+	return filepath.Join(filepath.Dir(file), "init.lua")
+}
+
+func checkConfig(ctx context.Context, rexBin, configPath string) (configCheckReport, error) {
+	out, err := exec.CommandContext(ctx, rexBin, "config", "check", "--json", configPath).CombinedOutput()
+	if err != nil {
+		return configCheckReport{}, fmt.Errorf("rex config check: %w\n%s", err, string(out))
+	}
+	var report configCheckReport
+	if err := json.Unmarshal(out, &report); err != nil {
+		return configCheckReport{}, fmt.Errorf("decode rex config check: %w", err)
+	}
+	return report, nil
+}
+
+func runLua(ctx context.Context, rexBin, script string) ([]byte, error) {
+	out, err := exec.CommandContext(ctx, rexBin, "do", "-e", script, "--json").CombinedOutput()
+	if err != nil {
+		return out, fmt.Errorf("rex do: %w\n%s", err, string(out))
+	}
+	return out, nil
+}
 
 type mockRexFixture struct {
 	blockListJSON string
@@ -88,7 +124,7 @@ func requireRexCLI(t *testing.T) string {
 
 func TestLuaPluginConfigCheck(t *testing.T) {
 	rexBin := requireRexCLI(t)
-	pluginPath := rex.PluginPath()
+	pluginPath := pluginPath()
 
 	t.Run("default setup registers action and keybind without diagnostics", func(t *testing.T) {
 		cfg := fmt.Sprintf(`dofile(%q).setup({
@@ -113,15 +149,15 @@ func TestLuaPluginConfigCheck(t *testing.T) {
 	})
 }
 
-func checkTempRexConfig(t *testing.T, rexBin, cfg string) rex.ConfigCheckReport {
+func checkTempRexConfig(t *testing.T, rexBin, cfg string) configCheckReport {
 	t.Helper()
 	cfgPath := filepath.Join(t.TempDir(), "init.lua")
 	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
-	report, err := rex.CheckConfig(t.Context(), rexBin, cfgPath)
+	report, err := checkConfig(t.Context(), rexBin, cfgPath)
 	if err != nil {
-		t.Fatalf("CheckConfig() error = %v", err)
+		t.Fatalf("checkConfig() error = %v", err)
 	}
 	return report
 }
@@ -167,9 +203,9 @@ assert_eq(
   "build_split_command local"
 )
 return { ok = true }
-`, rex.PluginPath())
+`, pluginPath())
 
-	if _, err := rex.RunLua(t.Context(), rexBin, script); err != nil {
+	if _, err := runLua(t.Context(), rexBin, script); err != nil {
 		t.Fatalf("RunLua() error = %v", err)
 	}
 }
@@ -192,9 +228,9 @@ local res = plugin.open({ block_id = "block:agent-7" }, {}, {
 })
 if res.host ~= "alice@devbox" or res.block_id ~= "block:agent-7" then error("unexpected result", 0) end
 return res
-`, rex.PluginPath(), mock.binPath)
+`, pluginPath(), mock.binPath)
 
-	if _, err := rex.RunLua(t.Context(), rexBin, script); err != nil {
+	if _, err := runLua(t.Context(), rexBin, script); err != nil {
 		t.Fatalf("RunLua(open) error = %v", err)
 	}
 	wantSplit := "split --block block:agent-7 --split right --ratio 45 --label browser:alice@devbox -- /opt/bin/termcast-browser attach --codec vp8 alice@devbox"
@@ -221,24 +257,14 @@ if res.block_id ~= "block:local-2" or res.host ~= nil or res.mode ~= "local" the
   error("expected local fallback result, got mode=" .. tostring(res.mode) .. " host=" .. tostring(res.host), 0)
 end
 return res
-`, rex.PluginPath(), mock.binPath)
+`, pluginPath(), mock.binPath)
 
-	if _, err := rex.RunLua(t.Context(), rexBin, script); err != nil {
+	if _, err := runLua(t.Context(), rexBin, script); err != nil {
 		t.Fatalf("RunLua(local-fallback) error = %v", err)
 	}
 	wantSplit := "split --block block:local-2 --split right --ratio 50 --label browser:local -- termcast-browser attach"
 	if calls := mock.calls(t); !slices.Contains(calls, wantSplit) {
 		t.Fatalf("mock rex calls = %q, missing %q", calls, wantSplit)
-	}
-}
-
-func TestEmbeddedInitLuaMatchesDiskFile(t *testing.T) {
-	disk, err := os.ReadFile(rex.PluginPath())
-	if err != nil {
-		t.Fatalf("read init.lua: %v", err)
-	}
-	if string(rex.EmbeddedInitLua) != string(disk) {
-		t.Fatalf("EmbeddedInitLua does not match %s", rex.PluginPath())
 	}
 }
 
@@ -268,9 +294,9 @@ if ok or not tostring(err):lower():find("rex", 1, true) then
   error("expected clear Rex env error, got: " .. tostring(err), 0)
 end
 return res
-`, rex.PluginPath(), mock.binPath, mock.binPath)
+`, pluginPath(), mock.binPath, mock.binPath)
 
-	if _, err := rex.RunLua(t.Context(), rexBin, script); err != nil {
+	if _, err := runLua(t.Context(), rexBin, script); err != nil {
 		t.Fatalf("RunLua(remote/env) error = %v", err)
 	}
 	wantSplit := "split --block block:remote-4 --split right --ratio 50 --label browser:valian@43.153.145.231 -- termcast-browser attach valian@43.153.145.231"

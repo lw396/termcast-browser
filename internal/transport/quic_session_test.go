@@ -214,3 +214,37 @@ func newQUICSessionPair(t *testing.T, clientCfg, serverCfg *quic.Config) (*QUICS
 	}
 	return nil, nil
 }
+
+func TestQUICSessionLateKeyFrameStillDetectsMissingSubsequentPFrame(t *testing.T) {
+	s := &QUICSession{
+		videoIn:    make(chan VideoPacket, 4),
+		videoDrops: make(chan struct{}, 1),
+		done:       make(chan struct{}),
+	}
+
+	// Prior GOP ends at seq=10, P2(12) arrives before K1(11), then P3(13) arrives.
+	s.deliverInboundVideo(10, VideoPacket{Codec: "h264", Data: []byte("k10"), KeyFrame: true})
+	<-s.videoIn
+
+	s.deliverInboundVideo(12, VideoPacket{Codec: "h264", Data: []byte("p12"), KeyFrame: false})
+	if len(s.videoIn) != 0 {
+		t.Fatal("gap P-frame p12 should have been dropped")
+	}
+	<-s.videoDrops
+
+	s.deliverInboundVideo(11, VideoPacket{Codec: "h264", Data: []byte("k11"), KeyFrame: true})
+	got := <-s.videoIn
+	if string(got.Data) != "k11" {
+		t.Fatalf("late keyframe = %q, want k11", string(got.Data))
+	}
+
+	s.deliverInboundVideo(13, VideoPacket{Codec: "h264", Data: []byte("p13"), KeyFrame: false})
+	if len(s.videoIn) != 0 {
+		t.Fatal("p13 with missing p12 after k11 should have been dropped, not delivered")
+	}
+	select {
+	case <-s.videoDrops:
+	default:
+		t.Fatal("expected videoDrops notification for missing p12 before p13")
+	}
+}

@@ -39,9 +39,9 @@ func TestDoctorReportsLinuxMissingSharedLibrariesWithCopyableHint(t *testing.T) 
 		ExtraChecks: []setup.DoctorCheckFunc{
 			func(ctx context.Context) setup.CheckResult {
 				return setup.CheckResult{
-					Name:    "Hardware Encoder",
+					Name:    "Custom Plugin",
 					Status:  setup.StatusInfo,
-					Summary: "software fallback ready",
+					Summary: "custom plugin check ready",
 				}
 			},
 		},
@@ -64,6 +64,8 @@ func TestDoctorReportsLinuxMissingSharedLibrariesWithCopyableHint(t *testing.T) 
 		ffmpegBin,
 		"Terminal",
 		"Hardware Encoder",
+		"Custom Plugin",
+		"custom plugin check ready",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("doctor report missing %q:\n%s", want, out)

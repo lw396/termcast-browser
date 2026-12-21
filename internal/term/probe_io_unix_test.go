@@ -1,18 +1,19 @@
 //go:build unix
 
-package term
+package term_test
 
 import (
 	"bytes"
-	"errors"
+	"io"
 	"os"
 	"testing"
 	"time"
 
 	"github.com/creack/pty"
+	"github.com/lw396/termcast-browser/internal/term"
 )
 
-func TestEnterProbeTTYDisablesAndRestoresCanonicalMode(t *testing.T) {
+func TestProbeTTYEntersAndRestoresCanonicalMode(t *testing.T) {
 	ptmx, tty, err := pty.Open()
 	if err != nil {
 		t.Fatalf("pty.Open() error = %v", err)
@@ -22,29 +23,38 @@ func TestEnterProbeTTYDisablesAndRestoresCanonicalMode(t *testing.T) {
 		_ = ptmx.Close()
 	})
 
-	restore := enterProbeTTY(tty)
-	t.Cleanup(restore)
+	done := make(chan error, 1)
+	go func() {
+		// Answer first Kitty query without a newline so canonical mode would stall.
+		buf := make([]byte, 512)
+		_ = ptmx.SetReadDeadline(time.Now().Add(time.Second))
+		if _, err := ptmx.Read(buf); err != nil {
+			done <- err
+			return
+		}
+		_, err := ptmx.Write([]byte("\x1b_Gi=31;OK\x1b\\"))
+		done <- err
+	}()
 
-	if _, err := ptmx.Write([]byte("z")); err != nil {
-		t.Fatalf("ptmx.Write(z) error = %v", err)
+	r := term.NewRenderer(tty)
+	r.SetProbeTimeout(300 * time.Millisecond)
+	t.Cleanup(func() { _ = r.Close() })
+
+	res, err := r.Probe(t.Context(), tty)
+	if err != nil {
+		t.Fatalf("Probe() error = %v", err)
 	}
-	pr, cleanup := openProbeReader(tty)
-	defer cleanup()
-
-	buf := make([]byte, 8)
-	n, err := pr.readUntil(t.Context(), time.Now().Add(time.Second), buf)
-	if err != nil || string(buf[:n]) != "z" {
-		t.Fatalf("readUntil(non-canonical byte) = (%q, %v), want (%q, nil)", string(buf[:n]), err, "z")
+	if respErr := <-done; respErr != nil {
+		t.Fatalf("pty responder error = %v", respErr)
 	}
-	cleanup()
-
-	restore()
-	restore()
+	if res.Mode != term.GraphicsModeSHM && res.Mode != term.GraphicsModeFile && res.Mode != term.GraphicsModeInline {
+		t.Fatalf("unexpected probe mode %q", res.Mode)
+	}
 
 	if _, err := ptmx.Write([]byte("line\n")); err != nil {
 		t.Fatalf("ptmx.Write(line) error = %v", err)
 	}
-	echoBuf := make([]byte, 16)
+	echoBuf := make([]byte, 32)
 	_ = ptmx.SetReadDeadline(time.Now().Add(time.Second))
 	en, err := ptmx.Read(echoBuf)
 	if err != nil || !bytes.Contains(echoBuf[:en], []byte("line")) {
@@ -52,7 +62,7 @@ func TestEnterProbeTTYDisablesAndRestoresCanonicalMode(t *testing.T) {
 	}
 }
 
-func TestProbeReaderTimeoutOnSilentPipeLeavesNoLeakedRead(t *testing.T) {
+func TestProbeTimeoutOnSilentPipePreservesSubsequentInput(t *testing.T) {
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatalf("os.Pipe() error = %v", err)
@@ -60,49 +70,26 @@ func TestProbeReaderTimeoutOnSilentPipeLeavesNoLeakedRead(t *testing.T) {
 	defer r.Close()
 	defer w.Close()
 
-	pr, cleanup := openProbeReader(r)
-	defer cleanup()
+	renderer := term.NewRenderer(io.Discard)
+	renderer.SetProbeTimeout(30 * time.Millisecond)
+	t.Cleanup(func() { _ = renderer.Close() })
 
-	buf := make([]byte, 32)
-	n, err := pr.readUntil(t.Context(), time.Now().Add(30*time.Millisecond), buf)
-	if n != 0 || !errors.Is(err, errProbeTimeout) {
-		t.Fatalf("readUntil(silent pipe) = (%d, %v), want (0, errProbeTimeout)", n, err)
+	res, err := renderer.Probe(t.Context(), r)
+	if err != nil {
+		t.Fatalf("Probe() error = %v", err)
 	}
-	cleanup()
+	if res.Mode != term.GraphicsModeInline {
+		t.Fatalf("Probe(silent pipe) mode = %q, want %q", res.Mode, term.GraphicsModeInline)
+	}
 
 	if _, err := w.Write([]byte("after-probe")); err != nil {
 		t.Fatalf("pipe Write() error = %v", err)
 	}
 	got := make([]byte, 11)
-	if _, err := r.Read(got); err != nil {
-		t.Fatalf("pipe Read() after cleanup error = %v", err)
+	if _, err := io.ReadFull(res.Input, got); err != nil {
+		t.Fatalf("ReadFull(res.Input) error = %v", err)
 	}
 	if !bytes.Equal(got, []byte("after-probe")) {
 		t.Fatalf("read after probe = %q, want %q", got, "after-probe")
-	}
-}
-
-func TestProbeReaderReadsAvailableDataFromPipe(t *testing.T) {
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatalf("os.Pipe() error = %v", err)
-	}
-	defer r.Close()
-	defer w.Close()
-
-	if _, err := w.Write([]byte("\x1b_Gi=31;OK\x1b\\")); err != nil {
-		t.Fatalf("pipe Write() error = %v", err)
-	}
-
-	pr, cleanup := openProbeReader(r)
-	defer cleanup()
-
-	buf := make([]byte, 64)
-	n, err := pr.readUntil(t.Context(), time.Now().Add(time.Second), buf)
-	if err != nil {
-		t.Fatalf("readUntil() error = %v", err)
-	}
-	if string(buf[:n]) != "\x1b_Gi=31;OK\x1b\\" {
-		t.Fatalf("read = %q, want Kitty OK response", string(buf[:n]))
 	}
 }

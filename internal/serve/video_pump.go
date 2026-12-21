@@ -1,0 +1,203 @@
+package serve
+
+import (
+	"context"
+	"time"
+
+	"github.com/lw396/termcast-browser/internal/chrome"
+	"github.com/lw396/termcast-browser/internal/media"
+	"github.com/lw396/termcast-browser/internal/transport"
+)
+
+const (
+	minPLIInterval   = 150 * time.Millisecond
+	dropRecoverDelay = 120 * time.Millisecond
+)
+
+type framePump struct {
+	sess             transport.Session
+	frames           <-chan chrome.CapturedFrame
+	enc              media.Encoder
+	keyFrameRequests <-chan struct{}
+	pliRequests      <-chan struct{}
+	bitrateCtrl      *media.BitrateController
+}
+
+func resolveInitialVideoSize(vs *ViewingSession, client *chrome.Client) (int, int) {
+	if focused, ok := client.FocusedPage(); ok && focused.Width > 0 && focused.Height > 0 {
+		return focused.Width, focused.Height
+	}
+	return vs.ClientHello.Viewport.Width, vs.ClientHello.Viewport.Height
+}
+
+func (d *Daemon) newSessionEncoder(vs *ViewingSession, width, height int) (media.Encoder, error) {
+	return media.NewEncoder(media.EncoderConfig{
+		Codec:       d.negotiatedCodec(vs),
+		Width:       width,
+		Height:      height,
+		BitrateKbps: media.ViewportBaseBitrateKbps(width, height),
+		FFmpegBin:   d.cfg.FFmpegBin,
+		HWAccel:     d.cfg.HWAccel,
+	})
+}
+
+func newSessionBitrateController(enc media.Encoder, width, height int) *media.BitrateController {
+	if _, ok := enc.(media.BitrateSetter); !ok {
+		return nil
+	}
+	return media.NewBitrateController(media.BitrateConfig{}, width, height)
+}
+
+type videoPumpState struct {
+	pump           framePump
+	keyRequester   media.KeyFrameRequester
+	statsProvider  transport.VideoSendStatsProvider
+	bitrateSetter  media.BitrateSetter
+	lastFrame      *chrome.CapturedFrame
+	lastPLI        time.Time
+	prevDropped    uint64
+	recoverTimer   *time.Timer
+	recoverPending bool
+}
+
+func newVideoPumpState(p framePump) *videoPumpState {
+	st := &videoPumpState{
+		pump:         p,
+		recoverTimer: time.NewTimer(time.Hour),
+	}
+	st.recoverTimer.Stop()
+	if req, ok := p.enc.(media.KeyFrameRequester); ok {
+		st.keyRequester = req
+	}
+	if setter, ok := p.enc.(media.BitrateSetter); ok && p.bitrateCtrl != nil {
+		st.bitrateSetter = setter
+	}
+	if stats, ok := p.sess.(transport.VideoSendStatsProvider); ok {
+		st.statsProvider = stats
+		st.prevDropped = stats.VideoSendStats().DroppedFrames
+	}
+	return st
+}
+
+func pumpCapturedFrames(ctx context.Context, p framePump) error {
+	st := newVideoPumpState(p)
+	defer st.recoverTimer.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-p.keyFrameRequests:
+			if err := st.reencodeKeyFrame(ctx); err != nil {
+				return err
+			}
+		case <-p.pliRequests:
+			if time.Since(st.lastPLI) < minPLIInterval {
+				continue
+			}
+			st.lastPLI = time.Now()
+			if err := st.reencodeKeyFrame(ctx); err != nil {
+				return err
+			}
+		case <-st.recoverTimer.C:
+			if !st.recoverPending {
+				continue
+			}
+			if err := st.reencodeKeyFrame(ctx); err != nil {
+				return err
+			}
+		case captured, ok := <-p.frames:
+			if !ok {
+				return nil
+			}
+			if err := st.handleCapturedFrame(ctx, captured); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func (s *videoPumpState) handleCapturedFrame(ctx context.Context, captured chrome.CapturedFrame) error {
+	frameCopy := captured
+	s.lastFrame = &frameCopy
+
+	sendDur, err := encodeAndSendFrame(ctx, s.pump.sess, s.pump.enc, captured)
+	if err != nil {
+		return err
+	}
+
+	droppedDelta := s.observeSendStats(captured, sendDur)
+	if droppedDelta > 0 && s.keyRequester != nil && !s.recoverPending {
+		s.recoverPending = true
+		s.recoverTimer.Reset(dropRecoverDelay)
+	}
+	return nil
+}
+
+func (s *videoPumpState) reencodeKeyFrame(ctx context.Context) error {
+	s.recoverPending = false
+	s.recoverTimer.Stop()
+	if s.keyRequester == nil {
+		return nil
+	}
+	s.keyRequester.RequestKeyFrame()
+	if s.lastFrame == nil {
+		return nil
+	}
+	if _, err := encodeAndSendFrame(ctx, s.pump.sess, s.pump.enc, *s.lastFrame); err != nil {
+		return err
+	}
+	if s.statsProvider != nil {
+		s.prevDropped = s.statsProvider.VideoSendStats().DroppedFrames
+	}
+	return nil
+}
+
+func (s *videoPumpState) observeSendStats(frame chrome.CapturedFrame, sendDur time.Duration) uint64 {
+	obs := media.SendObservation{
+		Width:        frame.Width,
+		Height:       frame.Height,
+		SendDuration: sendDur,
+	}
+	var droppedDelta uint64
+	if s.statsProvider != nil {
+		st := s.statsProvider.VideoSendStats()
+		obs.QueuedFrames = st.QueuedFrames
+		obs.QueueCapacity = st.QueueCapacity
+		if st.DroppedFrames >= s.prevDropped {
+			droppedDelta = st.DroppedFrames - s.prevDropped
+		} else {
+			droppedDelta = st.DroppedFrames
+		}
+		obs.DroppedFrames = droppedDelta
+		s.prevDropped = st.DroppedFrames
+	}
+	if s.bitrateSetter != nil {
+		if target, changed := s.pump.bitrateCtrl.Observe(obs); changed {
+			s.bitrateSetter.SetBitrate(target)
+		}
+	}
+	return droppedDelta
+}
+
+func encodeAndSendFrame(ctx context.Context, sess transport.Session, enc media.Encoder, captured chrome.CapturedFrame) (time.Duration, error) {
+	pkt, err := enc.Encode(&media.Frame{
+		Width:     captured.Width,
+		Height:    captured.Height,
+		Stride:    captured.Width * 4,
+		Format:    media.PixelFormatRGBA,
+		Data:      captured.Data,
+		Timestamp: captured.Timestamp,
+	})
+	if err != nil {
+		return 0, err
+	}
+	sendStart := time.Now()
+	err = sess.SendVideo(ctx, transport.VideoPacket{
+		Codec:     string(pkt.Codec),
+		Data:      pkt.Data,
+		Timestamp: pkt.Timestamp,
+		KeyFrame:  pkt.KeyFrame,
+	})
+	return time.Since(sendStart), err
+}

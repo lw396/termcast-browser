@@ -156,6 +156,31 @@ func TestConnectForwardsLiveStderrUntilStopped(t *testing.T) {
 	}
 }
 
+func TestResolveHostAddrsUsesDirectIPAndSSHConfig(t *testing.T) {
+	for _, target := range []string{"alice@127.0.0.1", "ssh://127.0.0.1:2222", "ssh://alice@127.0.0.1:2222/"} {
+		got := ResolveHostAddrs(t.Context(), target, 9223)
+		if !slices.Equal(got, []string{"127.0.0.1:9223"}) {
+			t.Fatalf("ResolveHostAddrs(%q) = %v, want [127.0.0.1:9223]", target, got)
+		}
+	}
+
+	home := t.TempDir()
+	sshDir := filepath.Join(home, ".ssh")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatalf("mkdir .ssh: %v", err)
+	}
+	cfg := "Host dev-box\n  HostName 127.0.0.1\n"
+	if err := os.WriteFile(filepath.Join(sshDir, "config"), []byte(cfg), 0o600); err != nil {
+		t.Fatalf("write ssh config: %v", err)
+	}
+	t.Setenv("HOME", home)
+
+	gotCfg := ResolveHostAddrs(t.Context(), "dev-box", 9224)
+	if !slices.Equal(gotCfg, []string{"127.0.0.1:9224"}) {
+		t.Fatalf("ResolveHostAddrs(ssh config alias) = %v, want [127.0.0.1:9224]", gotCfg)
+	}
+}
+
 type syncBuffer struct {
 	mu  sync.Mutex
 	buf bytes.Buffer

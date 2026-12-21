@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -12,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/lw396/termcast-browser/internal/paths"
 )
 
 type PixelFormat string
@@ -29,24 +32,55 @@ const (
 	DefaultCodec Codec = CodecH264
 )
 
-var ErrAwaitingKeyFrame = errors.New("media: awaiting stream header keyframe")
+var (
+	ErrAwaitingKeyFrame = errors.New("media: awaiting stream header keyframe")
+	errEncoderClosed    = errors.New("media: encoder closed")
+	errDecoderClosed    = errors.New("media: decoder closed")
+)
 
 type codecSpec struct {
-	container   string
-	streamMagic []byte
+	container       string
+	streamMagic     []byte
+	softwareEncoder string
+	readPacket      func(r io.Reader, includeHeader bool) (codedFrame, error)
+	extractHeader   func(data []byte) []byte
 }
 
 var codecOrder = []Codec{CodecH264, CodecVP8}
 
 var ffmpegCodecs = map[Codec]codecSpec{
 	CodecH264: {
-		container:   "flv",
-		streamMagic: []byte{'F', 'L', 'V', 0x01},
+		container:       "flv",
+		streamMagic:     []byte{'F', 'L', 'V', 0x01},
+		softwareEncoder: swEncoderH264,
+		readPacket:      readFLVPacket,
+		extractHeader:   extractFLVHeader,
 	},
 	CodecVP8: {
-		container:   "ivf",
-		streamMagic: []byte{'D', 'K', 'I', 'F'},
+		container:       "ivf",
+		streamMagic:     []byte{'D', 'K', 'I', 'F'},
+		softwareEncoder: swEncoderVP8,
+		readPacket:      readIVFPacket,
+		extractHeader:   extractIVFHeader,
 	},
+}
+
+func (c Codec) IsInterFrame() bool {
+	return c != "" && c != CodecRaw
+}
+
+func DefaultCodecForMode(local bool) Codec {
+	if local {
+		return CodecRaw
+	}
+	return DefaultCodec
+}
+
+func ValidateCodec(codec Codec) error {
+	if codec == "" || IsSupportedCodec(codec) {
+		return nil
+	}
+	return fmt.Errorf("unsupported codec %q", codec)
 }
 
 func IsSupportedCodec(codec Codec) bool {
@@ -165,32 +199,42 @@ func normalizeEvenDims(width, height int) (int, int) {
 	return max(width&^1, 2), max(height&^1, 2)
 }
 
-func packEvenRGBA(frame *Frame, targetW, targetH int) ([]byte, error) {
+func validateRGBAFrame(frame *Frame, targetW, targetH int) (int, error) {
 	if frame == nil {
-		return nil, errors.New("media: frame is nil")
+		return 0, errors.New("media: nil frame")
 	}
 	if frame.Format != PixelFormatRGBA {
-		return nil, fmt.Errorf("media: unsupported pixel format %q (want rgba)", frame.Format)
+		return 0, fmt.Errorf("media: unsupported pixel format %q (want rgba)", frame.Format)
 	}
 	if frame.Width < targetW || frame.Height < targetH {
-		return nil, fmt.Errorf("media: frame %dx%d smaller than encoder %dx%d", frame.Width, frame.Height, targetW, targetH)
+		return 0, fmt.Errorf("media: frame %dx%d smaller than encoder %dx%d", frame.Width, frame.Height, targetW, targetH)
 	}
-
-	stride := cmp.Or(frame.Stride, frame.Width*4)
-	if len(frame.Data) < stride*targetH {
-		return nil, fmt.Errorf("media: frame buffer too short (%d bytes)", len(frame.Data))
-	}
-	if stride == targetW*4 && frame.Height == targetH {
-		return frame.Data[:targetW*targetH*4], nil
-	}
-
 	rowBytes := targetW * 4
-	out := make([]byte, rowBytes*targetH)
-	for y := range targetH {
-		srcStart := y * stride
-		dstStart := y * rowBytes
-		copy(out[dstStart:dstStart+rowBytes], frame.Data[srcStart:srcStart+rowBytes])
+	stride := cmp.Or(frame.Stride, frame.Width*4)
+	if stride < rowBytes {
+		return 0, fmt.Errorf("media: invalid frame stride %d (min %d)", stride, rowBytes)
 	}
+	if len(frame.Data) < stride*targetH {
+		return 0, fmt.Errorf("media: frame buffer too short (%d bytes)", len(frame.Data))
+	}
+	return stride, nil
+}
+
+func packEvenRGBA(frame *Frame, targetW, targetH int) ([]byte, error) {
+	stride, err := validateRGBAFrame(frame, targetW, targetH)
+	if err != nil {
+		return nil, err
+	}
+	rowBytes := targetW * 4
+	if stride == rowBytes && frame.Height == targetH {
+		return frame.Data[:rowBytes*targetH], nil
+	}
+	out := make([]byte, rowBytes*targetH)
+	copyPackedRGBA(out, frame.Data, packedRGBACopy{
+		widthBytes: rowBytes,
+		height:     targetH,
+		stride:     stride,
+	})
 	return out, nil
 }
 
@@ -217,34 +261,23 @@ func defaultFFmpegDiscoveryOptions() FFmpegDiscoveryOptions {
 }
 
 func defaultManagedFFmpegDirs() []string {
-	if dataHome := os.Getenv("XDG_DATA_HOME"); dataHome != "" {
-		return []string{filepath.Join(dataHome, "termcast-browser", "ffmpeg")}
-	}
-	if home, err := os.UserHomeDir(); err == nil {
-		return []string{filepath.Join(home, ".local", "share", "termcast-browser", "ffmpeg")}
-	}
-	return nil
+	return []string{paths.FFmpegDir()}
 }
 
 func findFFmpegInManaged(dirs []string) string {
+	return findExecutableInDirs(dirs, "ffmpeg")
+}
+
+func findFFmpegInPath(pathEnv string) string {
+	return findExecutableInDirs(filepath.SplitList(pathEnv), "ffmpeg")
+}
+
+func findExecutableInDirs(dirs []string, name string) string {
 	for _, dir := range dirs {
 		if dir == "" {
 			continue
 		}
-		candidate := filepath.Join(dir, "ffmpeg")
-		if isExecutable(candidate) {
-			return candidate
-		}
-	}
-	return ""
-}
-
-func findFFmpegInPath(pathEnv string) string {
-	for _, dir := range filepath.SplitList(pathEnv) {
-		if dir == "" {
-			continue
-		}
-		candidate := filepath.Join(dir, "ffmpeg")
+		candidate := filepath.Join(dir, name)
 		if isExecutable(candidate) {
 			return candidate
 		}

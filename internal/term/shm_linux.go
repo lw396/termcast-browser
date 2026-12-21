@@ -9,10 +9,17 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 )
 
 const shmRootDir = "/dev/shm"
+
+var globalSHMSeq atomic.Uint64
+
+func nextProbeSHMName() string {
+	return fmt.Sprintf("/tb-%d-q%d", os.Getpid(), globalSHMSeq.Add(1))
+}
 
 type SHMBuffer struct {
 	mu     sync.Mutex

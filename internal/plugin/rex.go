@@ -11,16 +11,16 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/lw396/termcast-browser/internal/paths"
 	rexplugin "github.com/lw396/termcast-browser/plugins/rex"
 )
 
 const (
-	rexAdapterName      = "rex"
-	rexDefaultKey       = "shift+ctrl+b"
-	rexDefaultRatio     = 50
-	rexManagedLuaName   = "termcast-browser.lua"
-	rexCommentPrefix    = "--"
-	defaultTermcastBin  = "termcast-browser"
+	rexAdapterName    = "rex"
+	rexDefaultKey     = "shift+ctrl+b"
+	rexDefaultRatio   = 50
+	rexManagedLuaName = "termcast-browser.lua"
+	rexCommentPrefix  = "--"
 )
 
 type RexAdapter struct{}
@@ -37,7 +37,7 @@ func (a *RexAdapter) ConfigPath() string {
 	if custom := strings.TrimSpace(os.Getenv("REX_CONFIG")); custom != "" {
 		return custom
 	}
-	return filepath.Join(userConfigDir(), "rex", "init.lua")
+	return filepath.Join(paths.ConfigDir(), "rex", "init.lua")
 }
 
 func (a *RexAdapter) ScriptPath() string {
@@ -57,7 +57,6 @@ func (a *RexAdapter) Detect(_ context.Context) DetectResult {
 		return DetectResult{
 			Detected:   true,
 			ConfigPath: cfgPath,
-			Reason:     "TERM_PROGRAM=rex",
 		}
 	}
 	return DetectResult{
@@ -131,7 +130,7 @@ func applyRexInstall(spec rexInstallSpec) (string, error) {
 	if !spec.cfgChanged {
 		return "", nil
 	}
-	return ApplyConfigEdit(spec.cfgPath, spec.nextCfg, false)
+	return ApplyConfigEdit(spec.cfgPath, spec.nextCfg)
 }
 
 func (a *RexAdapter) Uninstall(_ context.Context, opts UninstallOptions) (UninstallResult, error) {
@@ -171,7 +170,7 @@ func (a *RexAdapter) Uninstall(_ context.Context, opts UninstallOptions) (Uninst
 	}
 
 	if edit.Changed {
-		backupPath, err := RemoveOrWriteConfig(cfgPath, edit.Content, false)
+		backupPath, err := RemoveOrWriteConfig(cfgPath, edit.Content)
 		if err != nil {
 			return UninstallResult{}, err
 		}
@@ -240,17 +239,6 @@ func buildRexUninstallPreview(spec rexPreviewSpec) string {
 		b.WriteString(FormatDryRunPreview(spec.cfgPath, spec.beforeCfg, spec.afterCfg))
 	}
 	return b.String()
-}
-
-func readOptionalFile(path string) (string, error) {
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return "", nil
-	}
-	if err != nil {
-		return "", fmt.Errorf("plugin: read %s: %w", path, err)
-	}
-	return string(data), nil
 }
 
 func fileExists(path string) bool {

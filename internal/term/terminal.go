@@ -30,6 +30,28 @@ type fdProvider interface {
 	Fd() uintptr
 }
 
+func IsTerminalWriter(w io.Writer) bool {
+	if w == nil {
+		return false
+	}
+	fp, ok := w.(fdProvider)
+	if !ok {
+		return false
+	}
+	return xterm.IsTerminal(int(fp.Fd()))
+}
+
+func isTerminalReader(r io.Reader) bool {
+	if r == nil {
+		return false
+	}
+	fp, ok := r.(fdProvider)
+	if !ok {
+		return false
+	}
+	return xterm.IsTerminal(int(fp.Fd()))
+}
+
 type syncWriter struct {
 	mu sync.Mutex
 	w  io.Writer

@@ -17,9 +17,37 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/lw396/termcast-browser/internal/paths"
 )
 
-const cdpHTTPTimeout = 10 * time.Second
+const (
+	cdpHTTPTimeout      = 10 * time.Second
+	managedChromePrefix = "chrome-"
+)
+
+var managedChromeRelCandidates = []string{
+	filepath.Join("chrome-linux64", "chrome"),
+	filepath.Join("chrome-linux-arm64", "chrome"),
+	filepath.Join("chrome-linux", "chrome"),
+	filepath.Join("chrome-mac-arm64", "Google Chrome for Testing.app", "Contents", "MacOS", "Google Chrome for Testing"),
+	filepath.Join("chrome-mac-x64", "Google Chrome for Testing.app", "Contents", "MacOS", "Google Chrome for Testing"),
+	"chrome",
+}
+
+func ManagedVersionDir(browsersDir, version string) string {
+	return filepath.Join(browsersDir, managedChromePrefix+version)
+}
+
+func FindExtractedManagedBinary(versionDir string) string {
+	for _, rel := range managedChromeRelCandidates {
+		p := filepath.Join(versionDir, rel)
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			return p
+		}
+	}
+	return ""
+}
 
 var defaultCDPHTTPClient = &http.Client{Timeout: cdpHTTPTimeout}
 
@@ -179,22 +207,33 @@ func defaultDiscoveryOptions() DiscoveryOptions {
 }
 
 func defaultManagedBrowserDirs() []string {
-	if dataHome := os.Getenv("XDG_DATA_HOME"); dataHome != "" {
-		return []string{filepath.Join(dataHome, "termcast-browser", "browsers")}
-	}
-	if home, err := os.UserHomeDir(); err == nil {
-		return []string{filepath.Join(home, ".local", "share", "termcast-browser", "browsers")}
-	}
-	return nil
+	return []string{paths.BrowsersDir()}
 }
 
-type managedBrowserDir struct {
-	version string
-	path    string
+type versionedDir struct {
+	key  string
+	path string
+}
+
+type versionedBinarySpec struct {
+	prefix        string
+	relCandidates []string
+	validKey      func(string) bool
+	sortCmp       func(a, b string) int
 }
 
 func findInManagedBrowsers(dirs []string) string {
-	var matches []managedBrowserDir
+	return findVersionedBinary(dirs, versionedBinarySpec{
+		prefix:        managedChromePrefix,
+		relCandidates: managedChromeRelCandidates,
+		sortCmp: func(a, b string) int {
+			return compareVersionStrings(b, a)
+		},
+	})
+}
+
+func findVersionedBinary(dirs []string, spec versionedBinarySpec) string {
+	var matches []versionedDir
 	for _, root := range dirs {
 		entries, err := os.ReadDir(root)
 		if err != nil {
@@ -204,30 +243,25 @@ func findInManagedBrowsers(dirs []string) string {
 			if !entry.IsDir() {
 				continue
 			}
-			version, ok := strings.CutPrefix(entry.Name(), "chrome-")
-			if !ok || version == "" {
+			key, ok := strings.CutPrefix(entry.Name(), spec.prefix)
+			if !ok || key == "" {
 				continue
 			}
-			matches = append(matches, managedBrowserDir{
-				version: version,
-				path:    filepath.Join(root, entry.Name()),
+			if spec.validKey != nil && !spec.validKey(key) {
+				continue
+			}
+			matches = append(matches, versionedDir{
+				key:  key,
+				path: filepath.Join(root, entry.Name()),
 			})
 		}
 	}
 
-	slices.SortFunc(matches, func(a, b managedBrowserDir) int {
-		return compareVersionStrings(b.version, a.version)
+	slices.SortFunc(matches, func(a, b versionedDir) int {
+		return spec.sortCmp(a.key, b.key)
 	})
-	relCandidates := []string{
-		filepath.Join("chrome-linux64", "chrome"),
-		filepath.Join("chrome-linux-arm64", "chrome"),
-		filepath.Join("chrome-linux", "chrome"),
-		filepath.Join("chrome-mac-arm64", "Google Chrome for Testing.app", "Contents", "MacOS", "Google Chrome for Testing"),
-		filepath.Join("chrome-mac-x64", "Google Chrome for Testing.app", "Contents", "MacOS", "Google Chrome for Testing"),
-		"chrome",
-	}
 	for _, m := range matches {
-		for _, rel := range relCandidates {
+		for _, rel := range spec.relCandidates {
 			candidate := filepath.Join(m.path, rel)
 			if isExecutableFile(candidate) {
 				return candidate
@@ -311,46 +345,20 @@ func findInPlaywright(dirs []string) string {
 	return findPlaywrightPrefix(dirs, "chromium_headless_shell-", shellRel)
 }
 
-type pwRevision struct {
-	rev  int
-	path string
-}
-
 func findPlaywrightPrefix(dirs []string, prefix string, relCandidates []string) string {
-	var matches []pwRevision
-	for _, root := range dirs {
-		entries, err := os.ReadDir(root)
-		if err != nil {
-			continue
-		}
-		for _, entry := range entries {
-			if !entry.IsDir() {
-				continue
-			}
-			suffix, ok := strings.CutPrefix(entry.Name(), prefix)
-			if !ok {
-				continue
-			}
-			rev, err := strconv.Atoi(suffix)
-			if err != nil {
-				continue
-			}
-			matches = append(matches, pwRevision{rev: rev, path: filepath.Join(root, entry.Name())})
-		}
-	}
-
-	slices.SortFunc(matches, func(a, b pwRevision) int {
-		return cmp.Compare(b.rev, a.rev)
+	return findVersionedBinary(dirs, versionedBinarySpec{
+		prefix:        prefix,
+		relCandidates: relCandidates,
+		validKey: func(key string) bool {
+			_, err := strconv.Atoi(key)
+			return err == nil
+		},
+		sortCmp: func(a, b string) int {
+			na, _ := strconv.Atoi(a)
+			nb, _ := strconv.Atoi(b)
+			return cmp.Compare(nb, na)
+		},
 	})
-	for _, m := range matches {
-		for _, rel := range relCandidates {
-			candidate := filepath.Join(m.path, rel)
-			if isExecutableFile(candidate) {
-				return candidate
-			}
-		}
-	}
-	return ""
 }
 
 func firstExecutable(paths []string) string {

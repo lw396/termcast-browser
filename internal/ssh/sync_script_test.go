@@ -1,7 +1,9 @@
 package ssh
 
 import (
-	"strings"
+	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -131,29 +133,40 @@ func TestResolveReleaseDownloadURL(t *testing.T) {
 	})
 }
 
-func TestParseProbeOutputIgnoresMOTDAndParsesFields(t *testing.T) {
-	stdout := strings.Join([]string{
-		"Welcome to Ubuntu 24.04 LTS",
-		"TERMCAST_PROBE_BEGIN=1",
-		"EXISTS=1",
-		"BIN=/home/dev/.local/bin/termcast-browser",
-		"DEFAULT_BIN=/home/dev/.local/bin/termcast-browser",
-		"WRITABLE=1",
-		"IN_PATH=0",
-		"VERSION=termcast-browser version v0.1.0 (commit deadbeef)",
-		"OS=Linux",
-		"ARCH=x86_64",
-		"TERMCAST_PROBE_END=1",
-	}, "\n")
-
-	got, err := parseProbeOutput(stdout)
-	if err != nil {
-		t.Fatalf("parseProbeOutput() error = %v", err)
+func TestProbeRemoteIgnoresMOTDAndParsesMetadata(t *testing.T) {
+	remoteHome := t.TempDir()
+	binDir := filepath.Join(remoteHome, ".local", "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir remote bin: %v", err)
 	}
-	if !got.Exists || got.BinaryPath != "/home/dev/.local/bin/termcast-browser" || !got.Writable || got.InPath {
+	remoteBin := filepath.Join(binDir, "termcast-browser")
+	if err := os.WriteFile(remoteBin, []byte("#!/bin/sh\necho 'termcast-browser version v0.1.0 (commit deadbeef)'\n"), 0o755); err != nil {
+		t.Fatalf("write fake remote binary: %v", err)
+	}
+
+	shimPath := filepath.Join(t.TempDir(), "ssh-motd-shim.sh")
+	shim := fmt.Sprintf(`#!/bin/sh
+echo "Welcome to Ubuntu 24.04 LTS"
+echo "Last login: Mon Jan 1 00:00:00 2026"
+export HOME=%q
+export PATH="/usr/bin:/bin"
+exec /bin/sh -s
+`, remoteHome)
+	if err := os.WriteFile(shimPath, []byte(shim), 0o755); err != nil {
+		t.Fatalf("write ssh shim: %v", err)
+	}
+
+	got, err := ProbeRemote(t.Context(), SyncConfig{
+		Host:   "devbox",
+		SSHBin: shimPath,
+	})
+	if err != nil {
+		t.Fatalf("ProbeRemote() error = %v", err)
+	}
+	if !got.Exists || got.BinaryPath != remoteBin || !got.Writable || got.InPath {
 		t.Fatalf("unexpected probe flags/path: %+v", got)
 	}
-	if got.Version != "v0.1.0" || got.OS != "linux" || got.Arch != "amd64" {
+	if got.Version != "v0.1.0" || got.OS == "" || got.Arch == "" {
 		t.Fatalf("unexpected probe metadata: %+v", got)
 	}
 }

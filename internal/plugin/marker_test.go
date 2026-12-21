@@ -79,7 +79,7 @@ func TestMarkerBlockEmptyFileAndUnbalancedError(t *testing.T) {
 	}
 }
 
-func TestApplyConfigEditDryRunAndBackup(t *testing.T) {
+func TestApplyConfigEditCreatesBackupAndPreservesMode(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "herdr", "config.toml")
 	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
@@ -92,19 +92,7 @@ func TestApplyConfigEditDryRunAndBackup(t *testing.T) {
 
 	next := orig + "\n# >>> termcast-browser >>>\nfoo = 1\n# <<< termcast-browser <<<\n"
 
-	backup, err := plugin.ApplyConfigEdit(cfgPath, next, true)
-	if err != nil {
-		t.Fatalf("ApplyConfigEdit(dryRun) error = %v", err)
-	}
-	if backup != "" {
-		t.Fatalf("dryRun backup = %q, want empty", backup)
-	}
-	got, _ := os.ReadFile(cfgPath)
-	if string(got) != orig {
-		t.Fatalf("dryRun modified config file: %q", string(got))
-	}
-
-	backup, err = plugin.ApplyConfigEdit(cfgPath, next, false)
+	backup, err := plugin.ApplyConfigEdit(cfgPath, next)
 	if err != nil {
 		t.Fatalf("ApplyConfigEdit() error = %v", err)
 	}
@@ -115,7 +103,7 @@ func TestApplyConfigEditDryRunAndBackup(t *testing.T) {
 	if err != nil || string(bakBytes) != orig {
 		t.Fatalf("backup content = %q err=%v, want %q", string(bakBytes), err, orig)
 	}
-	got, err = os.ReadFile(cfgPath)
+	got, err := os.ReadFile(cfgPath)
 	if err != nil || string(got) != next {
 		t.Fatalf("updated content = %q err=%v, want %q", string(got), err, next)
 	}

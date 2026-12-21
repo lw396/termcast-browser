@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"cmp"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -15,18 +16,16 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"strings"
+	"sync"
 	"time"
 
+	"github.com/lw396/termcast-browser/internal/protocol"
 	"github.com/quic-go/quic-go"
 )
 
 const (
 	QUICALPN = "termcast-browser/1"
-
-	frameTypeQUICAuth       byte = 5
-	frameTypeQUICAuthAck    byte = 6
-	frameTypeQUICAuthCommit byte = 7
-	frameTypeQUICAuthDone   byte = 8
 
 	quicErrAuthFailed      quic.ApplicationErrorCode = 0x100
 	quicErrSessionClosed   quic.ApplicationErrorCode = 0x101
@@ -36,6 +35,8 @@ const (
 	quicMaxIncomingStreams    = 16
 	quicKeepAlivePeriod       = 5 * time.Second
 	quicMaxIdleTimeout        = 30 * time.Second
+	defaultQUICDialTimeout    = 300 * time.Millisecond
+	quicCommitTimeout         = 2 * time.Second
 )
 
 type QUICCertificate struct {
@@ -231,11 +232,144 @@ func AcceptQUICAuth(
 	sess := NewQUICSession(conn, ctrlStream)
 	if hooks.Commit != nil {
 		if err := hooks.Commit(sess); err != nil {
+			if hooks.Abort != nil {
+				hooks.Abort()
+			}
 			_ = sess.Close()
 			return err
 		}
 	}
 	return nil
+}
+
+type QUICUpgradeConfig struct {
+	Session       *SwitchableSession
+	Offer         *protocol.QUICBootstrap
+	DialTimeout   time.Duration
+	ResolveAddrs  func(ctx context.Context) []string
+}
+
+func UpgradeSessionToQUIC(ctx context.Context, cfg QUICUpgradeConfig) {
+	if cfg.Session == nil || cfg.Offer == nil {
+		return
+	}
+	if cfg.Offer.SPKISHA256 == "" || cfg.Offer.Token == "" {
+		return
+	}
+
+	timeout := cmp.Or(cfg.DialTimeout, defaultQUICDialTimeout)
+	winner := raceQUICCandidates(ctx, cfg.Offer, cfg.ResolveAddrs, timeout)
+	if winner == nil {
+		return
+	}
+
+	pending, err := cfg.Session.BeginUpgrade()
+	if err != nil {
+		winner.Abort()
+		return
+	}
+
+	commitCtx, commitCancel := context.WithTimeout(ctx, quicCommitTimeout)
+	quicSess, err := winner.Commit(commitCtx)
+	commitCancel()
+	if err != nil {
+		pending.Abort()
+		return
+	}
+
+	_ = pending.Commit(quicSess)
+}
+
+func raceQUICCandidates(
+	ctx context.Context,
+	offer *protocol.QUICBootstrap,
+	resolveAddrs func(context.Context) []string,
+	timeout time.Duration,
+) *PendingQUICDial {
+	raceCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	racer := &quicCandidateRacer{
+		offer:    offer,
+		seen:     make(map[string]struct{}),
+		winnerCh: make(chan *PendingQUICDial, 1),
+	}
+	for _, addr := range offer.Addrs {
+		racer.spawn(raceCtx, addr)
+	}
+	if resolveAddrs != nil {
+		racer.wg.Go(func() {
+			for _, addr := range resolveAddrs(raceCtx) {
+				racer.spawn(raceCtx, addr)
+			}
+		})
+	}
+	return racer.awaitWinner(raceCtx, cancel)
+}
+
+type quicCandidateRacer struct {
+	offer    *protocol.QUICBootstrap
+	seenMu   sync.Mutex
+	seen     map[string]struct{}
+	winnerCh chan *PendingQUICDial
+	wg       sync.WaitGroup
+}
+
+func (r *quicCandidateRacer) spawn(ctx context.Context, addr string) {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return
+	}
+	r.seenMu.Lock()
+	if _, dup := r.seen[addr]; dup {
+		r.seenMu.Unlock()
+		return
+	}
+	r.seen[addr] = struct{}{}
+	r.seenMu.Unlock()
+
+	r.wg.Go(func() {
+		pending, err := DialQUIC(ctx, QUICDialConfig{
+			Addr:       addr,
+			SPKISHA256: r.offer.SPKISHA256,
+			Token:      r.offer.Token,
+		})
+		if err != nil {
+			return
+		}
+		select {
+		case r.winnerCh <- pending:
+		default:
+			pending.Abort()
+		}
+	})
+}
+
+func (r *quicCandidateRacer) awaitWinner(raceCtx context.Context, cancel context.CancelFunc) *PendingQUICDial {
+	allDone := make(chan struct{})
+	go func() {
+		r.wg.Wait()
+		close(allDone)
+	}()
+
+	var winner *PendingQUICDial
+	select {
+	case winner = <-r.winnerCh:
+		cancel()
+	case <-allDone:
+	case <-raceCtx.Done():
+	}
+
+	<-allDone
+	select {
+	case extra := <-r.winnerCh:
+		if winner == nil {
+			return extra
+		}
+		extra.Abort()
+	default:
+	}
+	return winner
 }
 
 func clientQUICAuth(ctx context.Context, stream *quic.Stream, token string) error {

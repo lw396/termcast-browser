@@ -1,7 +1,9 @@
 package transport
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -75,6 +77,30 @@ type videoEnqueueTarget struct {
 	errFn       func() error
 	dropCounter *atomic.Uint64
 	onDrop      func()
+}
+
+func cloneValidatedVideoPacket(pkt VideoPacket) (VideoPacket, error) {
+	if len(pkt.Codec) > 255 {
+		return VideoPacket{}, fmt.Errorf("video codec name too long: %d", len(pkt.Codec))
+	}
+	return VideoPacket{
+		Codec:     pkt.Codec,
+		Data:      bytes.Clone(pkt.Data),
+		Timestamp: pkt.Timestamp,
+		KeyFrame:  pkt.KeyFrame,
+	}, nil
+}
+
+func notifyDrop(done <-chan struct{}, drops chan<- struct{}) {
+	select {
+	case <-done:
+		return
+	default:
+	}
+	select {
+	case drops <- struct{}{}:
+	default:
+	}
 }
 
 func isInterFrameCodec(codec string) bool {

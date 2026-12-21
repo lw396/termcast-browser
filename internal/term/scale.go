@@ -3,6 +3,7 @@ package term
 import (
 	"cmp"
 	"math"
+	"unsafe"
 )
 
 type AspectFitInput struct {
@@ -81,6 +82,10 @@ func (t CanvasTransform) CanvasToPage(canvasX, canvasY float64) PagePoint {
 }
 
 func ScaleAspectFitRGBA(src RGBAImage, tr CanvasTransform) RGBAImage {
+	return ScaleAspectFitRGBATo(nil, src, tr)
+}
+
+func ScaleAspectFitRGBATo(dstBuf []byte, src RGBAImage, tr CanvasTransform) RGBAImage {
 	if !isValidRGBA(src) || tr.CanvasWidth <= 0 || tr.CanvasHeight <= 0 || tr.ContentW <= 0 || tr.ContentH <= 0 {
 		return src
 	}
@@ -89,12 +94,29 @@ func ScaleAspectFitRGBA(src RGBAImage, tr CanvasTransform) RGBAImage {
 		return src
 	}
 
-	dstData := make([]byte, tr.CanvasWidth*tr.CanvasHeight*4)
-	fillOpaqueBlack(dstData)
+	needed := tr.CanvasWidth * tr.CanvasHeight * 4
+	if cap(dstBuf) < needed || slicesOverlap(dstBuf[:needed], src.Data) {
+		dstBuf = make([]byte, needed)
+	} else {
+		dstBuf = dstBuf[:needed]
+		clear(dstBuf)
+	}
+	fillOpaqueBlack(dstBuf)
 
-	dst := RGBAImage{Width: tr.CanvasWidth, Height: tr.CanvasHeight, Data: dstData}
+	dst := RGBAImage{Width: tr.CanvasWidth, Height: tr.CanvasHeight, Data: dstBuf}
 	blitScaledBilinear(src, dst, tr)
 	return dst
+}
+
+func slicesOverlap(a, b []byte) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	aStart := uintptr(unsafe.Pointer(&a[0]))
+	aEnd := uintptr(unsafe.Pointer(&a[len(a)-1]))
+	bStart := uintptr(unsafe.Pointer(&b[0]))
+	bEnd := uintptr(unsafe.Pointer(&b[len(b)-1]))
+	return aStart <= bEnd && bStart <= aEnd
 }
 
 func isValidRGBA(img RGBAImage) bool {

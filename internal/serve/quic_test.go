@@ -249,8 +249,14 @@ func TestDaemonQUICSecurityRejectionsPreserveSSHAndPhase1Compat(t *testing.T) {
 	// Original SSH session must still be healthy after all rejected upgrade attempts.
 	assertResizeEcho(t, ctx, sshSess, protocol.ResizeEvent{Width: 700, Height: 500})
 
-	// Replay test: new session upgrades once, replaying the same token must fail.
-	conn2, hello2 := dialQUICCapable(t, ctx, sockPath, true)
+	// Replay test on a separate daemon with generous TTL so valid first use cannot flake under load.
+	replaySock := filepath.Join(t.TempDir(), "replay.sock")
+	startQUICTestDaemon(t, ctx, DaemonConfig{
+		SocketPath: replaySock,
+		QUICAddr:   "127.0.0.1:0",
+		OnSession:  echoControlSession,
+	})
+	conn2, hello2 := dialQUICCapable(t, ctx, replaySock, true)
 	defer conn2.Close()
 	sshSess2 := transport.NewStreamSession(conn2)
 	defer sshSess2.Close()

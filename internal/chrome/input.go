@@ -8,9 +8,9 @@ import (
 )
 
 func (c *Client) DispatchMouse(ctx context.Context, evt protocol.MouseEvent) error {
-	sessionID := c.focusedSessionID()
-	if sessionID == "" {
-		return errNoFocusedPage
+	sessionID, err := c.requireFocusedSession()
+	if err != nil {
+		return err
 	}
 
 	params, err := buildCDPMouseParams(evt)
@@ -26,9 +26,9 @@ func (c *Client) DispatchMouse(ctx context.Context, evt protocol.MouseEvent) err
 }
 
 func (c *Client) DispatchKey(ctx context.Context, evt protocol.KeyEvent) error {
-	sessionID := c.focusedSessionID()
-	if sessionID == "" {
-		return errNoFocusedPage
+	sessionID, err := c.requireFocusedSession()
+	if err != nil {
+		return err
 	}
 
 	params, err := buildCDPKeyParams(evt)

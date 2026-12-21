@@ -194,6 +194,21 @@ func (p *Proxy) handleProtocol(w http.ResponseWriter, r *http.Request) {
 	writeRawResponse(w, res.status, res.body)
 }
 
+func normalizeUpstreamHost(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if !strings.Contains(trimmed, "://") {
+		trimmed = "http://" + trimmed
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return strings.TrimSpace(raw)
+	}
+	return u.Host
+}
+
 func (p *Proxy) upstreamHostAddr() (string, error) {
 	p.mu.RLock()
 	host := p.upstreamHost

@@ -4,7 +4,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 
 	"github.com/lw396/termcast-browser/internal/plugin"
@@ -38,7 +37,6 @@ type parsedPluginOpenArgs struct {
 }
 
 func parsePluginOpenArgs(raw []string) (parsedPluginOpenArgs, error) {
-	reordered := reorderPluginOpenArgs(raw)
 	fs := flag.NewFlagSet("plugin open", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 
@@ -53,7 +51,7 @@ func parsePluginOpenArgs(raw []string) (parsedPluginOpenArgs, error) {
 	fs.BoolVar(&out.showHelp, "help", false, "Show help")
 	fs.BoolVar(&out.showHelp, "h", false, "Show help")
 
-	if err := fs.Parse(reordered); err != nil {
+	if err := fs.Parse(reorderFlagSetArgs(fs, raw)); err != nil {
 		return parsedPluginOpenArgs{}, err
 	}
 	if out.showHelp {
@@ -66,15 +64,20 @@ func parsePluginOpenArgs(raw []string) (parsedPluginOpenArgs, error) {
 	return out, nil
 }
 
-func reorderPluginOpenArgs(raw []string) []string {
-	valueFlags := map[string]bool{
-		"--mode": true, "-mode": true,
-		"--host": true, "-host": true,
-		"--pane": true, "-pane": true,
-		"--ratio": true, "-ratio": true,
-		"--bin": true, "-bin": true,
-		"--herdr-bin": true, "-herdr-bin": true,
-	}
+type boolFlagChecker interface {
+	IsBoolFlag() bool
+}
+
+func reorderFlagSetArgs(fs *flag.FlagSet, raw []string) []string {
+	valueFlags := make(map[string]bool)
+	fs.VisitAll(func(f *flag.Flag) {
+		if bf, ok := f.Value.(boolFlagChecker); ok && bf.IsBoolFlag() {
+			return
+		}
+		valueFlags["-"+f.Name] = true
+		valueFlags["--"+f.Name] = true
+	})
+
 	var flags, pos []string
 	for i := 0; i < len(raw); i++ {
 		arg := raw[i]
@@ -106,7 +109,7 @@ func runPluginOpen(c *cli.Context) error {
 	}
 
 	opts := parsed.opts
-	opts.Stdin = os.Stdin
+	opts.Stdin = c.App.Reader
 	opts.Stdout = c.App.Writer
 	opts.Stderr = c.App.ErrWriter
 

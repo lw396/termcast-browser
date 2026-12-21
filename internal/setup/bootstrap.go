@@ -60,6 +60,7 @@ func EnsureDependencies(ctx context.Context, opts EnsureOptions) (EnsureResult, 
 	if missingBrowser {
 		step++
 		chromeOpts.Step = formatStep(step, totalSteps)
+		chromeOpts.Force = true
 		path, err := EnsureBrowser(ctx, chromeOpts)
 		if err != nil {
 			return res, err
@@ -71,6 +72,7 @@ func EnsureDependencies(ctx context.Context, opts EnsureOptions) (EnsureResult, 
 	if missingFFmpeg {
 		step++
 		ffmpegOpts.Step = formatStep(step, totalSteps)
+		ffmpegOpts.Force = true
 		path, err := EnsureFFmpeg(ctx, ffmpegOpts)
 		if err != nil {
 			return res, err

@@ -21,7 +21,6 @@ type herdrProcessEntry struct {
 
 type herdrPaneProcessInfo struct {
 	PaneID              string              `json:"pane_id"`
-	ShellPID            int                 `json:"shell_pid"`
 	ForegroundProcesses []herdrProcessEntry `json:"foreground_processes"`
 }
 

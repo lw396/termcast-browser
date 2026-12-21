@@ -3,6 +3,7 @@ package serve
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -94,8 +95,14 @@ func TestDialOrStartDaemonRunsBeforeAutostartOutsideStartTimeout(t *testing.T) {
 		DaemonBin:    "/nonexistent-binary-must-not-run",
 		BeforeAutostart: func(ctx context.Context) error {
 			ran = true
-			time.Sleep(120 * time.Millisecond)
-			return sentinelErr
+			timer := time.NewTimer(120 * time.Millisecond)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("BeforeAutostart context expired prematurely: %w", ctx.Err())
+			case <-timer.C:
+				return sentinelErr
+			}
 		},
 	})
 	if !ran {

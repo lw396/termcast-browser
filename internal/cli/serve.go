@@ -2,12 +2,15 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime"
 	"strings"
 	"time"
 
+	"github.com/lw396/termcast-browser/internal/chrome"
 	"github.com/lw396/termcast-browser/internal/media"
+	"github.com/lw396/termcast-browser/internal/paths"
 	"github.com/lw396/termcast-browser/internal/serve"
 	"github.com/lw396/termcast-browser/internal/setup"
 	"github.com/urfave/cli/v2"
@@ -27,7 +30,7 @@ func serveFlags() []cli.Flag {
 		&cli.StringFlag{
 			Name:  "socket",
 			Usage: "Local Unix Domain Socket path for Viewer session IPC",
-			Value: serve.DefaultSocketPath(),
+			Value: paths.SocketPath(),
 		},
 		&cli.StringFlag{
 			Name:    "cdp-addr",
@@ -47,7 +50,7 @@ func serveFlags() []cli.Flag {
 		&cli.StringFlag{
 			Name:  "user-data-dir",
 			Usage: "Persistent Personal Browser --user-data-dir directory",
-			Value: serve.DefaultProfileDir(),
+			Value: paths.ProfileDir(),
 		},
 		&cli.StringFlag{
 			Name:  "chrome-bin",
@@ -76,6 +79,10 @@ func serveFlags() []cli.Flag {
 }
 
 func runServe(c *cli.Context) error {
+	codec := media.Codec(c.String("codec"))
+	if err := media.ValidateCodec(codec); err != nil {
+		return fmt.Errorf("serve: %w", err)
+	}
 	hwaccel, err := media.ParseHWAccelMode(c.String("hwaccel"))
 	if err != nil {
 		return err
@@ -102,9 +109,9 @@ func runServe(c *cli.Context) error {
 		ChromeBin:      chromeBin,
 		HWAccel:        hwaccel,
 		InitialURL:     c.String("initial-url"),
-		Codec:          media.Codec(c.String("codec")),
+		Codec:          codec,
 	})
-	if err != nil && runtime.GOOS == "linux" && chromeBin != "" {
+	if err != nil && errors.Is(err, chrome.ErrLaunchFailed) && runtime.GOOS == "linux" && chromeBin != "" {
 		diagCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		if diag, diagErr := setup.DiagnoseBrowserLibs(diagCtx, chromeBin); diagErr == nil && len(diag.Missing) > 0 {

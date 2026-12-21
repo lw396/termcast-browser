@@ -5,10 +5,10 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"os"
 
 	"github.com/lw396/termcast-browser/internal/attach"
 	"github.com/lw396/termcast-browser/internal/media"
+	"github.com/lw396/termcast-browser/internal/paths"
 	"github.com/lw396/termcast-browser/internal/serve"
 	"github.com/lw396/termcast-browser/internal/setup"
 	"github.com/lw396/termcast-browser/internal/ssh"
@@ -95,8 +95,8 @@ func runAttach(c *cli.Context) error {
 	}
 
 	codec := media.Codec(c.String("codec"))
-	if codec != "" && !media.IsSupportedCodec(codec) {
-		return fmt.Errorf("attach: unsupported codec %q", codec)
+	if err := media.ValidateCodec(codec); err != nil {
+		return fmt.Errorf("attach: %w", err)
 	}
 
 	noAutoInstall := c.Bool("no-auto-install")
@@ -109,7 +109,7 @@ func runAttach(c *cli.Context) error {
 		RemoteVersion: c.String("remote-version"),
 		AutoUpgrade:   c.Bool("auto-upgrade"),
 		NoAutoInstall: noAutoInstall,
-		PromptIn:      os.Stdin,
+		PromptIn:      c.App.Reader,
 		Progress:      progressOut,
 	})
 	if err != nil {
@@ -127,15 +127,16 @@ func runAttach(c *cli.Context) error {
 		Codec:         codec,
 		DPR:           dpr,
 		NoAutoInstall: noAutoInstall,
-		Stdin:         os.Stdin,
-		Stdout:        os.Stdout,
+		Stdin:         c.App.Reader,
+		Stdout:        c.App.Writer,
 		LiveStderr:    progressOut,
 		BeforeConnect: remoteBeforeConnect(codec, noAutoInstall, progressOut),
 	})
 }
 
 func remoteBeforeConnect(codec media.Codec, noAutoInstall bool, progressOut io.Writer) func(context.Context) error {
-	if codec == media.CodecRaw {
+	effective := cmp.Or(codec, media.DefaultCodecForMode(false))
+	if !effective.IsInterFrame() {
 		return nil
 	}
 	return func(ctx context.Context) error {
@@ -153,24 +154,26 @@ func runLocalAttach(c *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	socketPath := cmp.Or(c.String("socket"), serve.DefaultSocketPath())
 	codec := media.Codec(c.String("codec"))
+	if err := media.ValidateCodec(codec); err != nil {
+		return fmt.Errorf("attach: %w", err)
+	}
+	socketPath := cmp.Or(c.String("socket"), paths.SocketPath())
 	noAutoInstall := c.Bool("no-auto-install")
 	progressOut := c.App.ErrWriter
-	needFFmpeg := codec != "" && codec != media.CodecRaw
+	needFFmpeg := cmp.Or(codec, media.DefaultCodecForMode(true)).IsInterFrame()
 
 	return attach.Run(c.Context, attach.Config{
-		SocketPath:    socketPath,
-		Codec:         codec,
-		DPR:           dpr,
-		NoAutoInstall: noAutoInstall,
-		Stdin:         os.Stdin,
-		Stdout:        os.Stdout,
-		LiveStderr:    progressOut,
+		SocketPath: socketPath,
+		Codec:      codec,
+		DPR:        dpr,
+		Stdin:      c.App.Reader,
+		Stdout:     c.App.Writer,
 		DialLocal: func(ctx context.Context) (io.ReadWriteCloser, error) {
 			return serve.DialOrStartDaemon(ctx, serve.ConnectConfig{
-				SocketPath: socketPath,
-				AutoStart:  true,
+				SocketPath:    socketPath,
+				AutoStart:     true,
+				NoAutoInstall: noAutoInstall,
 				BeforeAutostart: func(ctx context.Context) error {
 					_, err := setup.EnsureDependencies(ctx, setup.EnsureOptions{
 						NeedBrowser:   true,

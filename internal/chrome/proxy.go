@@ -7,11 +7,9 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"net/url"
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/lw396/termcast-browser/internal/protocol"
@@ -74,8 +72,10 @@ type Proxy struct {
 	destroyedOwners map[string]targetOwner
 	destroyedOrder  []string
 	pausedSpaces    map[string]bool
-	nextWatchID     atomic.Int64
-	stateWatchers   map[int64]chan protocol.WorkspaceState
+	nextWSID        int64
+	wsCancels       map[int64]context.CancelFunc
+	closed          bool
+	stateWatchers   watcherHub[protocol.WorkspaceState]
 }
 
 func NewProxy(cfg ProxyConfig) *Proxy {
@@ -90,7 +90,7 @@ func NewProxy(cfg ProxyConfig) *Proxy {
 		hiddenTargets:   make(map[string]struct{}),
 		destroyedOwners: make(map[string]targetOwner),
 		pausedSpaces:    make(map[string]bool),
-		stateWatchers:   make(map[int64]chan protocol.WorkspaceState),
+		wsCancels:       make(map[int64]context.CancelFunc),
 	}
 }
 
@@ -109,13 +109,18 @@ func (p *Proxy) SetUpstream(addr string) {
 	p.mu.Lock()
 	changed := p.upstreamHost != "" && host != "" && p.upstreamHost != host
 	p.upstreamHost = host
+	var cancels []context.CancelFunc
 	if changed {
 		clear(p.pages)
 		clear(p.hiddenTargets)
 		clear(p.destroyedOwners)
 		p.destroyedOrder = nil
+		cancels = p.drainWSCancelsLocked()
 	}
 	p.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
 	if changed {
 		p.notifyState()
 	}
@@ -127,7 +132,7 @@ func (p *Proxy) RegisterUserPage(targetID string) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	delete(p.destroyedOwners, targetID)
+	p.deleteDestroyedOwnerLocked(targetID)
 	if existing, ok := p.pages[targetID]; ok {
 		if existing.kind == protocol.WorkspaceAgent {
 			return
@@ -182,18 +187,7 @@ func (p *Proxy) agentPages() []protocol.PageSummary {
 }
 
 func (p *Proxy) WatchState() (<-chan protocol.WorkspaceState, func()) {
-	id := p.nextWatchID.Add(1)
-	ch := make(chan protocol.WorkspaceState, 1)
-
-	p.mu.Lock()
-	p.stateWatchers[id] = ch
-	p.mu.Unlock()
-
-	return ch, func() {
-		p.mu.Lock()
-		delete(p.stateWatchers, id)
-		p.mu.Unlock()
-	}
+	return p.stateWatchers.subscribe()
 }
 
 func (p *Proxy) UnregisterPage(targetID string) {
@@ -212,6 +206,16 @@ func (p *Proxy) UnregisterPage(targetID string) {
 	p.mu.Unlock()
 	if existed {
 		p.notifyState()
+	}
+}
+
+func (p *Proxy) deleteDestroyedOwnerLocked(targetID string) {
+	if _, exists := p.destroyedOwners[targetID]; !exists {
+		return
+	}
+	delete(p.destroyedOwners, targetID)
+	if idx := slices.Index(p.destroyedOrder, targetID); idx >= 0 {
+		p.destroyedOrder = slices.Delete(p.destroyedOrder, idx, idx+1)
 	}
 }
 
@@ -285,21 +289,13 @@ func (p *Proxy) workspaceStateLocked() protocol.WorkspaceState {
 }
 
 func (p *Proxy) notifyState() {
-	p.mu.RLock()
-	if len(p.stateWatchers) == 0 {
-		p.mu.RUnlock()
+	if !p.stateWatchers.hasWatchers() {
 		return
 	}
+	p.mu.Lock()
 	snap := p.workspaceStateLocked()
-	watchers := make([]chan protocol.WorkspaceState, 0, len(p.stateWatchers))
-	for _, ch := range p.stateWatchers {
-		watchers = append(watchers, ch)
-	}
-	p.mu.RUnlock()
-
-	for _, ch := range watchers {
-		publishLatest(ch, snap)
-	}
+	p.stateWatchers.publish(snap)
+	p.mu.Unlock()
 }
 
 func (p *Proxy) Serve(ctx context.Context) error {
@@ -333,10 +329,15 @@ func (p *Proxy) Close() error {
 	var closeErr error
 	p.closeOnce.Do(func() {
 		p.mu.Lock()
+		p.closed = true
 		srv := p.server
 		ln := p.listener
+		cancels := p.drainWSCancelsLocked()
 		p.mu.Unlock()
 
+		for _, cancel := range cancels {
+			cancel()
+		}
 		if srv != nil {
 			shutCtx, cancel := context.WithTimeout(context.Background(), proxyShutdownTimeout)
 			defer cancel()
@@ -358,7 +359,7 @@ func (p *Proxy) registerAgentPage(space string, meta targetMeta) {
 	}
 	p.mu.Lock()
 	delete(p.hiddenTargets, meta.targetID)
-	delete(p.destroyedOwners, meta.targetID)
+	p.deleteDestroyedOwnerLocked(meta.targetID)
 	changed := p.upsertAgentPageEntryLocked(space, meta)
 	p.mu.Unlock()
 	if changed {
@@ -487,28 +488,6 @@ func (p *Proxy) shouldForwardDestroyed(space, targetID string) bool {
 
 func isIsolatedTargetType(targetType string) bool {
 	return targetType == "" || targetType == "page" || targetType == "tab"
-}
-
-func normalizeUpstreamHost(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return ""
-	}
-	if !strings.Contains(trimmed, "://") {
-		trimmed = "http://" + trimmed
-	}
-	u, err := url.Parse(trimmed)
-	if err != nil {
-		return strings.TrimSpace(raw)
-	}
-	return u.Host
-}
-
-func takeoverErrorMessage(space, method string) string {
-	return fmt.Sprintf(
-		"Human takeover in progress for Agent Space %q: write method %s is paused until the user resumes agent control",
-		space, method,
-	)
 }
 
 func compareTrackedPages(a, b *trackedPage) int {

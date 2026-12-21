@@ -35,15 +35,23 @@ func (c *Client) focusedSessionID() string {
 	return c.sessionID
 }
 
+func (c *Client) requireFocusedSession() (string, error) {
+	sessionID := c.focusedSessionID()
+	if sessionID == "" {
+		return "", errNoFocusedPage
+	}
+	return sessionID, nil
+}
+
 func (c *Client) Navigate(ctx context.Context, targetURL string) error {
 	if targetURL == "" {
 		return nil
 	}
-	sessionID := c.focusedSessionID()
-	if sessionID == "" {
-		return errNoFocusedPage
+	sessionID, err := c.requireFocusedSession()
+	if err != nil {
+		return err
 	}
-	_, err := c.call(ctx, cdpRequest{
+	_, err = c.call(ctx, cdpRequest{
 		Method:    "Page.navigate",
 		SessionID: sessionID,
 		Params:    map[string]any{"url": targetURL},
@@ -60,11 +68,11 @@ func (c *Client) Forward(ctx context.Context) error {
 }
 
 func (c *Client) Reload(ctx context.Context) error {
-	sessionID := c.focusedSessionID()
-	if sessionID == "" {
-		return errNoFocusedPage
+	sessionID, err := c.requireFocusedSession()
+	if err != nil {
+		return err
 	}
-	_, err := c.call(ctx, cdpRequest{
+	_, err = c.call(ctx, cdpRequest{
 		Method:    "Page.reload",
 		SessionID: sessionID,
 	})
@@ -72,9 +80,9 @@ func (c *Client) Reload(ctx context.Context) error {
 }
 
 func (c *Client) stepHistory(ctx context.Context, delta int) error {
-	sessionID := c.focusedSessionID()
-	if sessionID == "" {
-		return errNoFocusedPage
+	sessionID, err := c.requireFocusedSession()
+	if err != nil {
+		return err
 	}
 
 	raw, err := c.call(ctx, cdpRequest{
@@ -441,11 +449,5 @@ func (c *Client) createPageTarget(ctx context.Context, targetURL string) (string
 }
 
 func (c *Client) isExcludedInitialTarget(targetID string) bool {
-	c.mu.Lock()
-	pg := c.pages[targetID]
-	c.mu.Unlock()
-	if pg != nil && pg.kind == protocol.WorkspaceAgent {
-		return true
-	}
 	return c.proxy != nil && c.proxy.IsAgentPage(targetID)
 }

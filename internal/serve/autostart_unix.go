@@ -22,6 +22,9 @@ func startDaemonDetached(cfg ConnectConfig) (*os.Process, error) {
 	args := cfg.DaemonArgs
 	if len(args) == 0 {
 		args = []string{"serve", "--socket", cfg.SocketPath}
+		if cfg.NoAutoInstall {
+			args = append(args, "--no-auto-install")
+		}
 	}
 
 	devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)

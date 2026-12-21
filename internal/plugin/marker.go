@@ -64,10 +64,7 @@ func RemoveMarkerBlock(existing, commentPrefix string) (MarkerEdit, error) {
 	return MarkerEdit{Content: updated, Changed: updated != existing}, nil
 }
 
-func ApplyConfigEdit(path, updated string, dryRun bool) (string, error) {
-	if dryRun {
-		return "", nil
-	}
+func ApplyConfigEdit(path, updated string) (string, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return "", fmt.Errorf("plugin: create config dir: %w", err)
 	}
@@ -88,17 +85,25 @@ func ApplyConfigEdit(path, updated string, dryRun bool) (string, error) {
 	return backupPath, nil
 }
 
-func RemoveOrWriteConfig(path, updated string, dryRun bool) (string, error) {
-	if dryRun {
-		return "", nil
-	}
+func RemoveOrWriteConfig(path, updated string) (string, error) {
 	if strings.TrimSpace(updated) == "" {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return "", fmt.Errorf("plugin: remove empty config %s: %w", path, err)
 		}
 		return "", nil
 	}
-	return ApplyConfigEdit(path, updated, false)
+	return ApplyConfigEdit(path, updated)
+}
+
+func readOptionalFile(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("plugin: read %s: %w", path, err)
+	}
+	return string(data), nil
 }
 
 func FormatDryRunPreview(path, before, after string) string {

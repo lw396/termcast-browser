@@ -9,10 +9,12 @@ import (
 	"io"
 	"os/exec"
 	"strings"
+
+	"github.com/lw396/termcast-browser/internal/protocol"
+	"github.com/lw396/termcast-browser/internal/version"
 )
 
 var (
-	ErrRemoteBinaryMissing    = errors.New("ssh: remote termcast-browser binary not found")
 	ErrRemoteAutoInstallOff   = errors.New("ssh: remote auto-install is disabled (--no-auto-install)")
 	ErrRemoteDevVersionNeeded = errors.New("ssh: local build is dev; pass --remote-version <tag> to install remote binary")
 	ErrRemoteChecksumMismatch = errors.New("ssh: remote SHA256 checksum mismatch")
@@ -98,7 +100,7 @@ func resolveTargetVersion(cfg SyncConfig) string {
 		return rv
 	}
 	lv := strings.TrimSpace(cfg.LocalVersion)
-	if lv != "" && lv != "dev" {
+	if lv != "" && lv != version.DefaultVersion {
 		return lv
 	}
 	return ""
@@ -131,7 +133,7 @@ func syncMissingRemote(ctx context.Context, cfg SyncConfig, probe RemoteProbe, t
 
 func syncExistingRemote(ctx context.Context, cfg SyncConfig, probe RemoteProbe, targetVer string) (SyncResult, error) {
 	if targetVer == "" {
-		if probe.Version != "dev" {
+		if probe.Version != version.DefaultVersion {
 			remoteVer := cmp.Or(probe.Version, "unknown")
 			writeProgress(cfg.Progress, "Local build is dev (remote on %s is %s); skipping automatic remote sync. Pass --remote-version <tag> to replace the remote binary.\n", cfg.Host, remoteVer)
 		}
@@ -159,7 +161,7 @@ func syncMismatchedRemote(ctx context.Context, cfg SyncConfig, probe RemoteProbe
 	writeProgress(cfg.Progress, "Remote termcast-browser version mismatch on %s: remote=%s, target=%s (%s)\n", cfg.Host, remoteVer, targetVer, probe.BinaryPath)
 
 	if cfg.NoAutoInstall {
-		writeProgress(cfg.Progress, "Skipping remote binary upgrade (--no-auto-install); continuing with protocol v1 compatibility.\n")
+		writeProgress(cfg.Progress, "Skipping remote binary upgrade (--no-auto-install); continuing with protocol v%d compatibility.\n", protocol.Version)
 		return SyncResult{
 			RemoteBin:     probe.BinaryPath,
 			Action:        SyncActionSkipped,
@@ -179,7 +181,7 @@ func syncMismatchedRemote(ctx context.Context, cfg SyncConfig, probe RemoteProbe
 			return SyncResult{}, err
 		}
 		if !confirmed {
-			writeProgress(cfg.Progress, "Keeping remote binary (%s); continuing with protocol v1 compatibility.\n", remoteVer)
+			writeProgress(cfg.Progress, "Keeping remote binary (%s); continuing with protocol v%d compatibility.\n", remoteVer, protocol.Version)
 			return SyncResult{
 				RemoteBin:     probe.BinaryPath,
 				Action:        SyncActionSkipped,
@@ -197,7 +199,7 @@ func syncMismatchedRemote(ctx context.Context, cfg SyncConfig, probe RemoteProbe
 		return SyncResult{}, err
 	}
 
-	writeProgress(cfg.Progress, "Updated on-disk binary at %s to %s. Any running Host Daemon was left untouched; restart it when convenient to use the new version. Continuing with protocol v1 compatibility.\n", upgradeTarget, targetVer)
+	writeProgress(cfg.Progress, "Updated on-disk binary at %s to %s. Any running Host Daemon was left untouched; restart it when convenient to use the new version. Continuing with protocol v%d compatibility.\n", upgradeTarget, targetVer, protocol.Version)
 	return SyncResult{
 		RemoteBin:     upgradeTarget,
 		Action:        SyncActionUpgraded,
@@ -207,7 +209,7 @@ func syncMismatchedRemote(ctx context.Context, cfg SyncConfig, probe RemoteProbe
 }
 
 func installRemoteBinary(ctx context.Context, cfg SyncConfig, req remoteInstallRequest) error {
-	asset, err := ReleaseAssetName(req.probe.RawOS, req.probe.RawArch)
+	asset, err := ReleaseAssetName(cmp.Or(req.probe.OS, req.probe.RawOS), cmp.Or(req.probe.Arch, req.probe.RawArch))
 	if err != nil {
 		return err
 	}
@@ -281,7 +283,7 @@ func readSingleLine(r io.Reader) (string, error) {
 
 func runRemoteScript(ctx context.Context, cfg SyncConfig, script string, liveStderr io.Writer) (scriptResult, error) {
 	sshBin := cmp.Or(cfg.SSHBin, DefaultSSHBin)
-	args := []string{"-T", "-e", "none", "--", cfg.Host, "/bin/sh", "-s"}
+	args := append(baseSSHArgs(cfg.Host), "/bin/sh", "-s")
 
 	cmd := exec.CommandContext(ctx, sshBin, args...)
 	cmd.Stdin = strings.NewReader(script)

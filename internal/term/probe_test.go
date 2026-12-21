@@ -88,7 +88,6 @@ func respondSHMProbeWithEarlyInput(outR io.Reader, inW io.Writer) (string, error
 		return shmPath, os.ErrNotExist
 	}
 	_, _ = inW.Write([]byte("hi\x1b[A\x1b_Gi=" + chunk.params["i"] + ";"))
-	time.Sleep(5 * time.Millisecond)
 	_, _ = inW.Write([]byte("OK\x1b\\!"))
 	return shmPath, nil
 }
@@ -159,21 +158,37 @@ func TestRendererProbeFallsBackToInlineAndKeepsEarlyInputOnTimeout(t *testing.T)
 
 func testProbeExplicitErrorsFallback(t *testing.T) {
 	p := newProbePipes(t)
+	doneResponder := make(chan error, 1)
 	go func() {
+		defer close(doneResponder)
 		for range 2 {
 			chunk, err := readSingleKittyAPC(p.outR)
 			if err != nil {
+				doneResponder <- err
 				return
 			}
-			_, _ = p.inW.Write([]byte("\x1b_Gi=" + chunk.params["i"] + ";ENOSYS\x1b\\"))
+			if _, err := p.inW.Write([]byte("\x1b_Gi=" + chunk.params["i"] + ";ENOSYS\x1b\\")); err != nil {
+				doneResponder <- err
+				return
+			}
 		}
+		doneResponder <- nil
 	}()
 	r := term.NewRenderer(p.outW)
-	r.SetProbeTimeout(200 * time.Millisecond)
+	r.SetProbeTimeout(500 * time.Millisecond)
 	t.Cleanup(func() { _ = r.Close() })
+
+	start := time.Now()
 	res, err := r.Probe(t.Context(), p.inR)
+	elapsed := time.Since(start)
 	if err != nil || res.Mode != term.GraphicsModeInline {
 		t.Fatalf("Probe() = (%q, %v), want inline", res.Mode, err)
+	}
+	if respErr := <-doneResponder; respErr != nil {
+		t.Fatalf("responder error = %v", respErr)
+	}
+	if elapsed >= 400*time.Millisecond {
+		t.Fatalf("Probe() took %v on explicit ENOSYS replies, likely timed out instead of handling errors", elapsed)
 	}
 }
 
@@ -271,7 +286,6 @@ func TestRendererProbeParsesOSC10AndOSC11Colors(t *testing.T) {
 			return
 		}
 		_, _ = p.inW.Write([]byte("a\x1b]10;rgb:2020/2121/"))
-		time.Sleep(5 * time.Millisecond)
 		_, _ = p.inW.Write([]byte("2424\x1b\\\x1b]11;rgb:f7f7/f8f8/fafa\x07\x1b_Gi=" + chunk.params["i"] + ";OK\x1b\\b"))
 		doneResponder <- nil
 	}()
