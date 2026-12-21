@@ -27,10 +27,10 @@ type sessionStream struct {
 	sess             transport.Session
 	client           *chrome.Client
 	enc              media.Encoder
+	bitrateCtrl      *media.BitrateController
+	status           *sessionStatusTracker
 	captureFormat    chrome.ScreencastFormat
 	keyFrameRequests <-chan struct{}
-	initialWidth     int
-	initialHeight    int
 }
 
 func (d *Daemon) serveBrowserSession(ctx context.Context, vs *ViewingSession) error {
@@ -70,26 +70,64 @@ func (d *Daemon) attachAndStream(ctx context.Context, vs *ViewingSession, cdpAdd
 		return err
 	}
 
-	width, height := resolveInitialVideoSize(vs, client)
-	enc, err := d.newSessionEncoder(vs, width, height)
+	stream, err := d.prepareSessionStream(ctx, vs, client)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = enc.Close() }()
+	defer func() { _ = stream.enc.Close() }()
+	return d.streamSession(ctx, stream)
+}
+
+func (d *Daemon) prepareSessionStream(ctx context.Context, vs *ViewingSession, client *chrome.Client) (sessionStream, error) {
+	width, height := resolveInitialVideoSize(vs, client)
+	codec := d.negotiatedCodec(vs)
+	initialQuality, err := media.ParseQualityPreset(vs.ClientHello.Quality)
+	if err != nil {
+		initialQuality = media.QualityBalanced
+	}
+
+	enc, err := d.newSessionEncoder(sessionEncoderSpec{
+		codec:   codec,
+		width:   width,
+		height:  height,
+		quality: initialQuality,
+	})
+	if err != nil {
+		return sessionStream{}, err
+	}
+
+	bitrateCtrl := newSessionBitrateController(enc, bitrateInit{
+		width:   width,
+		height:  height,
+		quality: initialQuality,
+	})
+	status := newSessionStatusTracker(sessionStatusSpec{
+		sess:         vs.Session,
+		codec:        codec,
+		enc:          enc,
+		bitrateCtrl:  bitrateCtrl,
+		quality:      initialQuality,
+		cdpProxyAddr: d.CDPProxyAddr(),
+		profileDir:   d.cfg.UserDataDir,
+	})
+	if err := status.emitInitial(ctx); err != nil {
+		_ = enc.Close()
+		return sessionStream{}, err
+	}
 
 	var captureFormat chrome.ScreencastFormat
-	if d.negotiatedCodec(vs) == media.CodecRaw {
+	if codec == media.CodecRaw {
 		captureFormat = chrome.ScreencastFormatPNG
 	}
-	return d.streamSession(ctx, sessionStream{
+	return sessionStream{
 		sess:             vs.Session,
 		client:           client,
 		enc:              enc,
+		bitrateCtrl:      bitrateCtrl,
+		status:           status,
 		captureFormat:    captureFormat,
 		keyFrameRequests: vs.KeyFrameRequests,
-		initialWidth:     width,
-		initialHeight:    height,
-	})
+	}, nil
 }
 
 func (d *Daemon) negotiatedCodec(vs *ViewingSession) media.Codec {
@@ -129,6 +167,11 @@ func (d *Daemon) streamSession(ctx context.Context, stream sessionStream) error 
 	wg.Go(func() { d.pumpWorkspaceStates(streamCtx, stream.sess, stateCh) })
 	wg.Go(func() { pumpClipboardEvents(streamCtx, stream.sess, clipboardCh) })
 
+	var onStatusCheck func(context.Context) error
+	if stream.status != nil {
+		onStatusCheck = stream.status.emitIfChanged
+	}
+
 	videoErrCh := make(chan error, 1)
 	wg.Go(func() {
 		defer cancel()
@@ -138,11 +181,16 @@ func (d *Daemon) streamSession(ctx context.Context, stream sessionStream) error 
 			enc:              stream.enc,
 			keyFrameRequests: stream.keyFrameRequests,
 			pliRequests:      pliCh,
-			bitrateCtrl:      newSessionBitrateController(stream.enc, stream.initialWidth, stream.initialHeight),
+			bitrateCtrl:      stream.bitrateCtrl,
+			onStatusCheck:    onStatusCheck,
 		})
 	})
 
-	ctrlErr := d.pumpControlMessages(streamCtx, stream.sess, stream.client, pliCh)
+	ctrlErr := d.pumpControlMessages(streamCtx, stream.sess, controlHandler{
+		client: stream.client,
+		pliCh:  pliCh,
+		status: stream.status,
+	})
 	cancel()
 	wg.Wait()
 
@@ -174,13 +222,19 @@ func watchBrowserDrop(ctx context.Context, done <-chan struct{}, dropped *atomic
 	}
 }
 
-func (d *Daemon) pumpControlMessages(ctx context.Context, sess transport.Session, client *chrome.Client, pliCh chan<- struct{}) error {
+type controlHandler struct {
+	client *chrome.Client
+	pliCh  chan<- struct{}
+	status *sessionStatusTracker
+}
+
+func (d *Daemon) pumpControlMessages(ctx context.Context, sess transport.Session, handler controlHandler) error {
 	for {
 		msg, err := sess.RecvControl(ctx)
 		if err != nil {
 			return err
 		}
-		if err := handleControlMessage(ctx, msg, client, pliCh); err != nil {
+		if err := handler.handle(ctx, msg); err != nil {
 			if errors.Is(err, chrome.ErrClientClosed) {
 				return fmt.Errorf("%w: %w", errBrowserDisconnected, err)
 			}
@@ -197,54 +251,59 @@ func callWithTimeout(ctx context.Context, timeout time.Duration, fn func(context
 	return fn(callCtx)
 }
 
-func handleControlMessage(ctx context.Context, msg protocol.ControlMessage, client *chrome.Client, pliCh chan<- struct{}) error {
+func (h controlHandler) handle(ctx context.Context, msg protocol.ControlMessage) error {
 	switch msg.Type {
 	case protocol.MessageTypeMouse:
 		if msg.Mouse == nil {
 			return nil
 		}
-		return callWithTimeout(ctx, cdpInputTimeout, func(c context.Context) error { return client.DispatchMouse(c, *msg.Mouse) })
+		return callWithTimeout(ctx, cdpInputTimeout, func(c context.Context) error { return h.client.DispatchMouse(c, *msg.Mouse) })
 	case protocol.MessageTypeKey:
 		if msg.Key == nil {
 			return nil
 		}
-		return callWithTimeout(ctx, cdpInputTimeout, func(c context.Context) error { return client.DispatchKey(c, *msg.Key) })
+		return callWithTimeout(ctx, cdpInputTimeout, func(c context.Context) error { return h.client.DispatchKey(c, *msg.Key) })
 	case protocol.MessageTypeResize:
 		if msg.Resize == nil || msg.Resize.Width <= 0 || msg.Resize.Height <= 0 {
 			return nil
 		}
-		return callWithTimeout(ctx, cdpControlTimeout, func(c context.Context) error { return client.SetViewport(c, *msg.Resize) })
+		return callWithTimeout(ctx, cdpControlTimeout, func(c context.Context) error { return h.client.SetViewport(c, *msg.Resize) })
 	case protocol.MessageTypeNavigate:
 		if msg.Navigate == nil {
 			return nil
 		}
-		return callWithTimeout(ctx, cdpControlTimeout, func(c context.Context) error { return handleNavigateControl(c, client, *msg.Navigate) })
+		return callWithTimeout(ctx, cdpControlTimeout, func(c context.Context) error { return handleNavigateControl(c, h.client, *msg.Navigate) })
 	case protocol.MessageTypeTab:
 		if msg.Tab == nil {
 			return nil
 		}
-		return callWithTimeout(ctx, cdpControlTimeout, func(c context.Context) error { return handleTabControl(c, client, *msg.Tab) })
+		return callWithTimeout(ctx, cdpControlTimeout, func(c context.Context) error { return handleTabControl(c, h.client, *msg.Tab) })
 	case protocol.MessageTypeTakeover:
 		if msg.Takeover == nil {
 			return nil
 		}
-		return client.SetAgentPaused(msg.Takeover.Space, msg.Takeover.Paused)
+		return h.client.SetAgentPaused(msg.Takeover.Space, msg.Takeover.Paused)
 	case protocol.MessageTypePaste:
 		if msg.Paste == nil || msg.Paste.Text == "" {
 			return nil
 		}
-		return callWithTimeout(ctx, cdpInputTimeout, func(c context.Context) error { return client.InsertText(c, msg.Paste.Text) })
+		return callWithTimeout(ctx, cdpInputTimeout, func(c context.Context) error { return h.client.InsertText(c, msg.Paste.Text) })
 	case protocol.MessageTypeZoom:
 		if msg.Zoom == nil {
 			return nil
 		}
-		return callWithTimeout(ctx, cdpControlTimeout, func(c context.Context) error { return client.Zoom(c, msg.Zoom.Action) })
+		return callWithTimeout(ctx, cdpControlTimeout, func(c context.Context) error { return h.client.Zoom(c, msg.Zoom.Action) })
 	case protocol.MessageTypeRequestKeyFrame:
 		select {
-		case pliCh <- struct{}{}:
+		case h.pliCh <- struct{}{}:
 		default:
 		}
 		return nil
+	case protocol.MessageTypeStreamSettings:
+		if msg.StreamSettings == nil || h.status == nil {
+			return nil
+		}
+		return h.status.applyStreamSettings(ctx, *msg.StreamSettings)
 	default:
 		return nil
 	}

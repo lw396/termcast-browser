@@ -73,6 +73,10 @@ func (e *RawEncoder) Encode(frame *Frame) (*EncodedPacket, error) {
 	}, nil
 }
 
+func (e *RawEncoder) ActiveEncoder() string {
+	return string(CodecRaw)
+}
+
 func (e *RawEncoder) Close() error {
 	e.closed.Store(true)
 	return nil

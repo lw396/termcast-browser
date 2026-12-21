@@ -159,6 +159,7 @@ type viewerRuntime struct {
 	configPath           string
 	probedGraphicsMode   term.GraphicsMode
 	onDPRChanged         func(float64, protocol.Viewport)
+	onQualityChanged     func(string)
 	quicUpgrade          func(context.Context)
 	sessCancel           context.CancelFunc
 	reconnect            reconnectFunc
@@ -181,6 +182,7 @@ type viewerRuntime struct {
 	feedbackStopped      bool
 	transportMode        string
 	negotiatedCodec      string
+	daemonStatus         protocol.SessionStatus
 	canvasW              int
 	canvasH              int
 	viewport             protocol.Viewport
@@ -291,6 +293,10 @@ func (v *viewerRuntime) pumpControlFromServer(ctx context.Context) error {
 			if msg.WorkspaceState != nil {
 				v.applyWorkspaceState(*msg.WorkspaceState)
 				v.maybeRestoreFocusedPage(ctx, *msg.WorkspaceState)
+			}
+		case protocol.MessageTypeSessionStatus:
+			if msg.SessionStatus != nil {
+				v.applySessionStatus(*msg.SessionStatus)
 			}
 		case protocol.MessageTypeClipboard:
 			if msg.Clipboard != nil && msg.Clipboard.Text != "" {

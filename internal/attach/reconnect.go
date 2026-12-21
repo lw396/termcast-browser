@@ -284,6 +284,7 @@ func (v *viewerRuntime) applyReconnectedSession(ctx context.Context, next reconn
 	v.lastZoom = 0
 	v.transportMode = v.baseTransport
 	v.negotiatedCodec = next.hello.Codec
+	v.daemonStatus = protocol.SessionStatus{}
 	curVP := v.viewport
 	v.stateMu.Unlock()
 

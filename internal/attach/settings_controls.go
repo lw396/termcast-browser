@@ -9,6 +9,7 @@ import (
 	"strconv"
 
 	"github.com/lw396/termcast-browser/internal/config"
+	"github.com/lw396/termcast-browser/internal/media"
 	"github.com/lw396/termcast-browser/internal/protocol"
 	"github.com/lw396/termcast-browser/internal/term"
 )
@@ -16,11 +17,17 @@ import (
 const (
 	settingsItemZoom     = "zoom"
 	settingsItemDPR      = "dpr"
+	settingsItemQuality  = "quality"
 	settingsItemGraphics = "graphics_mode"
 )
 
 var (
-	dprChoices          = []string{config.Auto, "1", "1.5", "2", "3"}
+	dprChoices     = []string{config.Auto, "1", "1.5", "2", "3"}
+	qualityChoices = []string{
+		config.QualityLow,
+		config.QualityBalanced,
+		config.QualityHigh,
+	}
 	graphicsModeChoices = []string{
 		config.GraphicsModeAuto,
 		config.GraphicsModeSHM,
@@ -46,6 +53,8 @@ func (v *viewerRuntime) applySettingsAction(ctx context.Context, act term.Settin
 		v.handleZoomSettingsAction(ctx, act.Kind)
 	case settingsItemDPR:
 		v.handleDPRSettingsAction(ctx, act.Kind)
+	case settingsItemQuality:
+		v.handleQualitySettingsAction(ctx, act.Kind)
 	case settingsItemGraphics:
 		v.handleGraphicsModeSettingsAction(act.Kind)
 	}
@@ -98,6 +107,28 @@ func (v *viewerRuntime) handleDPRSettingsAction(ctx context.Context, kind term.S
 	v.refreshSettingsModal()
 }
 
+func (v *viewerRuntime) handleQualitySettingsAction(ctx context.Context, kind term.SettingsActionKind) {
+	v.stateMu.Lock()
+	nextQuality := nextQualityChoice(v.prefs.Quality, kind)
+	v.prefs.Quality = nextQuality
+	prefs := v.prefs
+	configPath := v.configPath
+	codec := cmp.Or(v.daemonStatus.Codec, v.negotiatedCodec)
+	v.stateMu.Unlock()
+
+	if v.onQualityChanged != nil {
+		v.onQualityChanged(nextQuality)
+	}
+	v.persistPreferences(configPath, prefs)
+	if codec != string(media.CodecRaw) {
+		_ = v.sess.SendControl(ctx, protocol.ControlMessage{
+			Type:           protocol.MessageTypeStreamSettings,
+			StreamSettings: &protocol.StreamSettings{Quality: nextQuality},
+		})
+	}
+	v.refreshSettingsModal()
+}
+
 func (v *viewerRuntime) handleGraphicsModeSettingsAction(kind term.SettingsActionKind) {
 	v.stateMu.Lock()
 	nextMode := nextGraphicsModeChoice(v.prefs.GraphicsMode, kind)
@@ -132,9 +163,11 @@ func (v *viewerRuntime) settingsItemsLocked() []term.SettingsItem {
 	if dpr <= 0 {
 		dpr = term.ResolveDPR(v.winSize, v.dprOverride)
 	}
+	codec := cmp.Or(v.daemonStatus.Codec, v.negotiatedCodec)
 	return []term.SettingsItem{
 		zoomSettingsItem(v.focusedPage),
 		dprSettingsItem(v.prefs, dpr),
+		qualitySettingsItem(v.prefs, codec),
 		graphicsModeSettingsItem(v.prefs, v.renderer.Mode()),
 	}
 }
@@ -173,6 +206,21 @@ func dprSettingsItem(prefs config.ViewerConfig, effectiveDPR float64) term.Setti
 	return term.SettingsItem{
 		ID:    settingsItemDPR,
 		Label: "DPR",
+		Value: val,
+		Note:  note,
+		Kind:  term.SettingsItemStepper,
+	}
+}
+
+func qualitySettingsItem(prefs config.ViewerConfig, activeCodec string) term.SettingsItem {
+	val := cmp.Or(prefs.Quality, config.QualityBalanced)
+	note := ""
+	if activeCodec == string(media.CodecRaw) {
+		note = "raw: uncompressed"
+	}
+	return term.SettingsItem{
+		ID:    settingsItemQuality,
+		Label: "Video Quality",
 		Value: val,
 		Note:  note,
 		Kind:  term.SettingsItemStepper,
@@ -234,6 +282,19 @@ func stepDPR(current string, delta int) string {
 	return config.Auto
 }
 
+func nextQualityChoice(current string, kind term.SettingsActionKind) string {
+	switch kind {
+	case term.SettingsActionReset:
+		return config.QualityBalanced
+	case term.SettingsActionPrev:
+		return stepOption(qualityChoices, current, -1)
+	case term.SettingsActionNext, term.SettingsActionActivate:
+		return stepOption(qualityChoices, current, 1)
+	default:
+		return cmp.Or(current, config.QualityBalanced)
+	}
+}
+
 func nextGraphicsModeChoice(current string, kind term.SettingsActionKind) string {
 	switch kind {
 	case term.SettingsActionReset:
@@ -290,5 +351,27 @@ func (c *Client) updateDPR(dpr float64, vp protocol.Viewport) {
 	if vp.Width > 0 && vp.Height > 0 {
 		c.cfg.Viewport = vp
 	}
+	c.mu.Unlock()
+}
+
+type clientMutableSettings struct {
+	codec       media.Codec
+	disableQUIC bool
+	quality     string
+}
+
+func (c *Client) mutableSettings() clientMutableSettings {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return clientMutableSettings{
+		codec:       c.cfg.Codec,
+		disableQUIC: c.cfg.DisableQUIC,
+		quality:     cmp.Or(c.cfg.Quality, c.cfg.Preferences.Quality),
+	}
+}
+
+func (c *Client) updateQuality(quality string) {
+	c.mu.Lock()
+	c.cfg.Quality = quality
 	c.mu.Unlock()
 }

@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	json "encoding/json/v2"
 	"strings"
 	"testing"
 )
@@ -234,5 +235,91 @@ func TestSessionPreemptedControlMessageRoundTrip(t *testing.T) {
 	}
 	if got.Type != MessageTypeSessionPreempted {
 		t.Fatalf("got.Type = %q, want %q", got.Type, MessageTypeSessionPreempted)
+	}
+}
+
+func TestSessionStatusAndStreamSettingsRoundTripAndCompatibility(t *testing.T) {
+	statusMsg := ControlMessage{
+		Type: MessageTypeSessionStatus,
+		SessionStatus: &SessionStatus{
+			Codec:        "h264",
+			Encoder:      "h264_vaapi",
+			BitrateKbps:  4000,
+			Quality:      "high",
+			CDPProxyAddr: "127.0.0.1:9222",
+			ProfileDir:   "/home/user/.local/share/termcast-browser/profile",
+		},
+	}
+	rawStatus, err := statusMsg.Marshal()
+	if err != nil {
+		t.Fatalf("Marshal(session_status) error = %v", err)
+	}
+	wire := string(rawStatus)
+	for _, want := range []string{
+		`"type":"session_status"`,
+		`"codec":"h264"`,
+		`"encoder":"h264_vaapi"`,
+		`"bitrate_kbps":4000`,
+		`"quality":"high"`,
+		`"cdp_proxy_addr":"127.0.0.1:9222"`,
+		`"profile_dir":"/home/user/.local/share/termcast-browser/profile"`,
+	} {
+		if !strings.Contains(wire, want) {
+			t.Fatalf("session_status wire JSON %s missing %s", wire, want)
+		}
+	}
+	gotStatus, err := UnmarshalControlMessage(rawStatus)
+	if err != nil {
+		t.Fatalf("UnmarshalControlMessage(session_status) error = %v", err)
+	}
+	if gotStatus.Type != MessageTypeSessionStatus || gotStatus.SessionStatus == nil || *gotStatus.SessionStatus != *statusMsg.SessionStatus {
+		t.Fatalf("round-trip session_status = %+v, want %+v", gotStatus.SessionStatus, statusMsg.SessionStatus)
+	}
+
+	rawOnlyStatus := ControlMessage{
+		Type: MessageTypeSessionStatus,
+		SessionStatus: &SessionStatus{
+			Codec:   "raw",
+			Encoder: "raw",
+			Quality: "balanced",
+		},
+	}
+	rawOnlyBytes, err := rawOnlyStatus.Marshal()
+	if err != nil {
+		t.Fatalf("Marshal(raw session_status) error = %v", err)
+	}
+	if strings.Contains(string(rawOnlyBytes), `"bitrate_kbps"`) {
+		t.Fatalf("expected zero bitrate_kbps to be omitted in %s", rawOnlyBytes)
+	}
+
+	settingsMsg := ControlMessage{
+		Type:           MessageTypeStreamSettings,
+		StreamSettings: &StreamSettings{Quality: "low"},
+	}
+	rawSettings, err := settingsMsg.Marshal()
+	if err != nil {
+		t.Fatalf("Marshal(stream_settings) error = %v", err)
+	}
+	if !strings.Contains(string(rawSettings), `"type":"stream_settings"`) || !strings.Contains(string(rawSettings), `"quality":"low"`) {
+		t.Fatalf("unexpected stream_settings wire JSON: %s", rawSettings)
+	}
+	gotSettings, err := UnmarshalControlMessage(rawSettings)
+	if err != nil {
+		t.Fatalf("UnmarshalControlMessage(stream_settings) error = %v", err)
+	}
+	if gotSettings.Type != MessageTypeStreamSettings || gotSettings.StreamSettings == nil || gotSettings.StreamSettings.Quality != "low" {
+		t.Fatalf("round-trip stream_settings = %+v, want quality=low", gotSettings)
+	}
+
+	// Older peer decoding a newer message ignores unknown fields cleanly under protocol.Version = 1.
+	type legacyControlMessage struct {
+		Type MessageType `json:"type"`
+	}
+	var legacy legacyControlMessage
+	if err := json.Unmarshal(rawStatus, &legacy); err != nil {
+		t.Fatalf("legacy unmarshal of session_status failed: %v", err)
+	}
+	if legacy.Type != MessageTypeSessionStatus {
+		t.Fatalf("legacy.Type = %q, want %q", legacy.Type, MessageTypeSessionStatus)
 	}
 }

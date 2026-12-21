@@ -23,6 +23,7 @@ type ClientHello struct {
 	Codecs        []string `json:"codecs,omitempty"`
 	QUIC          bool     `json:"quic,omitzero"`
 	SSHConnection string   `json:"ssh_connection,omitempty"`
+	Quality       string   `json:"quality,omitempty"`
 }
 
 type ServerHello struct {

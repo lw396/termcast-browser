@@ -45,6 +45,10 @@ type KeyFrameRequester interface {
 	RequestKeyFrame()
 }
 
+type ActiveEncoderProvider interface {
+	ActiveEncoder() string
+}
+
 type ffmpegProc struct {
 	role   string
 	cmd    *exec.Cmd

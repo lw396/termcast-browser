@@ -133,6 +133,20 @@ func (v *viewerRuntime) onQUICUpgraded() {
 	_ = v.settingsModal.Render()
 }
 
+func (v *viewerRuntime) applySessionStatus(status protocol.SessionStatus) {
+	v.renderMu.Lock()
+	defer v.renderMu.Unlock()
+
+	v.stateMu.Lock()
+	v.daemonStatus = status
+	open := v.settingsOpen
+	v.stateMu.Unlock()
+
+	if open {
+		v.refreshSettingsModalLocked()
+	}
+}
+
 func (v *viewerRuntime) refreshSettingsModal() {
 	v.renderMu.Lock()
 	defer v.renderMu.Unlock()
@@ -242,16 +256,21 @@ func (v *viewerRuntime) settingsStatusLocked() term.SettingsStatus {
 	if dpr <= 0 {
 		dpr = term.ResolveDPR(v.winSize, v.dprOverride)
 	}
+	codec := cmp.Or(v.daemonStatus.Codec, v.negotiatedCodec)
 	return term.SettingsStatus{
 		Transport:      cmp.Or(v.transportMode, v.baseTransport),
 		Target:         v.targetHost,
-		Codec:          v.negotiatedCodec,
+		Codec:          codec,
+		Encoder:        v.daemonStatus.Encoder,
+		BitrateKbps:    v.daemonStatus.BitrateKbps,
 		CanvasWidth:    v.canvasW,
 		CanvasHeight:   v.canvasH,
 		ViewportWidth:  v.viewport.Width,
 		ViewportHeight: v.viewport.Height,
 		EffectiveDPR:   dpr,
 		GraphicsMode:   v.renderer.Mode(),
+		CDPProxyAddr:   v.daemonStatus.CDPProxyAddr,
+		ProfileDir:     v.daemonStatus.ProfileDir,
 		Workspace:      formatWorkspaceLabel(v.focusedPage),
 	}
 }

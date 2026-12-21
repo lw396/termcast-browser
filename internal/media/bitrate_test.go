@@ -6,6 +6,7 @@ import (
 	"image/color"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -285,4 +286,127 @@ exec %q "$@"
 			t.Fatalf("ffmpeg log missing %q:\n%s", want, logged)
 		}
 	}
+}
+
+func TestParseQualityPresetAndViewportBitrate(t *testing.T) {
+	validCases := []struct {
+		raw  string
+		want media.QualityPreset
+	}{
+		{raw: "", want: media.QualityBalanced},
+		{raw: "balanced", want: media.QualityBalanced},
+		{raw: "  LOW ", want: media.QualityLow},
+		{raw: "High", want: media.QualityHigh},
+	}
+	for _, tc := range validCases {
+		got, err := media.ParseQualityPreset(tc.raw)
+		if err != nil {
+			t.Fatalf("ParseQualityPreset(%q) error = %v", tc.raw, err)
+		}
+		if got != tc.want {
+			t.Fatalf("ParseQualityPreset(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+	if _, err := media.ParseQualityPreset("ultra"); err == nil {
+		t.Fatal("ParseQualityPreset(ultra) error = nil, want error")
+	}
+
+	bitrateCases := []struct {
+		name    string
+		w, h    int
+		quality media.QualityPreset
+		want    int
+	}{
+		{name: "Low720p", w: 1280, h: 720, quality: media.QualityLow, want: 1250},
+		{name: "Balanced720p", w: 1280, h: 720, quality: media.QualityBalanced, want: 2500},
+		{name: "High720p", w: 1280, h: 720, quality: media.QualityHigh, want: 4000},
+		{name: "LowMinClamp", w: 160, h: 120, quality: media.QualityLow, want: 300},
+		{name: "BalancedMinClamp", w: 160, h: 120, quality: media.QualityBalanced, want: 400},
+		{name: "HighMinClamp", w: 160, h: 120, quality: media.QualityHigh, want: 800},
+		{name: "LowMaxClamp", w: 3840, h: 2160, quality: media.QualityLow, want: 2500},
+		{name: "BalancedMaxClamp", w: 3840, h: 2160, quality: media.QualityBalanced, want: 6000},
+		{name: "HighMaxClamp", w: 3840, h: 2160, quality: media.QualityHigh, want: 10000},
+	}
+	for _, tc := range bitrateCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := media.ViewportBaseBitrateKbpsForQuality(tc.w, tc.h, tc.quality); got != tc.want {
+				t.Fatalf("ViewportBaseBitrateKbpsForQuality(%d, %d, %q) = %d, want %d", tc.w, tc.h, tc.quality, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestBitrateControllerQualityPresetsSetQualityAndConcurrency(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	readClock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	ctrl := media.NewBitrateController(media.BitrateConfig{
+		Quality:           media.QualityLow,
+		CongestionSamples: 2,
+		StepDownCooldown:  time.Second,
+		Now:               readClock,
+	}, 1280, 720)
+
+	if ctrl.Quality() != media.QualityLow || ctrl.TargetKbps() != 1250 {
+		t.Fatalf("initial (quality=%q, target=%d), want (low, 1250)", ctrl.Quality(), ctrl.TargetKbps())
+	}
+
+	// Induce congestion under low preset, then switch to high: scale resets and high target/ceiling applies.
+	advance(2 * time.Second)
+	for range 2 {
+		ctrl.Observe(media.SendObservation{Width: 1280, Height: 720, DroppedFrames: 1})
+	}
+	if ctrl.TargetKbps() >= 1250 {
+		t.Fatalf("expected low congestion step-down below 1250, got %d", ctrl.TargetKbps())
+	}
+
+	target, changed := ctrl.SetQuality(media.QualityHigh)
+	if !changed || target != 4000 || ctrl.Quality() != media.QualityHigh {
+		t.Fatalf("SetQuality(high) = (%d, %v, q=%q), want (4000, true, high)", target, changed, ctrl.Quality())
+	}
+	if sameTarget, sameChanged := ctrl.SetQuality(media.QualityHigh); sameChanged || sameTarget != 4000 {
+		t.Fatalf("redundant SetQuality(high) = (%d, %v), want (4000, false)", sameTarget, sameChanged)
+	}
+	if badTarget, badChanged := ctrl.SetQuality(media.QualityPreset("bogus")); badChanged || badTarget != 4000 || ctrl.Quality() != media.QualityHigh {
+		t.Fatalf("invalid SetQuality(bogus) = (%d, %v, q=%q), want (4000, false, high)", badTarget, badChanged, ctrl.Quality())
+	}
+
+	// Viewport resize to 4K under high preset uses elevated 10000 kbps ceiling.
+	uhdTarget, uhdChanged := ctrl.Observe(media.SendObservation{Width: 3840, Height: 2160})
+	if !uhdChanged || uhdTarget != 10000 {
+		t.Fatalf("4K under high preset = (%d, %v), want (10000, true)", uhdTarget, uhdChanged)
+	}
+
+	// Concurrent SetQuality / Observe / TargetKbps / Quality must be race-free.
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for i := range 200 {
+			advance(20 * time.Millisecond)
+			ctrl.Observe(media.SendObservation{
+				Width:         1280 + (i%2)*640,
+				Height:        720 + (i%2)*360,
+				QueuedFrames:  i % 4,
+				QueueCapacity: 4,
+			})
+		}
+	})
+	wg.Go(func() {
+		presets := []media.QualityPreset{media.QualityLow, media.QualityBalanced, media.QualityHigh}
+		for i := range 200 {
+			ctrl.SetQuality(presets[i%len(presets)])
+			_ = ctrl.TargetKbps()
+			_ = ctrl.Quality()
+		}
+	})
+	wg.Wait()
 }

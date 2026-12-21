@@ -9,18 +9,20 @@ import (
 type MessageType string
 
 const (
-	MessageTypeMouse           MessageType = "mouse"
-	MessageTypeKey             MessageType = "key"
-	MessageTypeResize          MessageType = "resize"
-	MessageTypeNavigate        MessageType = "navigate"
-	MessageTypeTab             MessageType = "tab"
-	MessageTypeTakeover        MessageType = "takeover"
-	MessageTypeWorkspaceState  MessageType = "workspace_state"
-	MessageTypePaste           MessageType = "paste"
-	MessageTypeClipboard       MessageType = "clipboard"
+	MessageTypeMouse            MessageType = "mouse"
+	MessageTypeKey              MessageType = "key"
+	MessageTypeResize           MessageType = "resize"
+	MessageTypeNavigate         MessageType = "navigate"
+	MessageTypeTab              MessageType = "tab"
+	MessageTypeTakeover         MessageType = "takeover"
+	MessageTypeWorkspaceState   MessageType = "workspace_state"
+	MessageTypePaste            MessageType = "paste"
+	MessageTypeClipboard        MessageType = "clipboard"
 	MessageTypeZoom             MessageType = "zoom"
 	MessageTypeRequestKeyFrame  MessageType = "request_keyframe"
 	MessageTypeSessionPreempted MessageType = "session_preempted"
+	MessageTypeSessionStatus    MessageType = "session_status"
+	MessageTypeStreamSettings   MessageType = "stream_settings"
 )
 
 type Modifiers uint8
@@ -135,6 +137,19 @@ type KeyFrameRequest struct {
 	Reason string `json:"reason,omitempty"`
 }
 
+type SessionStatus struct {
+	Codec        string `json:"codec,omitempty"`
+	Encoder      string `json:"encoder,omitempty"`
+	BitrateKbps  int    `json:"bitrate_kbps,omitzero"`
+	Quality      string `json:"quality,omitempty"`
+	CDPProxyAddr string `json:"cdp_proxy_addr,omitempty"`
+	ProfileDir   string `json:"profile_dir,omitempty"`
+}
+
+type StreamSettings struct {
+	Quality string `json:"quality,omitempty"`
+}
+
 type WorkspaceKind string
 
 const (
@@ -233,6 +248,8 @@ type ControlMessage struct {
 	Clipboard       *ClipboardEvent  `json:"clipboard,omitzero"`
 	Zoom            *ZoomEvent       `json:"zoom,omitzero"`
 	RequestKeyFrame *KeyFrameRequest `json:"request_keyframe,omitzero"`
+	SessionStatus   *SessionStatus   `json:"session_status,omitzero"`
+	StreamSettings  *StreamSettings  `json:"stream_settings,omitzero"`
 }
 
 func (m ControlMessage) Marshal() ([]byte, error) {

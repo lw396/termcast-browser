@@ -4,17 +4,22 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/lw396/termcast-browser/internal/attach"
 	"github.com/lw396/termcast-browser/internal/config"
+	"github.com/lw396/termcast-browser/internal/media"
 	"github.com/lw396/termcast-browser/internal/protocol"
 	"github.com/lw396/termcast-browser/internal/serve"
 	"github.com/lw396/termcast-browser/internal/term"
+	"github.com/lw396/termcast-browser/internal/transport"
 )
 
 func TestAttachSettingsModalPageZoomUserAndAgentSpace(t *testing.T) {
@@ -31,6 +36,7 @@ func TestAttachSettingsModalPageZoomUserAndAgentSpace(t *testing.T) {
 	out := &syncBuffer{}
 
 	runCtx, runCancel := context.WithCancel(ctx)
+	t.Cleanup(runCancel)
 	client := attach.NewClient(attach.Config{
 		SocketPath: sockPath,
 		Stdin:      inR,
@@ -133,6 +139,7 @@ func TestAttachSettingsModalDPRUpdateResizeAndPersist(t *testing.T) {
 	out := &syncBuffer{}
 
 	runCtx, runCancel := context.WithCancel(ctx)
+	t.Cleanup(runCancel)
 	client := attach.NewClient(attach.Config{
 		SocketPath:  sockPath,
 		ConfigPath:  cfgPath,
@@ -239,6 +246,7 @@ func TestAttachSettingsModalGraphicsModeSwitchRestoreProbedAndPersist(t *testing
 	prefs.GraphicsMode = config.GraphicsModeInline
 
 	runCtx, runCancel := context.WithCancel(ctx)
+	t.Cleanup(runCancel)
 	client := attach.NewClient(attach.Config{
 		SocketPath:   sockPath,
 		ConfigPath:   cfgPath,
@@ -264,8 +272,8 @@ func TestAttachSettingsModalGraphicsModeSwitchRestoreProbedAndPersist(t *testing
 		wants:  []string{"Kitty Graphics", "‹ inline ›"},
 	})
 
-	// Navigate down twice (j, j) from Page Zoom -> DPR -> Kitty Graphics, then step inline -> auto.
-	_, _ = io.WriteString(inW, "jj")
+	// Navigate down three times (j, j, j) from Page Zoom -> DPR -> Video Quality -> Kitty Graphics, then step inline -> auto.
+	_, _ = io.WriteString(inW, "jjj")
 	autoOff := out.Len()
 	_, _ = io.WriteString(inW, "\x1b[C")
 	waitForOutputAfter(t, outputExpect{
@@ -355,6 +363,7 @@ func TestAttachSettingsModalConfigSaveFailureIsNonFatal(t *testing.T) {
 	out := &syncBuffer{}
 
 	runCtx, runCancel := context.WithCancel(ctx)
+	t.Cleanup(runCancel)
 	client := attach.NewClient(attach.Config{
 		SocketPath:  sockPath,
 		ConfigPath:  badCfgPath,
@@ -425,6 +434,7 @@ func TestAttachSettingsModalCustomDPRAndUpDownNavigation(t *testing.T) {
 	out := &syncBuffer{}
 
 	runCtx, runCancel := context.WithCancel(ctx)
+	t.Cleanup(runCancel)
 	client := attach.NewClient(attach.Config{
 		SocketPath: sockPath,
 		ConfigPath: cfgPath,
@@ -448,9 +458,9 @@ func TestAttachSettingsModalCustomDPRAndUpDownNavigation(t *testing.T) {
 		wants:  []string{"DPR", "‹ 2.5 ›", "320×176 (2.5x)"},
 	})
 
-	// Wrap up with k (Page Zoom -> Kitty Graphics), then ArrowUp (Kitty Graphics -> DPR), step 2.5 -> 3.
+	// Wrap up with k (Page Zoom -> Kitty Graphics), then ArrowUp twice (Kitty Graphics -> Video Quality -> DPR), step 2.5 -> 3.
 	stepUpOff := out.Len()
-	_, _ = io.WriteString(inW, "k\x1b[A\x1b[C")
+	_, _ = io.WriteString(inW, "k\x1b[A\x1b[A\x1b[C")
 	assertResizeAndSavedDPR(t, resizeDPRCheck{
 		ctrlCh: ctrlCh, out: out, offset: stepUpOff, cfgPath: cfgPath,
 		wantDPR: "3", wantVP: protocol.Viewport{Width: 267, Height: 147, DeviceScaleFactor: 3},
@@ -604,5 +614,378 @@ func waitForControlMessage(t *testing.T, ch <-chan protocol.ControlMessage, want
 		case <-deadline:
 			t.Fatalf("timed out waiting for control message %q", wantType)
 		}
+	}
+}
+
+func TestAttachSettingsModalQualityCompressedAndReconnect(t *testing.T) {
+	if _, err := media.DiscoverFFmpeg(); err != nil {
+		t.Skipf("ffmpeg unavailable: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	sockPath := filepath.Join(t.TempDir(), "s.sock")
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	dropFirstCh := make(chan struct{})
+	helloQualityCh := make(chan string, 4)
+	ctrlCh := make(chan protocol.ControlMessage, 32)
+	var connNum atomic.Int32
+
+	ipc := serve.NewIPCServer(sockPath)
+	srvCtx, srvCancel := context.WithCancel(ctx)
+	srvDone := make(chan error, 1)
+	go func() {
+		srvDone <- ipc.Serve(srvCtx, func(connCtx context.Context, conn net.Conn) {
+			n := connNum.Add(1)
+			res, err := transport.ServerHandshake(connCtx, conn, func(ch protocol.ClientHello) protocol.ServerHello {
+				select {
+				case helloQualityCh <- ch.Quality:
+				case <-connCtx.Done():
+				}
+				return protocol.ServerHello{Version: protocol.Version, Codec: string(media.CodecH264)}
+			})
+			if err != nil {
+				return
+			}
+			sess := transport.NewStreamSession(conn)
+			defer sess.Close()
+
+			_ = sess.SendControl(connCtx, protocol.ControlMessage{
+				Type: protocol.MessageTypeWorkspaceState,
+				WorkspaceState: &protocol.WorkspaceState{
+					FocusedPageID: "u1",
+					Pages:         []protocol.PageSummary{{PageID: "u1", Space: protocol.UserSpace, Kind: protocol.WorkspaceUser, Title: "Remote", URL: "https://remote.test"}},
+				},
+			})
+
+			qualityBitrate := func(q string) int {
+				switch q {
+				case config.QualityLow:
+					return 1250
+				case config.QualityHigh:
+					return 4000
+				default:
+					return 2500
+				}
+			}
+			encName := "h264_vaapi"
+			_ = sess.SendControl(connCtx, protocol.ControlMessage{
+				Type: protocol.MessageTypeSessionStatus,
+				SessionStatus: &protocol.SessionStatus{
+					Codec:        string(media.CodecH264),
+					Encoder:      encName,
+					BitrateKbps:  qualityBitrate(res.Client.Quality),
+					Quality:      res.Client.Quality,
+					CDPProxyAddr: "127.0.0.1:9222",
+					ProfileDir:   "/var/lib/termcast/profile",
+				},
+			})
+
+			if n == 2 {
+				<-connCtx.Done()
+				return
+			}
+
+			readDone := make(chan struct{})
+			go func() {
+				defer close(readDone)
+				for {
+					msg, err := sess.RecvControl(connCtx)
+					if err != nil {
+						return
+					}
+					select {
+					case ctrlCh <- msg:
+					default:
+					}
+					if msg.Type == protocol.MessageTypeStreamSettings && msg.StreamSettings != nil {
+						encName = "libx264"
+						_ = sess.SendControl(connCtx, protocol.ControlMessage{
+							Type: protocol.MessageTypeSessionStatus,
+							SessionStatus: &protocol.SessionStatus{
+								Codec:        string(media.CodecH264),
+								Encoder:      encName,
+								BitrateKbps:  qualityBitrate(msg.StreamSettings.Quality),
+								Quality:      msg.StreamSettings.Quality,
+								CDPProxyAddr: "127.0.0.1:9222",
+								ProfileDir:   "/var/lib/termcast/profile",
+							},
+						})
+					}
+				}
+			}()
+
+			select {
+			case <-dropFirstCh:
+			case <-connCtx.Done():
+			case <-readDone:
+			}
+		})
+	}()
+	t.Cleanup(func() { srvCancel(); <-srvDone })
+	waitIPCReady(t, ipc.Ready(), srvDone)
+
+	prefs := config.Defaults()
+	prefs.Quality = config.QualityLow
+
+	inR, inW := io.Pipe()
+	t.Cleanup(func() { _ = inW.Close(); _ = inR.Close() })
+	out := &syncBuffer{}
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	t.Cleanup(runCancel)
+	client := attach.NewClient(attach.Config{
+		SocketPath:  sockPath,
+		ConfigPath:  cfgPath,
+		Preferences: prefs,
+		Codec:       media.CodecH264,
+		Quality:     config.QualityLow,
+		Stdin:       inR,
+		Stdout:      out,
+		WinSize:     newFakeWinSizeSource(term.WinSize{Cols: 80, Rows: 24, WidthPx: 800, HeightPx: 480}),
+		Reconnect: attach.ReconnectPolicy{
+			InitialDelay: 30 * time.Millisecond,
+			MaxDelay:     90 * time.Millisecond,
+			TickInterval: 15 * time.Millisecond,
+		},
+	})
+	t.Cleanup(func() { _ = client.Close() })
+
+	runDone := make(chan error, 1)
+	go func() { runDone <- client.Run(runCtx) }()
+
+	if got := waitStringChan(t, helloQualityCh); got != config.QualityLow {
+		t.Fatalf("initial ClientHello.Quality = %q, want %q", got, config.QualityLow)
+	}
+	waitForOutputContains(t, out, "Remote", "⚙")
+
+	openOff := out.Len()
+	_, _ = io.WriteString(inW, "\x1b[44;5u")
+	waitForOutputAfter(t, outputExpect{
+		out:    out,
+		offset: openOff,
+		wants: []string{
+			"h264 (h264_vaapi)",
+			"1250 kbps",
+			"127.0.0.1:9222",
+			"/var/lib/termcast/profile",
+			"Video Quality",
+			"‹ low ›",
+		},
+	})
+
+	// Navigate down twice (Page Zoom -> DPR -> Video Quality) and step low -> balanced.
+	balOff := out.Len()
+	_, _ = io.WriteString(inW, "jj\x1b[C")
+	msg := waitForControlMessage(t, ctrlCh, protocol.MessageTypeStreamSettings)
+	if msg.StreamSettings == nil || msg.StreamSettings.Quality != config.QualityBalanced {
+		t.Fatalf("stream_settings = %+v, want balanced", msg.StreamSettings)
+	}
+	waitForOutputAfter(t, outputExpect{
+		out:    out,
+		offset: balOff,
+		wants:  []string{"‹ balanced ›", "h264 (libx264)", "2500 kbps", "Saved"},
+	})
+	assertSavedQuality(t, cfgPath, config.QualityBalanced)
+
+	// Mouse click › on Video Quality stepper advances balanced -> high.
+	qRow, qStart := locateModalText(out.String()[balOff:], "‹ balanced ›")
+	if qRow == 0 || qStart == 0 {
+		t.Fatal("could not locate ‹ balanced › quality stepper")
+	}
+	highOff := out.Len()
+	_, _ = io.WriteString(inW, fmt.Sprintf("\x1b[<0;%d;%dM\x1b[<0;%d;%dm", qStart+11, qRow, qStart+11, qRow))
+	msg = waitForControlMessage(t, ctrlCh, protocol.MessageTypeStreamSettings)
+	if msg.StreamSettings == nil || msg.StreamSettings.Quality != config.QualityHigh {
+		t.Fatalf("stream_settings = %+v, want high", msg.StreamSettings)
+	}
+	waitForOutputAfter(t, outputExpect{
+		out:    out,
+		offset: highOff,
+		wants:  []string{"‹ high ›", "4000 kbps", "Saved"},
+	})
+	assertSavedQuality(t, cfgPath, config.QualityHigh)
+
+	// Press '0' resets quality high -> balanced, then ArrowRight back to high before reconnect check.
+	resetOff := out.Len()
+	_, _ = io.WriteString(inW, "0")
+	msg = waitForControlMessage(t, ctrlCh, protocol.MessageTypeStreamSettings)
+	if msg.StreamSettings == nil || msg.StreamSettings.Quality != config.QualityBalanced {
+		t.Fatalf("reset stream_settings = %+v, want balanced", msg.StreamSettings)
+	}
+	waitForOutputAfter(t, outputExpect{out: out, offset: resetOff, wants: []string{"‹ balanced ›", "2500 kbps"}})
+
+	_, _ = io.WriteString(inW, "\x1b[C")
+	msg = waitForControlMessage(t, ctrlCh, protocol.MessageTypeStreamSettings)
+	if msg.StreamSettings == nil || msg.StreamSettings.Quality != config.QualityHigh {
+		t.Fatalf("pre-reconnect stream_settings = %+v, want high", msg.StreamSettings)
+	}
+	assertSavedQuality(t, cfgPath, config.QualityHigh)
+
+	// Disconnect and verify reconnect ClientHello carries the updated quality ("high").
+	close(dropFirstCh)
+	if got := waitStringChan(t, helloQualityCh); got != config.QualityHigh {
+		t.Fatalf("reconnected ClientHello.Quality = %q, want %q", got, config.QualityHigh)
+	}
+
+	runCancel()
+	waitForRunExit(t, runDone, "context cancel")
+}
+
+func TestAttachSettingsModalQualityRawAnnotatesAndPersists(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	sockPath := filepath.Join(t.TempDir(), "r.sock")
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	ctrlCh := make(chan protocol.ControlMessage, 32)
+	startSettingsTestDaemon(t, ctx, sockPath, make(chan struct{}), ctrlCh)
+
+	inR, inW := io.Pipe()
+	t.Cleanup(func() { _ = inW.Close(); _ = inR.Close() })
+	out := &syncBuffer{}
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	t.Cleanup(runCancel)
+	client := attach.NewClient(attach.Config{
+		SocketPath:  sockPath,
+		ConfigPath:  cfgPath,
+		Preferences: config.Defaults(),
+		Stdin:       inR,
+		Stdout:      out,
+		WinSize:     newFakeWinSizeSource(term.WinSize{Cols: 80, Rows: 24, WidthPx: 800, HeightPx: 480}),
+	})
+	t.Cleanup(func() { _ = client.Close() })
+
+	runDone := make(chan error, 1)
+	go func() { runDone <- client.Run(runCtx) }()
+
+	waitForMatchingKittyBlueFrame(t, out)
+
+	openOff := out.Len()
+	_, _ = io.WriteString(inW, "\x1b[44;5u")
+	waitForOutputAfter(t, outputExpect{
+		out:    out,
+		offset: openOff,
+		wants:  []string{"Video Quality", "‹ balanced › (raw: uncompressed)", "uncompressed"},
+	})
+
+	// Navigate to Video Quality (jj) and step balanced -> high: persists without sending stream_settings on raw.
+	highOff := out.Len()
+	_, _ = io.WriteString(inW, "jj\x1b[C")
+	waitForOutputAfter(t, outputExpect{
+		out:    out,
+		offset: highOff,
+		wants:  []string{"‹ high › (raw: uncompressed)", "Saved"},
+	})
+	assertSavedQuality(t, cfgPath, config.QualityHigh)
+	time.Sleep(100 * time.Millisecond)
+	assertNoControlMessages(t, ctrlCh, "raw quality preference change must not send stream_settings")
+
+	runCancel()
+	waitForRunExit(t, runDone, "context cancel")
+}
+
+func TestAttachSettingsModalLegacyDaemonPlaceholders(t *testing.T) {
+	if _, err := media.DiscoverFFmpeg(); err != nil {
+		t.Skipf("ffmpeg unavailable: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	sockPath := filepath.Join(t.TempDir(), "l.sock")
+	ipc := serve.NewIPCServer(sockPath)
+	srvCtx, srvCancel := context.WithCancel(ctx)
+	srvDone := make(chan error, 1)
+	go func() {
+		srvDone <- ipc.Serve(srvCtx, func(connCtx context.Context, conn net.Conn) {
+			if _, err := transport.ServerHandshake(connCtx, conn, func(ch protocol.ClientHello) protocol.ServerHello {
+				return protocol.ServerHello{Version: protocol.Version, Codec: string(media.CodecH264)}
+			}); err != nil {
+				return
+			}
+			sess := transport.NewStreamSession(conn)
+			defer sess.Close()
+			_ = sess.SendControl(connCtx, protocol.ControlMessage{
+				Type: protocol.MessageTypeWorkspaceState,
+				WorkspaceState: &protocol.WorkspaceState{
+					FocusedPageID: "u1",
+					Pages:         []protocol.PageSummary{{PageID: "u1", Space: protocol.UserSpace, Kind: protocol.WorkspaceUser, Title: "Legacy", URL: "https://legacy.test"}},
+				},
+			})
+			// Simulate an unknown future control message to verify backward-compatible ignoring.
+			_ = sess.SendControl(connCtx, protocol.ControlMessage{Type: protocol.MessageType("future_noop")})
+			<-connCtx.Done()
+		})
+	}()
+	t.Cleanup(func() { srvCancel(); <-srvDone })
+	waitIPCReady(t, ipc.Ready(), srvDone)
+
+	inR, inW := io.Pipe()
+	t.Cleanup(func() { _ = inW.Close(); _ = inR.Close() })
+	out := &syncBuffer{}
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	t.Cleanup(runCancel)
+	client := attach.NewClient(attach.Config{
+		SocketPath: sockPath,
+		Codec:      media.CodecH264,
+		Stdin:      inR,
+		Stdout:     out,
+		WinSize:    newFakeWinSizeSource(term.WinSize{Cols: 80, Rows: 24, WidthPx: 800, HeightPx: 480}),
+	})
+	t.Cleanup(func() { _ = client.Close() })
+
+	runDone := make(chan error, 1)
+	go func() { runDone <- client.Run(runCtx) }()
+
+	waitForOutputContains(t, out, "Legacy", "⚙")
+
+	openOff := out.Len()
+	_, _ = io.WriteString(inW, "\x1b[44;5u")
+	waitForOutputAfter(t, outputExpect{
+		out:    out,
+		offset: openOff,
+		wants:  []string{"Settings", "Codec", "h264", "Bitrate", "CDP Proxy", "Data Dir", "—"},
+	})
+	rendered := out.String()[openOff:]
+	if strings.Contains(rendered, "kbps") {
+		t.Fatalf("legacy daemon without session_status must render placeholder instead of kbps:\n%s", rendered)
+	}
+
+	runCancel()
+	waitForRunExit(t, runDone, "context cancel")
+}
+
+func assertSavedQuality(t *testing.T, cfgPath, want string) {
+	t.Helper()
+	loaded, warnings := config.Load(cfgPath)
+	if len(warnings) > 0 {
+		t.Fatalf("config.Load(%s) warnings = %v", cfgPath, warnings)
+	}
+	if loaded.Quality != want {
+		t.Fatalf("saved config Quality = %q, want %q", loaded.Quality, want)
+	}
+}
+
+func waitIPCReady(t *testing.T, ready <-chan struct{}, done <-chan error) {
+	t.Helper()
+	select {
+	case <-ready:
+	case err := <-done:
+		t.Fatalf("ipc.Serve() exited before ready: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for ipc server ready")
+	}
+}
+
+func waitStringChan(t *testing.T, ch <-chan string) string {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for value")
+		return ""
 	}
 }

@@ -2,7 +2,10 @@ package media
 
 import (
 	"cmp"
+	"fmt"
 	"math"
+	"strings"
+	"sync"
 	"time"
 )
 
@@ -25,7 +28,46 @@ type BitrateSetter interface {
 	SetBitrate(kbps int)
 }
 
+type QualityPreset string
+
+const (
+	QualityLow      QualityPreset = "low"
+	QualityBalanced QualityPreset = "balanced"
+	QualityHigh     QualityPreset = "high"
+)
+
+type qualityProfile struct {
+	refKbps int
+	minKbps int
+	maxKbps int
+}
+
+func ParseQualityPreset(raw string) (QualityPreset, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", string(QualityBalanced):
+		return QualityBalanced, nil
+	case string(QualityLow):
+		return QualityLow, nil
+	case string(QualityHigh):
+		return QualityHigh, nil
+	default:
+		return "", fmt.Errorf("media: unsupported quality preset %q", raw)
+	}
+}
+
+func profileForQuality(quality QualityPreset) qualityProfile {
+	switch quality {
+	case QualityLow:
+		return qualityProfile{refKbps: 1250, minKbps: 300, maxKbps: 2500}
+	case QualityHigh:
+		return qualityProfile{refKbps: 4000, minKbps: 800, maxKbps: 10000}
+	default:
+		return qualityProfile{refKbps: defaultBitrateKbps, minKbps: DefaultMinBitrateKbps, maxKbps: DefaultMaxBitrateKbps}
+	}
+}
+
 type BitrateConfig struct {
+	Quality           QualityPreset
 	MinKbps           int
 	MaxKbps           int
 	StepDownFactor    float64
@@ -49,28 +91,43 @@ type SendObservation struct {
 }
 
 type bitrateBounds struct {
+	refKbps int
 	minKbps int
 	maxKbps int
 }
 
 func ViewportBaseBitrateKbps(width, height int) int {
+	return ViewportBaseBitrateKbpsForQuality(width, height, QualityBalanced)
+}
+
+func ViewportBaseBitrateKbpsForQuality(width, height int, quality QualityPreset) int {
+	preset, err := ParseQualityPreset(string(quality))
+	if err != nil {
+		preset = QualityBalanced
+	}
+	p := profileForQuality(preset)
 	return viewportBitrateInBounds(width, height, bitrateBounds{
-		minKbps: DefaultMinBitrateKbps,
-		maxKbps: DefaultMaxBitrateKbps,
+		refKbps: p.refKbps,
+		minKbps: p.minKbps,
+		maxKbps: p.maxKbps,
 	})
 }
 
 func viewportBitrateInBounds(width, height int, bounds bitrateBounds) int {
+	ref := cmp.Or(bounds.refKbps, defaultBitrateKbps)
 	if width <= 0 || height <= 0 {
-		return clampInt(defaultBitrateKbps, bounds.minKbps, bounds.maxKbps)
+		return clampInt(ref, bounds.minKbps, bounds.maxKbps)
 	}
 	pixels := float64(width) * float64(height)
-	raw := int(math.Round(pixels * float64(defaultBitrateKbps) / referenceViewportPixels))
+	raw := int(math.Round(pixels * float64(ref) / referenceViewportPixels))
 	return clampInt(raw, bounds.minKbps, bounds.maxKbps)
 }
 
 type BitrateController struct {
+	mu              sync.Mutex
 	cfg             BitrateConfig
+	quality         QualityPreset
+	refKbps         int
 	width           int
 	height          int
 	baseKbps        int
@@ -82,10 +139,16 @@ type BitrateController struct {
 }
 
 func NewBitrateController(cfg BitrateConfig, width, height int) *BitrateController {
-	cfg = normalizeBitrateConfig(cfg)
-	base := viewportBitrateInBounds(width, height, bitrateBounds{minKbps: cfg.MinKbps, maxKbps: cfg.MaxKbps})
+	norm := normalizeBitrateConfig(cfg)
+	base := viewportBitrateInBounds(width, height, bitrateBounds{
+		refKbps: norm.profile.refKbps,
+		minKbps: norm.cfg.MinKbps,
+		maxKbps: norm.cfg.MaxKbps,
+	})
 	return &BitrateController{
-		cfg:         cfg,
+		cfg:         norm.cfg,
+		quality:     norm.preset,
+		refKbps:     norm.profile.refKbps,
 		width:       width,
 		height:      height,
 		baseKbps:    base,
@@ -95,10 +158,52 @@ func NewBitrateController(cfg BitrateConfig, width, height int) *BitrateControll
 }
 
 func (c *BitrateController) TargetKbps() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return c.currentKbps
 }
 
+func (c *BitrateController) Quality() QualityPreset {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.quality
+}
+
+func (c *BitrateController) SetQuality(preset QualityPreset) (int, bool) {
+	parsed, err := ParseQualityPreset(string(preset))
+	if err != nil {
+		return c.TargetKbps(), false
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	profile := profileForQuality(parsed)
+	c.quality = parsed
+	c.refKbps = profile.refKbps
+	c.cfg.Quality = parsed
+	c.cfg.MinKbps = profile.minKbps
+	c.cfg.MaxKbps = profile.maxKbps
+	c.baseKbps = viewportBitrateInBounds(c.width, c.height, bitrateBounds{
+		refKbps: c.refKbps,
+		minKbps: c.cfg.MinKbps,
+		maxKbps: c.cfg.MaxKbps,
+	})
+	c.scale = 1.0
+	c.congestedStreak = 0
+	c.healthyStreak = 0
+	if c.currentKbps == c.baseKbps {
+		return c.currentKbps, false
+	}
+	c.currentKbps = c.baseKbps
+	c.lastChangeAt = c.cfg.Now()
+	return c.currentKbps, true
+}
+
 func (c *BitrateController) Observe(obs SendObservation) (int, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	now := c.cfg.Now()
 	target, vpChanged := c.applyViewportChange(obs, now)
 	congested, healthy := c.updateStreaks(obs)
@@ -124,7 +229,11 @@ func (c *BitrateController) applyViewportChange(obs SendObservation, now time.Ti
 
 	c.width = obs.Width
 	c.height = obs.Height
-	c.baseKbps = viewportBitrateInBounds(obs.Width, obs.Height, bitrateBounds{minKbps: c.cfg.MinKbps, maxKbps: c.cfg.MaxKbps})
+	c.baseKbps = viewportBitrateInBounds(obs.Width, obs.Height, bitrateBounds{
+		refKbps: c.refKbps,
+		minKbps: c.cfg.MinKbps,
+		maxKbps: c.cfg.MaxKbps,
+	})
 	desired := clampInt(int(math.Round(float64(c.baseKbps)*c.scale)), c.cfg.MinKbps, c.cfg.MaxKbps)
 	if desired == c.currentKbps {
 		return c.currentKbps, false
@@ -233,9 +342,21 @@ func (c *BitrateController) isSignificantChange(desired int) bool {
 	return delta >= minDelta
 }
 
-func normalizeBitrateConfig(cfg BitrateConfig) BitrateConfig {
-	cfg.MinKbps = cmp.Or(cfg.MinKbps, DefaultMinBitrateKbps)
-	cfg.MaxKbps = cmp.Or(cfg.MaxKbps, DefaultMaxBitrateKbps)
+type normalizedBitrate struct {
+	cfg     BitrateConfig
+	preset  QualityPreset
+	profile qualityProfile
+}
+
+func normalizeBitrateConfig(cfg BitrateConfig) normalizedBitrate {
+	preset, err := ParseQualityPreset(string(cfg.Quality))
+	if err != nil {
+		preset = QualityBalanced
+	}
+	profile := profileForQuality(preset)
+	cfg.Quality = preset
+	cfg.MinKbps = cmp.Or(cfg.MinKbps, profile.minKbps)
+	cfg.MaxKbps = cmp.Or(cfg.MaxKbps, profile.maxKbps)
 	if cfg.MaxKbps < cfg.MinKbps {
 		cfg.MaxKbps = cfg.MinKbps
 	}
@@ -256,7 +377,7 @@ func normalizeBitrateConfig(cfg BitrateConfig) BitrateConfig {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	return cfg
+	return normalizedBitrate{cfg: cfg, preset: preset, profile: profile}
 }
 
 func clampInt(v, lo, hi int) int {

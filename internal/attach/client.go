@@ -110,7 +110,7 @@ func (c *Client) Connect(ctx context.Context) (protocol.ServerHello, error) {
 }
 
 func (c *Client) dialSession(ctx context.Context, vp protocol.Viewport) (dialedSession, error) {
-	if err := media.ValidateCodec(c.cfg.Codec); err != nil {
+	if err := media.ValidateCodec(c.mutableSettings().codec); err != nil {
 		return dialedSession{}, fmt.Errorf("attach: %w", err)
 	}
 	conn, err := c.dial(ctx)
@@ -301,6 +301,7 @@ func (c *Client) buildViewerRuntime(uiCtx context.Context, setup runtimeSetup) *
 		configPath:         c.cfg.ConfigPath,
 		probedGraphicsMode: cmp.Or(setup.probeRes.Mode, term.GraphicsModeInline),
 		onDPRChanged:       c.updateDPR,
+		onQualityChanged:   c.updateQuality,
 		transportMode:      baseTransport,
 		negotiatedCodec:    codec,
 		winSize:            setup.initialWS,
@@ -388,7 +389,7 @@ func (c *Client) quicUpgradeFunc(onUpgraded func()) func(context.Context) {
 }
 
 func (c *Client) quicUpgradeFuncFor(sw *transport.SwitchableSession, offer *protocol.QUICBootstrap, onUpgraded func()) func(context.Context) {
-	if c.isLocal() || c.cfg.DisableQUIC || sw == nil || offer == nil {
+	if c.isLocal() || c.mutableSettings().disableQUIC || sw == nil || offer == nil {
 		return nil
 	}
 	params := quicUpgradeParams{
@@ -454,7 +455,7 @@ func (c *Client) negotiatedCodec() string {
 }
 
 func (c *Client) preferredCodecs() []string {
-	primary := cmp.Or(c.cfg.Codec, media.DefaultCodecForMode(c.isLocal()))
+	primary := cmp.Or(c.mutableSettings().codec, media.DefaultCodecForMode(c.isLocal()))
 	return media.PreferredCodecs(primary)
 }
 
@@ -464,11 +465,13 @@ func (c *Client) performHandshake(ctx context.Context, conn io.ReadWriteCloser, 
 	})
 	defer stopCancel()
 
+	live := c.mutableSettings()
 	req := protocol.ClientHello{
 		Version:  protocol.Version,
 		Viewport: vp,
-		Codecs:   c.preferredCodecs(),
-		QUIC:     !c.isLocal() && !c.cfg.DisableQUIC,
+		Codecs:   media.PreferredCodecs(cmp.Or(live.codec, media.DefaultCodecForMode(c.isLocal()))),
+		QUIC:     !c.isLocal() && !live.disableQUIC,
+		Quality:  live.quality,
 	}
 	hello, err := transport.ClientHandshake(ctx, conn, req)
 	if err != nil {

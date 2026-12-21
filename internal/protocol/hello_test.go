@@ -9,9 +9,37 @@ import (
 
 func TestHelloRoundTrip(t *testing.T) {
 	t.Run("ClientHello", testClientHelloRoundTrip)
+	t.Run("ClientHelloQuality", testClientHelloQualityRoundTrip)
 	t.Run("ServerHello", testServerHelloRoundTrip)
 	t.Run("QUICBootstrap", testQUICBootstrapRoundTrip)
 	t.Run("Phase1Compatibility", testPhase1HelloCompatibility)
+}
+
+func testClientHelloQualityRoundTrip(t *testing.T) {
+	empty := ClientHello{Version: Version, Codecs: []string{"h264"}}
+	rawEmpty, err := empty.Marshal()
+	if err != nil {
+		t.Fatalf("Marshal(empty quality) error = %v", err)
+	}
+	if strings.Contains(string(rawEmpty), `"quality"`) {
+		t.Fatalf("expected empty quality to be omitted from %s", rawEmpty)
+	}
+
+	withQuality := ClientHello{Version: Version, Codecs: []string{"h264"}, Quality: "high"}
+	raw, err := withQuality.Marshal()
+	if err != nil {
+		t.Fatalf("Marshal(high quality) error = %v", err)
+	}
+	if !strings.Contains(string(raw), `"quality":"high"`) {
+		t.Fatalf("wire JSON %s missing quality:high", raw)
+	}
+	got, err := UnmarshalClientHello(raw)
+	if err != nil {
+		t.Fatalf("UnmarshalClientHello() error = %v", err)
+	}
+	if got.Quality != "high" {
+		t.Fatalf("got Quality = %q, want high", got.Quality)
+	}
 }
 
 func testClientHelloRoundTrip(t *testing.T) {
@@ -119,7 +147,7 @@ func testPhase1HelloCompatibility(t *testing.T) {
 		Error   string `json:"error,omitempty"`
 	}
 
-	p2ClientRaw, err := (ClientHello{Version: Version, Codecs: []string{"h264"}, QUIC: true}).Marshal()
+	p2ClientRaw, err := (ClientHello{Version: Version, Codecs: []string{"h264"}, QUIC: true, Quality: "high"}).Marshal()
 	if err != nil {
 		t.Fatalf("Marshal() error = %v", err)
 	}

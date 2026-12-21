@@ -19,6 +19,14 @@ func TestRawEncoderDecoderRoundTripAndResize(t *testing.T) {
 	}
 	defer enc.Close()
 
+	provider, ok := enc.(media.ActiveEncoderProvider)
+	if !ok {
+		t.Fatal("RawEncoder does not implement media.ActiveEncoderProvider")
+	}
+	if got := provider.ActiveEncoder(); got != string(media.CodecRaw) {
+		t.Fatalf("RawEncoder.ActiveEncoder() = %q, want %q", got, media.CodecRaw)
+	}
+
 	dec, err := media.NewDecoder(media.DecoderConfig{Codec: media.CodecRaw})
 	if err != nil {
 		t.Fatalf("NewDecoder(raw) error = %v", err)

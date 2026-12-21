@@ -21,6 +21,20 @@ type framePump struct {
 	keyFrameRequests <-chan struct{}
 	pliRequests      <-chan struct{}
 	bitrateCtrl      *media.BitrateController
+	onStatusCheck    func(context.Context) error
+}
+
+type sessionEncoderSpec struct {
+	codec   media.Codec
+	width   int
+	height  int
+	quality media.QualityPreset
+}
+
+type bitrateInit struct {
+	width   int
+	height  int
+	quality media.QualityPreset
 }
 
 func resolveInitialVideoSize(vs *ViewingSession, client *chrome.Client) (int, int) {
@@ -30,22 +44,22 @@ func resolveInitialVideoSize(vs *ViewingSession, client *chrome.Client) (int, in
 	return vs.ClientHello.Viewport.Width, vs.ClientHello.Viewport.Height
 }
 
-func (d *Daemon) newSessionEncoder(vs *ViewingSession, width, height int) (media.Encoder, error) {
+func (d *Daemon) newSessionEncoder(spec sessionEncoderSpec) (media.Encoder, error) {
 	return media.NewEncoder(media.EncoderConfig{
-		Codec:       d.negotiatedCodec(vs),
-		Width:       width,
-		Height:      height,
-		BitrateKbps: media.ViewportBaseBitrateKbps(width, height),
+		Codec:       spec.codec,
+		Width:       spec.width,
+		Height:      spec.height,
+		BitrateKbps: media.ViewportBaseBitrateKbpsForQuality(spec.width, spec.height, spec.quality),
 		FFmpegBin:   d.cfg.FFmpegBin,
 		HWAccel:     d.cfg.HWAccel,
 	})
 }
 
-func newSessionBitrateController(enc media.Encoder, width, height int) *media.BitrateController {
+func newSessionBitrateController(enc media.Encoder, init bitrateInit) *media.BitrateController {
 	if _, ok := enc.(media.BitrateSetter); !ok {
 		return nil
 	}
-	return media.NewBitrateController(media.BitrateConfig{}, width, height)
+	return media.NewBitrateController(media.BitrateConfig{Quality: init.quality}, init.width, init.height)
 }
 
 type videoPumpState struct {
@@ -131,6 +145,9 @@ func (s *videoPumpState) handleCapturedFrame(ctx context.Context, captured chrom
 		s.recoverPending = true
 		s.recoverTimer.Reset(dropRecoverDelay)
 	}
+	if s.pump.onStatusCheck != nil {
+		return s.pump.onStatusCheck(ctx)
+	}
 	return nil
 }
 
@@ -149,6 +166,9 @@ func (s *videoPumpState) reencodeKeyFrame(ctx context.Context) error {
 	}
 	if s.statsProvider != nil {
 		s.prevDropped = s.statsProvider.VideoSendStats().DroppedFrames
+	}
+	if s.pump.onStatusCheck != nil {
+		return s.pump.onStatusCheck(ctx)
 	}
 	return nil
 }
