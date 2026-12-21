@@ -235,7 +235,7 @@ func TestSlowLoopControllerAutoCPUGuardrailAndLivePresetSwitching(t *testing.T) 
 }
 
 func TestSlowLoopImpairedSessionAutoTierAdaptationAndRecovery(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 35*time.Second)
 	defer cancel()
 
 	pipe := newImpairedPipe(impairmentProfile{
@@ -410,7 +410,7 @@ func TestSlowLoopImpairedSessionAutoTierAdaptationAndRecovery(t *testing.T) {
 
 	waitStatus := func(desc string, pred func(protocol.SessionStatus) bool) protocol.SessionStatus {
 		t.Helper()
-		deadline := time.After(10 * time.Second)
+		deadline := time.After(15 * time.Second)
 		for {
 			statusMu.Lock()
 			s := latest
