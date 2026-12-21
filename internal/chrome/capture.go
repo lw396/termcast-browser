@@ -64,8 +64,10 @@ type rawScreencastFrame struct {
 }
 
 type captureSignals struct {
-	focus    <-chan string
-	viewport <-chan struct{}
+	focus       <-chan string
+	viewport    <-chan struct{}
+	pace        <-chan struct{}
+	motionScale <-chan struct{}
 }
 
 type latestFrameBox struct {
@@ -262,7 +264,11 @@ func (c *Client) StartCaptureWithOptions(ctx context.Context, opts CaptureOption
 	unsub := c.subscribe("Page.screencastFrame", runner.handleEvent)
 	focusCh, unsubFocus := c.watchFocus()
 	viewportCh, unsubViewport := c.watchViewport()
+	paceCh, unsubPace := c.watchCapturePace()
+	scaleCh, unsubScale := c.watchMotionScale()
 	if err := c.startScreencastCommand(ctx, sessionID, runner.opts.Format); err != nil {
+		unsubScale()
+		unsubPace()
 		unsubViewport()
 		unsubFocus()
 		unsub()
@@ -276,8 +282,10 @@ func (c *Client) StartCaptureWithOptions(ctx context.Context, opts CaptureOption
 	runner.wg.Go(func() { runner.decodeLoop(captureCtx) })
 	runner.wg.Go(func() {
 		runner.focusAndFallbackLoop(captureCtx, captureSignals{
-			focus:    focusCh,
-			viewport: viewportCh,
+			focus:       focusCh,
+			viewport:    viewportCh,
+			pace:        paceCh,
+			motionScale: scaleCh,
 		})
 	})
 
@@ -287,6 +295,8 @@ func (c *Client) StartCaptureWithOptions(ctx context.Context, opts CaptureOption
 		case <-c.done:
 		}
 		cancel()
+		unsubScale()
+		unsubPace()
 		unsubViewport()
 		unsubFocus()
 		unsub()
@@ -423,9 +433,8 @@ func (r *captureRunner) isStaleFrame(raw rawScreencastFrame, frame CapturedFrame
 		if raw.meta.width > 0 && raw.meta.height > 0 && !dimsNear(raw.meta, exp.css) {
 			return true
 		}
-		// Screencast frames arrive at physical pixels (css*dpr) on HiDPI displays
-		// and at CSS pixels on 1x headless displays; accept either matching pair.
-		return !dimsNear(got, exp.phys) && !dimsNear(got, exp.css)
+		// Screencast frames arrive at physical pixels (css*dpr), CSS pixels, or active scaled motion bounds.
+		return !r.client.matchesMotionBounds(exp, got)
 	}
 	if raw.meta.width <= 0 || raw.meta.height <= 0 {
 		return false
@@ -521,6 +530,10 @@ func (r *captureRunner) focusAndFallbackLoop(ctx context.Context, sig captureSig
 				continue
 			}
 			r.applyFormatChange(ctx, nextFormat)
+		case <-sig.pace:
+			r.ackPacer.wake()
+		case <-sig.motionScale:
+			r.applyMotionScale(ctx)
 		case target := <-r.settleCh:
 			settle.schedule(target)
 		case <-r.opts.AnchorRequests:
@@ -572,9 +585,9 @@ func (c *Client) startScreencastCommand(ctx context.Context, sessionID string, f
 	if format == ScreencastFormatJPEG {
 		params["quality"] = defaultScreencastQuality
 	}
-	if exp := c.expectedUserViewport(sessionID); exp.phys.width > 0 && exp.phys.height > 0 {
-		params["maxWidth"] = exp.phys.width
-		params["maxHeight"] = exp.phys.height
+	if bounds := scaledScreencastBounds(c.expectedUserViewport(sessionID), c.currentMotionScale()); bounds.width > 0 && bounds.height > 0 {
+		params["maxWidth"] = bounds.width
+		params["maxHeight"] = bounds.height
 	}
 	_, err := c.call(ctx, cdpRequest{
 		Method:    "Page.startScreencast",

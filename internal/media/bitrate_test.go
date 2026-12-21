@@ -294,6 +294,8 @@ func TestParseQualityPresetAndViewportBitrate(t *testing.T) {
 		want media.QualityPreset
 	}{
 		{raw: "", want: media.QualityBalanced},
+		{raw: "auto", want: media.QualityAuto},
+		{raw: "  AUTO ", want: media.QualityAuto},
 		{raw: "balanced", want: media.QualityBalanced},
 		{raw: "  LOW ", want: media.QualityLow},
 		{raw: "High", want: media.QualityHigh},
@@ -320,12 +322,15 @@ func TestParseQualityPresetAndViewportBitrate(t *testing.T) {
 		{name: "Low720p", w: 1280, h: 720, quality: media.QualityLow, want: 1250},
 		{name: "Balanced720p", w: 1280, h: 720, quality: media.QualityBalanced, want: 2500},
 		{name: "High720p", w: 1280, h: 720, quality: media.QualityHigh, want: 4000},
+		{name: "Auto720p", w: 1280, h: 720, quality: media.QualityAuto, want: 4000},
 		{name: "LowMinClamp", w: 160, h: 120, quality: media.QualityLow, want: 300},
 		{name: "BalancedMinClamp", w: 160, h: 120, quality: media.QualityBalanced, want: 400},
 		{name: "HighMinClamp", w: 160, h: 120, quality: media.QualityHigh, want: 800},
+		{name: "AutoMinClamp", w: 160, h: 120, quality: media.QualityAuto, want: 800},
 		{name: "LowMaxClamp", w: 3840, h: 2160, quality: media.QualityLow, want: 2500},
 		{name: "BalancedMaxClamp", w: 3840, h: 2160, quality: media.QualityBalanced, want: 6000},
 		{name: "HighMaxClamp", w: 3840, h: 2160, quality: media.QualityHigh, want: 10000},
+		{name: "AutoMaxClamp", w: 3840, h: 2160, quality: media.QualityAuto, want: 12000},
 	}
 	for _, tc := range bitrateCases {
 		t.Run(tc.name, func(t *testing.T) {

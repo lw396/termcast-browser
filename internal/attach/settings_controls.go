@@ -29,6 +29,7 @@ type optionChoiceSpec struct {
 var (
 	dprChoices     = []string{config.Auto, "1", "1.5", "2", "3"}
 	qualityChoices = []string{
+		config.QualityAuto,
 		config.QualityLow,
 		config.QualityBalanced,
 		config.QualityHigh,
@@ -41,7 +42,7 @@ var (
 	}
 	qualityChoiceSpec = optionChoiceSpec{
 		options:    qualityChoices,
-		defaultVal: config.QualityBalanced,
+		defaultVal: config.QualityAuto,
 	}
 	graphicsModeChoiceSpec = optionChoiceSpec{
 		options:    graphicsModeChoices,
@@ -189,7 +190,7 @@ func (v *viewerRuntime) settingsItemsLocked() []term.SettingsItem {
 	return []term.SettingsItem{
 		zoomSettingsItem(v.focusedPage),
 		dprSettingsItem(v.settings.prefs, dpr),
-		qualitySettingsItem(v.settings.prefs, codec, v.settings.daemonStatus.Chroma),
+		qualitySettingsItem(v.settings.prefs, codec, v.settings.daemonStatus),
 		graphicsModeSettingsItem(v.settings.prefs, v.renderer.Mode()),
 		codecSettingsItem(v.settings.prefs, v.isLocalSession()),
 		quicSettingsItem(v.settings.prefs, v.isLocalSession()),
@@ -237,13 +238,15 @@ func dprSettingsItem(prefs config.ViewerConfig, effectiveDPR float64) term.Setti
 	}
 }
 
-func qualitySettingsItem(prefs config.ViewerConfig, activeCodec, activeChroma string) term.SettingsItem {
-	val := cmp.Or(prefs.Quality, config.QualityBalanced)
+func qualitySettingsItem(prefs config.ViewerConfig, activeCodec string, status protocol.SessionStatus) term.SettingsItem {
+	val := cmp.Or(prefs.Quality, config.QualityAuto)
 	note := ""
 	if activeCodec == string(media.CodecRaw) {
 		note = "raw: uncompressed"
-	} else if activeChroma != "" {
-		note = activeChroma
+	} else if val == config.QualityAuto {
+		note = formatAutoQualityNote(status.AdaptiveTier, status.Chroma)
+	} else if status.Chroma != "" {
+		note = status.Chroma
 	}
 	return term.SettingsItem{
 		ID:    settingsItemQuality,
@@ -252,6 +255,13 @@ func qualitySettingsItem(prefs config.ViewerConfig, activeCodec, activeChroma st
 		Note:  note,
 		Kind:  term.SettingsItemStepper,
 	}
+}
+
+func formatAutoQualityNote(tier, chroma string) string {
+	if tier != "" && chroma != "" {
+		return tier + " · " + chroma
+	}
+	return cmp.Or(tier, chroma)
 }
 
 func graphicsModeSettingsItem(prefs config.ViewerConfig, activeMode term.GraphicsMode) term.SettingsItem {

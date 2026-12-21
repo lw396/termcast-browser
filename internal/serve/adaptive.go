@@ -61,6 +61,7 @@ type sessionAdaptive struct {
 	adaptiveTier      string
 	captureDiag       captureDiagnostics
 	snapshotListeners []func(media.BWESnapshot)
+	upgradeListeners  []func()
 }
 
 func newSessionAdaptive(spec adaptiveSpec) *sessionAdaptive {
@@ -161,10 +162,14 @@ func (a *sessionAdaptive) onTransportUpgrade() {
 	if cutoff > a.minValidEchoTS {
 		a.minValidEchoTS = cutoff
 	}
+	listeners := slices.Clone(a.upgradeListeners)
 	a.mu.Unlock()
 
 	a.bwe.OnTransportUpgrade()
 	a.notifySnapshot(a.bwe.Snapshot())
+	for _, fn := range listeners {
+		fn()
+	}
 }
 
 func (a *sessionAdaptive) addSnapshotListener(fn func(media.BWESnapshot)) {
@@ -173,6 +178,15 @@ func (a *sessionAdaptive) addSnapshotListener(fn func(media.BWESnapshot)) {
 	}
 	a.mu.Lock()
 	a.snapshotListeners = append(a.snapshotListeners, fn)
+	a.mu.Unlock()
+}
+
+func (a *sessionAdaptive) addUpgradeListener(fn func()) {
+	if a == nil || fn == nil {
+		return
+	}
+	a.mu.Lock()
+	a.upgradeListeners = append(a.upgradeListeners, fn)
 	a.mu.Unlock()
 }
 

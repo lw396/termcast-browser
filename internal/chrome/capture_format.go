@@ -41,6 +41,12 @@ func drainFormatChanges(ch <-chan ScreencastFormat) {
 	}
 }
 
+func (r *captureRunner) currentFormat() ScreencastFormat {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return cmp.Or(r.activeFormat, r.opts.Format)
+}
+
 func (r *captureRunner) applyFormatChange(ctx context.Context, requested ScreencastFormat) {
 	next := normalizeScreencastFormat(requested, r.opts.Format)
 

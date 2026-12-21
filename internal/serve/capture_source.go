@@ -141,6 +141,24 @@ func newCaptureSourceWiring(stream sessionStream) captureSourceWiring {
 	}
 }
 
+type sessionSourceOpts struct {
+	anchorReqs <-chan struct{}
+	capture    captureSourceWiring
+}
+
+func (w captureSourceWiring) captureOptions(stream sessionStream, anchorReqs <-chan struct{}) chrome.CaptureOptions {
+	opts := chrome.CaptureOptions{
+		Format:         stream.captureFormat,
+		IdleLossless:   stream.idleLossless,
+		AnchorRequests: anchorReqs,
+	}
+	if w.ctrl != nil {
+		opts.FormatChanges = w.formatCh
+		opts.OnFormatReset = w.onFormatReset
+	}
+	return opts
+}
+
 func (w captureSourceWiring) onFormatReset(chrome.ScreencastFormat) {
 	if w.ctrl == nil {
 		return

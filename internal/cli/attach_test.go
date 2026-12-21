@@ -63,6 +63,25 @@ func TestCLIAttachRejectsInvalidCodec(t *testing.T) {
 	}
 }
 
+func TestCLIAttachValidatesQualityFlag(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	err := Run(t.Context(), []string{"termcast-browser", "attach", "--quality", "bogus"})
+	if err == nil {
+		t.Fatal("cli attach --quality bogus error = nil, want error")
+	}
+	if !strings.Contains(err.Error(), "unsupported quality") {
+		t.Fatalf("cli attach --quality bogus error = %q, want unsupported quality", err.Error())
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, q := range []string{"auto", "low", "balanced", "high"} {
+		if err := Run(ctx, []string{"termcast-browser", "attach", "--quality", q}); err != nil {
+			t.Fatalf("Run(--quality %q) with canceled ctx error = %v, want nil", q, err)
+		}
+	}
+}
+
 func TestCLIAttachRemoteFlagsAcceptAutoUpgradeAndRemoteVersion(t *testing.T) {
 	remoteHome := t.TempDir()
 	shimPath := filepath.Join(t.TempDir(), "ssh-shim.sh")

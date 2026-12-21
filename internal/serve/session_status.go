@@ -19,6 +19,7 @@ type sessionStatusSpec struct {
 	enc              media.Encoder
 	bitrateCtrl      *media.BitrateController
 	adaptive         *sessionAdaptive
+	slowLoop         *slowLoopController
 	quality          media.QualityPreset
 	onQualityChanged func(media.QualityPreset)
 	cdpProxyAddr     string
@@ -34,6 +35,7 @@ type sessionStatusTracker struct {
 	enc              media.Encoder
 	bitrateCtrl      *media.BitrateController
 	adaptive         *sessionAdaptive
+	slowLoop         *slowLoopController
 	bitrateSetter    media.BitrateSetter
 	qualitySetter    media.QualitySetter
 	onQualityChanged func(media.QualityPreset)
@@ -69,6 +71,7 @@ func newSessionStatusTracker(spec sessionStatusSpec) *sessionStatusTracker {
 		enc:              spec.enc,
 		bitrateCtrl:      spec.bitrateCtrl,
 		adaptive:         spec.adaptive,
+		slowLoop:         spec.slowLoop,
 		bitrateSetter:    setter,
 		qualitySetter:    qSetter,
 		onQualityChanged: spec.onQualityChanged,
@@ -95,7 +98,9 @@ func (t *sessionStatusTracker) snapshot() protocol.SessionStatus {
 		chroma = string(provider.ActiveChroma())
 	}
 	var bitrateKbps int
-	if t.bitrateCtrl != nil {
+	if t.slowLoop != nil {
+		bitrateKbps = t.slowLoop.currentTargetKbps()
+	} else if t.bitrateCtrl != nil {
 		bitrateKbps = t.bitrateCtrl.TargetKbps()
 	}
 
@@ -155,24 +160,26 @@ func (t *sessionStatusTracker) shouldEmitLocked(status protocol.SessionStatus, n
 	if !t.hasSent || !sessionStatusCoreEqual(status, t.lastSent) {
 		return true
 	}
-	if captureFormatChanged(status.Pipeline, t.lastSent.Pipeline) {
-		return true
-	}
 	if status.Pipeline == nil || status.Pipeline.Equal(t.lastSent.Pipeline) {
 		return false
+	}
+	if capturePipelineStateChanged(status.Pipeline, t.lastSent.Pipeline) {
+		return true
 	}
 	return now.Sub(t.lastSentAt) >= t.metricsInterval
 }
 
-func captureFormatChanged(cur, prev *protocol.PipelineMetrics) bool {
+func capturePipelineStateChanged(cur, prev *protocol.PipelineMetrics) bool {
+	var curFPS, prevFPS int
+	var curScale, prevScale float64
 	var curFmt, prevFmt string
 	if cur != nil {
-		curFmt = cur.CaptureFormat
+		curFPS, curScale, curFmt = cur.TargetFPS, cur.MotionScale, cur.CaptureFormat
 	}
 	if prev != nil {
-		prevFmt = prev.CaptureFormat
+		prevFPS, prevScale, prevFmt = prev.TargetFPS, prev.MotionScale, prev.CaptureFormat
 	}
-	return curFmt != prevFmt
+	return curFPS != prevFPS || curScale != prevScale || curFmt != prevFmt
 }
 
 func (t *sessionStatusTracker) applyStreamSettings(ctx context.Context, settings protocol.StreamSettings) (bool, error) {
@@ -187,6 +194,10 @@ func (t *sessionStatusTracker) applyStreamSettings(ctx context.Context, settings
 	t.mu.Unlock()
 	if t.onQualityChanged != nil {
 		t.onQualityChanged(preset)
+	}
+	if t.slowLoop != nil {
+		t.slowLoop.setQuality(preset)
+		return changed, t.emitIfChanged(ctx)
 	}
 	if t.qualitySetter != nil {
 		t.qualitySetter.SetQuality(preset)

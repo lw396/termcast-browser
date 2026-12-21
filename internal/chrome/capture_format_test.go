@@ -59,7 +59,7 @@ func (f *fakeCDPServer) sendEncodedScreencastFrame(t *testing.T, ctx context.Con
 	}
 }
 
-func waitStartParams(t *testing.T, ch <-chan map[string]any) map[string]any {
+func waitScreencastStartParams(t *testing.T, ch <-chan map[string]any) map[string]any {
 	t.Helper()
 	select {
 	case params := <-ch:
@@ -92,7 +92,7 @@ func TestScreencastDynamicFormatSwitchAndSourceFormatTagging(t *testing.T) {
 		t.Fatalf("StartCaptureWithOptions() error = %v", err)
 	}
 
-	initial := waitStartParams(t, fake.startParams)
+	initial := waitScreencastStartParams(t, fake.startParams)
 	if got, _ := initial["format"].(string); got != "jpeg" {
 		t.Fatalf("initial format = %q, want jpeg", got)
 	}
@@ -114,7 +114,7 @@ func TestScreencastDynamicFormatSwitchAndSourceFormatTagging(t *testing.T) {
 
 	// Switch to PNG -> Page.startScreencast restarts with format=png and no quality field.
 	formatCh <- chrome.ScreencastFormatPNG
-	toPNG := waitStartParams(t, fake.startParams)
+	toPNG := waitScreencastStartParams(t, fake.startParams)
 	if got, _ := toPNG["format"].(string); got != "png" {
 		t.Fatalf("switched format = %q, want png", got)
 	}
@@ -144,7 +144,7 @@ func TestScreencastDynamicFormatSwitchAndSourceFormatTagging(t *testing.T) {
 
 	// Revert to JPEG -> Page.startScreencast restarts with format=jpeg and quality=92.
 	formatCh <- chrome.ScreencastFormatJPEG
-	toJPEG := waitStartParams(t, fake.startParams)
+	toJPEG := waitScreencastStartParams(t, fake.startParams)
 	if got, _ := toJPEG["format"].(string); got != "jpeg" {
 		t.Fatalf("reverted format = %q, want jpeg", got)
 	}
@@ -181,11 +181,11 @@ func TestScreencastFormatResetsOnViewportResizeAndTabSwitchWithoutStaleFrames(t 
 	if err != nil {
 		t.Fatalf("StartCaptureWithOptions() error = %v", err)
 	}
-	_ = waitStartParams(t, fake.startParams)
+	_ = waitScreencastStartParams(t, fake.startParams)
 
 	// Switch to PNG first.
 	formatCh <- chrome.ScreencastFormatPNG
-	if got, _ := waitStartParams(t, fake.startParams)["format"].(string); got != "png" {
+	if got, _ := waitScreencastStartParams(t, fake.startParams)["format"].(string); got != "png" {
 		t.Fatalf("switched format = %q, want png", got)
 	}
 
@@ -193,7 +193,7 @@ func TestScreencastFormatResetsOnViewportResizeAndTabSwitchWithoutStaleFrames(t 
 	if err := client.SetViewport(ctx, protocol.Viewport{Width: 16, Height: 16, DeviceScaleFactor: 1}); err != nil {
 		t.Fatalf("SetViewport() error = %v", err)
 	}
-	if got, _ := waitStartParams(t, fake.startParams)["format"].(string); got != "jpeg" {
+	if got, _ := waitScreencastStartParams(t, fake.startParams)["format"].(string); got != "jpeg" {
 		t.Fatalf("post-resize format = %q, want jpeg", got)
 	}
 	select {
@@ -207,14 +207,14 @@ func TestScreencastFormatResetsOnViewportResizeAndTabSwitchWithoutStaleFrames(t 
 
 	// Switch back to PNG, then switch tab -> resets to JPEG and drops stale session-1 frames.
 	formatCh <- chrome.ScreencastFormatPNG
-	if got, _ := waitStartParams(t, fake.startParams)["format"].(string); got != "png" {
+	if got, _ := waitScreencastStartParams(t, fake.startParams)["format"].(string); got != "png" {
 		t.Fatalf("re-switched format = %q, want png", got)
 	}
 
 	if err := client.SelectPage(ctx, "page-2"); err != nil {
 		t.Fatalf("SelectPage(page-2) error = %v", err)
 	}
-	if got, _ := waitStartParams(t, fake.startParams)["format"].(string); got != "jpeg" {
+	if got, _ := waitScreencastStartParams(t, fake.startParams)["format"].(string); got != "jpeg" {
 		t.Fatalf("post-tab-switch format = %q, want jpeg", got)
 	}
 	select {

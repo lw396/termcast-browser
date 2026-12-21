@@ -169,6 +169,7 @@ type Client struct {
 	stateWatchers    watcherHub[protocol.WorkspaceState]
 	focusWatchers    watcherHub[string]
 	viewportWatchers watcherHub[struct{}]
+	capturePacing    capturePacingState
 
 	interactionBoostUntil atomic.Int64
 

@@ -52,7 +52,7 @@ func TestLoadMissingFileReturnsDefaultsWithoutCreatingFile(t *testing.T) {
 		Version:      1,
 		DPR:          "auto",
 		Codec:        "auto",
-		Quality:      "balanced",
+		Quality:      "auto",
 		QUIC:         true,
 		GraphicsMode: "auto",
 	}
@@ -142,7 +142,7 @@ func TestLoadPartialJSONDefaultsOmittedQUICToTrue(t *testing.T) {
 		Version:      1,
 		DPR:          "1.5",
 		Codec:        "auto",
-		Quality:      "balanced",
+		Quality:      "auto",
 		QUIC:         true,
 		GraphicsMode: "auto",
 	}
@@ -264,15 +264,17 @@ func TestMergeCLIAndEffectiveConversions(t *testing.T) {
 	}
 
 	overridden, err := base.MergeCLI(config.CLIOverrides{
-		DPRSet:   true,
-		DPR:      "1.5",
-		CodecSet: true,
-		Codec:    "auto",
+		DPRSet:     true,
+		DPR:        "1.5",
+		CodecSet:   true,
+		Codec:      "auto",
+		QualitySet: true,
+		Quality:    "auto",
 	})
 	if err != nil {
 		t.Fatalf("MergeCLI(set) error = %v", err)
 	}
-	if overridden.DPR != "1.5" || overridden.Codec != "auto" || overridden.QUIC != false || overridden.GraphicsMode != "file" {
+	if overridden.DPR != "1.5" || overridden.Codec != "auto" || overridden.Quality != config.QualityAuto || overridden.QUIC != false || overridden.GraphicsMode != "file" {
 		t.Fatalf("MergeCLI(set) = %+v, unexpected result", overridden)
 	}
 
@@ -298,5 +300,29 @@ func TestMergeCLIAndEffectiveConversions(t *testing.T) {
 	}
 	if _, err := base.MergeCLI(config.CLIOverrides{CodecSet: true, Codec: "invalid"}); err == nil || !strings.Contains(err.Error(), "unsupported codec") {
 		t.Fatalf("MergeCLI(invalid codec) error = %v, want unsupported codec", err)
+	}
+	if _, err := base.MergeCLI(config.CLIOverrides{QualitySet: true, Quality: "ultra"}); err == nil || !strings.Contains(err.Error(), "unsupported quality") {
+		t.Fatalf("MergeCLI(invalid quality) error = %v, want unsupported quality", err)
+	}
+}
+
+func TestConfigPreservesLegacyBalancedAndSupportsAutoRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{"version":1,"dpr":"auto","codec":"auto","quality":"balanced","quic":true,"graphics_mode":"auto"}`), 0o600); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+	legacy, warnings := config.Load(path)
+	if len(warnings) != 0 || legacy.Quality != config.QualityBalanced {
+		t.Fatalf("Load(legacy balanced) = (%+v, %v), want balanced with no warnings", legacy, warnings)
+	}
+
+	autoCfg := config.Defaults()
+	autoCfg.Quality = config.QualityAuto
+	if err := config.Save(path, autoCfg); err != nil {
+		t.Fatalf("Save(auto) error = %v", err)
+	}
+	got, warnings := config.Load(path)
+	if len(warnings) != 0 || got.Quality != config.QualityAuto {
+		t.Fatalf("Load(auto) = (%+v, %v), want auto with no warnings", got, warnings)
 	}
 }

@@ -95,6 +95,15 @@ func (m *pipelineMetrics) record(s frameMetricSample) {
 	}
 }
 
+func (m *pipelineMetrics) encodeMs() float64 {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.encodeEWMA.roundedMs()
+}
+
 func (m *pipelineMetrics) snapshot() *protocol.PipelineMetrics {
 	if m == nil {
 		return nil

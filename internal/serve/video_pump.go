@@ -22,6 +22,7 @@ type framePump struct {
 	captureResets     <-chan struct{}
 	bitrateCtrl       *media.BitrateController
 	adaptive          *sessionAdaptive
+	slowLoop          *slowLoopController
 	metrics           *pipelineMetrics
 	statusInterval    time.Duration
 	tileDiff          bool
@@ -282,7 +283,14 @@ func (s *videoPumpState) recordFrameOutcome(frame chrome.CapturedFrame, outcome 
 }
 
 func (s *videoPumpState) syncViewportBitrate(captured chrome.CapturedFrame) {
-	if s.bitrateSetter == nil || (captured.Width == s.lastEncodedW && captured.Height == s.lastEncodedH) {
+	if captured.Width == s.lastEncodedW && captured.Height == s.lastEncodedH {
+		return
+	}
+	if s.pump.slowLoop != nil {
+		s.pump.slowLoop.updateViewport(captured.Width, captured.Height)
+		return
+	}
+	if s.bitrateSetter == nil {
 		return
 	}
 	if target, changed := s.pump.bitrateCtrl.UpdateViewport(captured.Width, captured.Height); changed {
@@ -408,7 +416,7 @@ func (s *videoPumpState) observeSendStats(frame chrome.CapturedFrame, outcome fr
 		obs.DroppedFrames = droppedDelta
 		s.prevDropped = stats.DroppedFrames
 	}
-	if s.bitrateSetter != nil {
+	if s.pump.slowLoop == nil && s.bitrateSetter != nil {
 		if target, changed := s.pump.bitrateCtrl.Observe(obs); changed {
 			s.bitrateSetter.SetBitrate(target)
 		}
@@ -439,20 +447,6 @@ func sendDirectPNGFrame(ctx context.Context, sess transport.Session, captured ch
 		lossless: true,
 		sent:     true,
 	}, err
-}
-
-func sendTilePacket(ctx context.Context, sess transport.Session, decision tilePumpDecision) (frameSendOutcome, error) {
-	sendDur, err := sendEncodedPacket(ctx, sess, decision.packet)
-	if err != nil {
-		return frameSendOutcome{}, err
-	}
-	return frameSendOutcome{
-		codec:     string(decision.packet.Codec),
-		encodeDur: decision.encodeDur,
-		hasEncode: true,
-		sendDur:   sendDur,
-		sent:      true,
-	}, nil
 }
 
 func sendEncodedPacket(ctx context.Context, sess transport.Session, pkt *media.EncodedPacket) (time.Duration, error) {

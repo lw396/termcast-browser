@@ -1,10 +1,12 @@
 package serve
 
 import (
+	"context"
 	"time"
 
 	"github.com/lw396/termcast-browser/internal/chrome"
 	"github.com/lw396/termcast-browser/internal/media"
+	"github.com/lw396/termcast-browser/internal/transport"
 )
 
 const (
@@ -132,4 +134,18 @@ func (p *tilePump) tryEncodeFrame(captured chrome.CapturedFrame) tilePumpDecisio
 	default:
 		return tilePumpDecision{needVideoKey: true}
 	}
+}
+
+func sendTilePacket(ctx context.Context, sess transport.Session, decision tilePumpDecision) (frameSendOutcome, error) {
+	sendDur, err := sendEncodedPacket(ctx, sess, decision.packet)
+	if err != nil {
+		return frameSendOutcome{}, err
+	}
+	return frameSendOutcome{
+		codec:     string(decision.packet.Codec),
+		encodeDur: decision.encodeDur,
+		hasEncode: true,
+		sendDur:   sendDur,
+		sent:      true,
+	}, nil
 }

@@ -84,6 +84,16 @@ func (p *ackPacer) enqueue(ack screencastAck) {
 	}
 }
 
+func (p *ackPacer) wake() {
+	if p == nil {
+		return
+	}
+	select {
+	case p.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
 func (p *ackPacer) reset() {
 	p.mu.Lock()
 	p.lastAckAt = time.Time{}
@@ -182,14 +192,7 @@ func (c *Client) inInteractionBoost(now time.Time) bool {
 }
 
 func (r *captureRunner) effectiveFrameInterval(now time.Time) time.Duration {
-	base := r.opts.MinFrameInterval
-	if base <= 0 {
-		return base
-	}
-	if r.client.inInteractionBoost(now) {
-		return min(base, defaultInteractiveFrameInterval)
-	}
-	return base
+	return r.client.resolveFrameInterval(r.opts.MinFrameInterval, now)
 }
 
 func (r *captureRunner) sendScreencastAck(ack screencastAck) {

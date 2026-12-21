@@ -39,6 +39,10 @@ func localAttachFlags() []cli.Flag {
 			Usage: "Preferred video codec (default: raw locally, h264 over SSH; options: raw, h264, vp8)",
 		},
 		&cli.StringFlag{
+			Name:  "quality",
+			Usage: "Video quality preset for remote streams (auto, low, balanced, high)",
+		},
+		&cli.StringFlag{
 			Name:  "dpr",
 			Usage: "Device pixel ratio for HiDPI rendering (auto or a positive number like 2)",
 			Value: "auto",
@@ -160,10 +164,12 @@ func resolveAttachPrefs(c *cli.Context) (resolvedAttachPrefs, error) {
 	}
 
 	merged, err := loaded.MergeCLI(config.CLIOverrides{
-		DPRSet:   c.IsSet("dpr"),
-		DPR:      c.String("dpr"),
-		CodecSet: c.IsSet("codec"),
-		Codec:    c.String("codec"),
+		DPRSet:     c.IsSet("dpr"),
+		DPR:        c.String("dpr"),
+		CodecSet:   c.IsSet("codec"),
+		Codec:      c.String("codec"),
+		QualitySet: c.IsSet("quality"),
+		Quality:    c.String("quality"),
 	})
 	if err != nil {
 		return resolvedAttachPrefs{}, fmt.Errorf("attach: %w", err)
