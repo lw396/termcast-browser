@@ -18,6 +18,7 @@ type sessionStatusSpec struct {
 	codec            media.Codec
 	enc              media.Encoder
 	bitrateCtrl      *media.BitrateController
+	adaptive         *sessionAdaptive
 	quality          media.QualityPreset
 	onQualityChanged func(media.QualityPreset)
 	cdpProxyAddr     string
@@ -32,6 +33,7 @@ type sessionStatusTracker struct {
 	codec            media.Codec
 	enc              media.Encoder
 	bitrateCtrl      *media.BitrateController
+	adaptive         *sessionAdaptive
 	bitrateSetter    media.BitrateSetter
 	qualitySetter    media.QualitySetter
 	onQualityChanged func(media.QualityPreset)
@@ -66,6 +68,7 @@ func newSessionStatusTracker(spec sessionStatusSpec) *sessionStatusTracker {
 		codec:            spec.codec,
 		enc:              spec.enc,
 		bitrateCtrl:      spec.bitrateCtrl,
+		adaptive:         spec.adaptive,
 		bitrateSetter:    setter,
 		qualitySetter:    qSetter,
 		onQualityChanged: spec.onQualityChanged,
@@ -96,7 +99,7 @@ func (t *sessionStatusTracker) snapshot() protocol.SessionStatus {
 		bitrateKbps = t.bitrateCtrl.TargetKbps()
 	}
 
-	return protocol.SessionStatus{
+	status := protocol.SessionStatus{
 		Codec:        string(t.codec),
 		Encoder:      encoder,
 		Chroma:       chroma,
@@ -106,6 +109,8 @@ func (t *sessionStatusTracker) snapshot() protocol.SessionStatus {
 		ProfileDir:   t.profileDir,
 		Pipeline:     t.metrics.snapshot(),
 	}
+	t.adaptive.applyDiagnostics(&status)
+	return status
 }
 
 func sessionStatusCoreEqual(a, b protocol.SessionStatus) bool {

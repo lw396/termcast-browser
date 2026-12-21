@@ -23,6 +23,7 @@ const (
 	MessageTypeSessionPreempted MessageType = "session_preempted"
 	MessageTypeSessionStatus    MessageType = "session_status"
 	MessageTypeStreamSettings   MessageType = "stream_settings"
+	MessageTypeNetworkFeedback  MessageType = "network_feedback"
 )
 
 type Modifiers uint8
@@ -143,6 +144,8 @@ type SessionStatus struct {
 	Chroma       string           `json:"chroma,omitempty"`
 	BitrateKbps  int              `json:"bitrate_kbps,omitzero"`
 	Quality      string           `json:"quality,omitempty"`
+	LinkState    string           `json:"link_state,omitempty"`
+	AdaptiveTier string           `json:"adaptive_tier,omitempty"`
 	CDPProxyAddr string           `json:"cdp_proxy_addr,omitempty"`
 	ProfileDir   string           `json:"profile_dir,omitempty"`
 	Pipeline     *PipelineMetrics `json:"pipeline,omitzero"`
@@ -150,6 +153,18 @@ type SessionStatus struct {
 
 type StreamSettings struct {
 	Quality string `json:"quality,omitempty"`
+}
+
+type NetworkFeedback struct {
+	EchoTimestampNs int64   `json:"echo_timestamp_ns,omitzero"`
+	HoldTimeMs      float64 `json:"hold_time_ms,omitzero"`
+	BytesReceived   uint64  `json:"bytes_received,omitzero"`
+	FramesReceived  uint32  `json:"frames_received,omitzero"`
+	WindowMs        float64 `json:"window_ms,omitzero"`
+	RecvDeltaMs     float64 `json:"recv_delta_ms,omitzero"`
+	SendDeltaMs     float64 `json:"send_delta_ms,omitzero"`
+	RenderBacklog   int     `json:"render_backlog,omitzero"`
+	FramesDropped   uint32  `json:"frames_dropped,omitzero"`
 }
 
 type WorkspaceKind string
@@ -252,6 +267,7 @@ type ControlMessage struct {
 	RequestKeyFrame *KeyFrameRequest `json:"request_keyframe,omitzero"`
 	SessionStatus   *SessionStatus   `json:"session_status,omitzero"`
 	StreamSettings  *StreamSettings  `json:"stream_settings,omitzero"`
+	NetworkFeedback *NetworkFeedback `json:"network_feedback,omitzero"`
 }
 
 func (m ControlMessage) Marshal() ([]byte, error) {

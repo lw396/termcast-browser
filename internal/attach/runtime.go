@@ -36,6 +36,7 @@ type viewerRuntime struct {
 	out             io.Writer
 	settings        settingsState
 	metrics         *viewerPipelineMetrics
+	networkFeedback *networkFeedbackTracker
 	quicUpgrade     func(context.Context)
 	sessCancel      context.CancelFunc
 	reconnect       reconnectFunc
@@ -137,6 +138,9 @@ func (v *viewerRuntime) runSession(ctx context.Context) (sessionEndKind, error) 
 	}
 	if notifier, ok := v.sess.(transport.VideoDropNotifier); ok {
 		wg.Go(func() { v.watchVideoDrops(loopCtx, notifier.VideoDrops()) })
+	}
+	if v.networkFeedback.isEnabled() {
+		wg.Go(func() { v.networkFeedback.runLoop(loopCtx, v.sess, defaultNetworkFeedbackInterval) })
 	}
 	wg.Go(func() { v.watchModalDiagnostics(loopCtx) })
 
@@ -363,6 +367,7 @@ func (v *viewerRuntime) watchVideoDrops(ctx context.Context, drops <-chan struct
 			if !ok {
 				return
 			}
+			v.networkFeedback.recordDrop()
 			v.maybeSendPLI(ctx, "stream_drop")
 		}
 	}
@@ -405,6 +410,7 @@ func (v *viewerRuntime) renderVideoStream(ctx context.Context) error {
 		if err != nil {
 			return errTransportClosed
 		}
+		v.networkFeedback.recordPacket(pkt, v.pendingVideoFrames())
 		res, err := v.decodeVideoPacket(ctx, pkt)
 		if err != nil {
 			if !res.recoverable {
@@ -420,6 +426,7 @@ func (v *viewerRuntime) renderVideoStream(ctx context.Context) error {
 			continue
 		}
 		if v.shouldSkipStaleRender(lastRenderedAt) {
+			v.networkFeedback.recordRenderBacklog(max(1, v.pendingVideoFrames()))
 			skippedFrame = res.frame
 			v.storeLatestFrame(res.frame)
 			continue

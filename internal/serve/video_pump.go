@@ -10,18 +10,20 @@ import (
 )
 
 type framePump struct {
-	sess             transport.Session
-	frames           <-chan chrome.CapturedFrame
-	enc              media.Encoder
-	keyFrameRequests <-chan struct{}
-	forceKeyRequests <-chan struct{}
-	pliRequests      <-chan struct{}
-	anchorRequests   chan<- struct{}
-	bitrateCtrl      *media.BitrateController
-	metrics          *pipelineMetrics
-	statusInterval   time.Duration
-	tileDiff         bool
-	onStatusCheck    func(context.Context) error
+	sess              transport.Session
+	frames            <-chan chrome.CapturedFrame
+	enc               media.Encoder
+	keyFrameRequests  <-chan struct{}
+	transportUpgrades <-chan struct{}
+	forceKeyRequests  <-chan struct{}
+	pliRequests       <-chan struct{}
+	anchorRequests    chan<- struct{}
+	bitrateCtrl       *media.BitrateController
+	adaptive          *sessionAdaptive
+	metrics           *pipelineMetrics
+	statusInterval    time.Duration
+	tileDiff          bool
+	onStatusCheck     func(context.Context) error
 }
 
 type sessionEncoderSpec struct {
@@ -137,7 +139,10 @@ func pumpCapturedFrames(ctx context.Context, p framePump) error {
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-p.transportUpgrades:
+			st.pump.adaptive.onTransportUpgrade()
 		case <-p.keyFrameRequests:
+			st.drainTransportUpgrade()
 			if err := st.recoverKeyFrame(ctx, true); err != nil {
 				return err
 			}
@@ -209,7 +214,7 @@ func (s *videoPumpState) sendCapturedFrame(ctx context.Context, captured chrome.
 	if len(captured.PNG) > 0 {
 		frameCopy := captured
 		s.lastFrame = &frameCopy
-		outcome, err := sendDirectPNGFrame(ctx, s.pump.sess, captured)
+		outcome, err := sendDirectPNGFrame(ctx, s.pump.sess, captured, s.pump.adaptive.stampTimestamp(captured.Timestamp))
 		if err != nil {
 			return frameSendOutcome{}, err
 		}
@@ -227,6 +232,7 @@ func (s *videoPumpState) sendCapturedFrame(ctx context.Context, captured chrome.
 		}
 		frameCopy := captured
 		s.lastFrame = &frameCopy
+		decision.packet.Timestamp = s.pump.adaptive.stampTimestamp(decision.packet.Timestamp)
 		return sendTilePacket(ctx, s.pump.sess, decision)
 	}
 
@@ -311,7 +317,7 @@ func (s *videoPumpState) armKeyFrame(mandatory bool) {
 
 func (s *videoPumpState) recoverLosslessFrame(ctx context.Context, mandatory bool) error {
 	s.armKeyFrame(mandatory)
-	outcome, err := sendDirectPNGFrame(ctx, s.pump.sess, *s.lastFrame)
+	outcome, err := sendDirectPNGFrame(ctx, s.pump.sess, *s.lastFrame, s.pump.adaptive.stampTimestamp(s.lastFrame.Timestamp))
 	if err != nil {
 		return err
 	}
@@ -394,15 +400,24 @@ func (s *videoPumpState) observeSendStats(frame chrome.CapturedFrame, outcome fr
 			s.bitrateSetter.SetBitrate(target)
 		}
 	}
+	s.pump.adaptive.observeSend(obs)
 	return stats, droppedDelta
 }
 
-func sendDirectPNGFrame(ctx context.Context, sess transport.Session, captured chrome.CapturedFrame) (frameSendOutcome, error) {
+func (s *videoPumpState) drainTransportUpgrade() {
+	select {
+	case <-s.pump.transportUpgrades:
+		s.pump.adaptive.onTransportUpgrade()
+	default:
+	}
+}
+
+func sendDirectPNGFrame(ctx context.Context, sess transport.Session, captured chrome.CapturedFrame, ts time.Duration) (frameSendOutcome, error) {
 	sendStart := time.Now()
 	err := sess.SendVideo(ctx, transport.VideoPacket{
 		Codec:     string(media.CodecPNG),
 		Data:      captured.PNG,
-		Timestamp: captured.Timestamp,
+		Timestamp: ts,
 		KeyFrame:  true,
 	})
 	return frameSendOutcome{
@@ -457,6 +472,7 @@ func (s *videoPumpState) encodeAndSendFrame(ctx context.Context, captured chrome
 		return frameSendOutcome{}, err
 	}
 	restarted := s.restartCounter != nil && s.restartCounter.RestartCount() > restartsBefore
+	pkt.Timestamp = s.pump.adaptive.stampTimestamp(pkt.Timestamp)
 
 	sendDur, err := sendEncodedPacket(ctx, s.pump.sess, pkt)
 	if err == nil {

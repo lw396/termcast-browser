@@ -24,41 +24,18 @@ const (
 var errBrowserDisconnected = errors.New("serve: browser disconnected")
 
 type sessionStream struct {
-	sess             transport.Session
-	client           *chrome.Client
-	enc              media.Encoder
-	bitrateCtrl      *media.BitrateController
-	metrics          *pipelineMetrics
-	status           *sessionStatusTracker
-	captureFormat    chrome.ScreencastFormat
-	idleLossless     bool
-	tileDiff         bool
-	keyFrameRequests <-chan struct{}
-}
-
-type sessionState struct {
-	mu      sync.Mutex
-	quality media.QualityPreset
-}
-
-func newSessionState(hello protocol.ClientHello) *sessionState {
-	quality, err := media.ParseQualityPreset(hello.Quality)
-	if err != nil {
-		quality = media.QualityBalanced
-	}
-	return &sessionState{quality: quality}
-}
-
-func (s *sessionState) currentQuality() media.QualityPreset {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.quality
-}
-
-func (s *sessionState) setQuality(preset media.QualityPreset) {
-	s.mu.Lock()
-	s.quality = preset
-	s.mu.Unlock()
+	sess              transport.Session
+	client            *chrome.Client
+	enc               media.Encoder
+	bitrateCtrl       *media.BitrateController
+	adaptive          *sessionAdaptive
+	metrics           *pipelineMetrics
+	status            *sessionStatusTracker
+	captureFormat     chrome.ScreencastFormat
+	idleLossless      bool
+	tileDiff          bool
+	keyFrameRequests  <-chan struct{}
+	transportUpgrades <-chan struct{}
 }
 
 type sessionAttachSpec struct {
@@ -127,12 +104,17 @@ func (d *Daemon) prepareSessionStream(ctx context.Context, vs *ViewingSession, c
 	}
 
 	bitrateCtrl := newSessionBitrateController(enc, bitrateInit{width: width, height: height, quality: activeQuality})
+	adaptive := newSessionAdaptive(adaptiveSpec{
+		codec:           codec,
+		feedbackEnabled: vs.ServerHello.NetworkFeedback,
+	})
 	metrics := newPipelineMetrics()
 	status := newSessionStatusTracker(sessionStatusSpec{
 		sess:             vs.Session,
 		codec:            codec,
 		enc:              enc,
 		bitrateCtrl:      bitrateCtrl,
+		adaptive:         adaptive,
 		quality:          activeQuality,
 		onQualityChanged: state.setQuality,
 		cdpProxyAddr:     d.CDPProxyAddr(),
@@ -144,16 +126,18 @@ func (d *Daemon) prepareSessionStream(ctx context.Context, vs *ViewingSession, c
 		return sessionStream{}, err
 	}
 	return sessionStream{
-		sess:             vs.Session,
-		client:           client,
-		enc:              enc,
-		bitrateCtrl:      bitrateCtrl,
-		metrics:          metrics,
-		status:           status,
-		captureFormat:    captureFormatForCodec(codec),
-		idleLossless:     vs.ServerHello.IdleLossless,
-		tileDiff:         vs.ServerHello.TileDiff,
-		keyFrameRequests: vs.KeyFrameRequests,
+		sess:              vs.Session,
+		client:            client,
+		enc:               enc,
+		bitrateCtrl:       bitrateCtrl,
+		adaptive:          adaptive,
+		metrics:           metrics,
+		status:            status,
+		captureFormat:     captureFormatForCodec(codec),
+		idleLossless:      vs.ServerHello.IdleLossless,
+		tileDiff:          vs.ServerHello.TileDiff,
+		keyFrameRequests:  vs.KeyFrameRequests,
+		transportUpgrades: vs.TransportUpgrades,
 	}, nil
 }
 
@@ -257,18 +241,20 @@ func (d *Daemon) streamSession(ctx context.Context, stream sessionStream) error 
 	wg.Go(func() {
 		defer cancel()
 		videoErrCh <- pumpCapturedFrames(streamCtx, framePump{
-			sess:             stream.sess,
-			frames:           src.frames,
-			enc:              stream.enc,
-			keyFrameRequests: stream.keyFrameRequests,
-			forceKeyRequests: forceKeyCh,
-			pliRequests:      pliCh,
-			anchorRequests:   anchorReqCh,
-			bitrateCtrl:      stream.bitrateCtrl,
-			metrics:          stream.metrics,
-			statusInterval:   defaultMetricsEmitInterval,
-			tileDiff:         stream.tileDiff,
-			onStatusCheck:    onStatusCheck,
+			sess:              stream.sess,
+			frames:            src.frames,
+			enc:               stream.enc,
+			keyFrameRequests:  stream.keyFrameRequests,
+			transportUpgrades: stream.transportUpgrades,
+			forceKeyRequests:  forceKeyCh,
+			pliRequests:       pliCh,
+			anchorRequests:    anchorReqCh,
+			bitrateCtrl:       stream.bitrateCtrl,
+			adaptive:          stream.adaptive,
+			metrics:           stream.metrics,
+			statusInterval:    defaultMetricsEmitInterval,
+			tileDiff:          stream.tileDiff,
+			onStatusCheck:     onStatusCheck,
 		})
 	})
 
@@ -277,6 +263,7 @@ func (d *Daemon) streamSession(ctx context.Context, stream sessionStream) error 
 		pliCh:      pliCh,
 		forceKeyCh: forceKeyCh,
 		status:     stream.status,
+		adaptive:   stream.adaptive,
 	})
 	cancel()
 	wg.Wait()
@@ -303,6 +290,7 @@ type controlHandler struct {
 	pliCh      chan<- struct{}
 	forceKeyCh chan<- struct{}
 	status     *sessionStatusTracker
+	adaptive   *sessionAdaptive
 }
 
 func signalNonBlocking(ch chan<- struct{}) {
@@ -358,6 +346,15 @@ func (h controlHandler) handle(ctx context.Context, msg protocol.ControlMessage)
 			signalNonBlocking(h.forceKeyCh)
 		}
 		return err
+	case protocol.MessageTypeNetworkFeedback:
+		if msg.NetworkFeedback == nil || h.adaptive == nil {
+			return nil
+		}
+		h.adaptive.observeFeedback(*msg.NetworkFeedback)
+		if h.status != nil {
+			return h.status.emitIfChanged(ctx)
+		}
+		return nil
 	default:
 		return nil
 	}

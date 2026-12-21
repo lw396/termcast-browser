@@ -23,18 +23,20 @@ type ClientHello struct {
 	Codecs        []string `json:"codecs,omitempty"`
 	QUIC          bool     `json:"quic,omitzero"`
 	SSHConnection string   `json:"ssh_connection,omitempty"`
-	Quality       string   `json:"quality,omitempty"`
-	IdleLossless  bool     `json:"idle_lossless,omitzero"`
-	TileDiff      bool     `json:"tile_diff,omitzero"`
+	Quality         string   `json:"quality,omitempty"`
+	IdleLossless    bool     `json:"idle_lossless,omitzero"`
+	TileDiff        bool     `json:"tile_diff,omitzero"`
+	NetworkFeedback bool     `json:"network_feedback,omitzero"`
 }
 
 type ServerHello struct {
-	Version      int            `json:"version"`
-	Codec        string         `json:"codec,omitempty"`
-	Error        string         `json:"error,omitempty"`
-	QUIC         *QUICBootstrap `json:"quic,omitzero"`
-	IdleLossless bool           `json:"idle_lossless,omitzero"`
-	TileDiff     bool           `json:"tile_diff,omitzero"`
+	Version         int            `json:"version"`
+	Codec           string         `json:"codec,omitempty"`
+	Error           string         `json:"error,omitempty"`
+	QUIC            *QUICBootstrap `json:"quic,omitzero"`
+	IdleLossless    bool           `json:"idle_lossless,omitzero"`
+	TileDiff        bool           `json:"tile_diff,omitzero"`
+	NetworkFeedback bool           `json:"network_feedback,omitzero"`
 }
 
 func (h ClientHello) Marshal() ([]byte, error) {

@@ -328,3 +328,63 @@ func TestSessionStatusAndStreamSettingsRoundTripAndCompatibility(t *testing.T) {
 		t.Fatalf("legacy.Type = %q, want %q", legacy.Type, MessageTypeSessionStatus)
 	}
 }
+
+func TestNetworkFeedbackControlMessageRoundTripAndOmitZero(t *testing.T) {
+	orig := ControlMessage{
+		Type: MessageTypeNetworkFeedback,
+		NetworkFeedback: &NetworkFeedback{
+			EchoTimestampNs: 123456789,
+			HoldTimeMs:      1.25,
+			BytesReceived:   64000,
+			FramesReceived:  5,
+			WindowMs:        150.5,
+			RecvDeltaMs:     148.0,
+			SendDeltaMs:     140.0,
+			RenderBacklog:   2,
+			FramesDropped:   1,
+		},
+	}
+	raw, err := orig.Marshal()
+	if err != nil {
+		t.Fatalf("Marshal(network_feedback) error = %v", err)
+	}
+	wire := string(raw)
+	for _, want := range []string{
+		`"type":"network_feedback"`,
+		`"echo_timestamp_ns":123456789`,
+		`"hold_time_ms":1.25`,
+		`"bytes_received":64000`,
+		`"frames_received":5`,
+		`"window_ms":150.5`,
+		`"recv_delta_ms":148`,
+		`"send_delta_ms":140`,
+		`"render_backlog":2`,
+		`"frames_dropped":1`,
+	} {
+		if !strings.Contains(wire, want) {
+			t.Fatalf("network_feedback wire JSON %s missing %s", wire, want)
+		}
+	}
+	got, err := UnmarshalControlMessage(raw)
+	if err != nil {
+		t.Fatalf("UnmarshalControlMessage(network_feedback) error = %v", err)
+	}
+	if got.Type != MessageTypeNetworkFeedback || got.NetworkFeedback == nil || *got.NetworkFeedback != *orig.NetworkFeedback {
+		t.Fatalf("round-trip network_feedback = %+v, want %+v", got.NetworkFeedback, orig.NetworkFeedback)
+	}
+
+	minimal := ControlMessage{
+		Type:            MessageTypeNetworkFeedback,
+		NetworkFeedback: &NetworkFeedback{EchoTimestampNs: 999},
+	}
+	minRaw, err := minimal.Marshal()
+	if err != nil {
+		t.Fatalf("Marshal(minimal network_feedback) error = %v", err)
+	}
+	minWire := string(minRaw)
+	for _, omit := range []string{`"hold_time_ms"`, `"bytes_received"`, `"frames_received"`, `"render_backlog"`, `"frames_dropped"`} {
+		if strings.Contains(minWire, omit) {
+			t.Fatalf("expected zero field %s omitted from %s", omit, minWire)
+		}
+	}
+}

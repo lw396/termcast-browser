@@ -28,6 +28,8 @@ type SettingsStatus struct {
 	Encoder        string
 	Chroma         string
 	BitrateKbps    int
+	LinkState      string
+	AdaptiveTier   string
 	CanvasWidth    int
 	CanvasHeight   int
 	ViewportWidth  int
@@ -339,7 +341,11 @@ func formatCodecEncoder(s SettingsStatus) string {
 
 func formatBitrate(s SettingsStatus) string {
 	if s.BitrateKbps > 0 {
-		return fmt.Sprintf("%d kbps", s.BitrateKbps)
+		base := fmt.Sprintf("%d kbps", s.BitrateKbps)
+		if s.AdaptiveTier != "" {
+			return base + " (" + s.AdaptiveTier + ")"
+		}
+		return base
 	}
 	if s.Codec == "raw" {
 		return "uncompressed"
