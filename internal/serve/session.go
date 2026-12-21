@@ -290,34 +290,18 @@ func watchBrowserDrop(ctx context.Context, done <-chan struct{}, dropped *atomic
 }
 
 type controlHandler struct {
-	client     *chrome.Client
-	pliCh      chan<- struct{}
-	forceKeyCh chan<- struct{}
-	status     *sessionStatusTracker
-	adaptive   *sessionAdaptive
+	client       *chrome.Client
+	pliCh        chan<- struct{}
+	forceKeyCh   chan<- struct{}
+	status       *sessionStatusTracker
+	adaptive     *sessionAdaptive
+	dispatchFunc func(context.Context, protocol.ControlMessage) error
 }
 
 func signalNonBlocking(ch chan<- struct{}) {
 	select {
 	case ch <- struct{}{}:
 	default:
-	}
-}
-
-func (d *Daemon) pumpControlMessages(ctx context.Context, sess transport.Session, handler controlHandler) error {
-	for {
-		msg, err := sess.RecvControl(ctx)
-		if err != nil {
-			return err
-		}
-		if err := handler.handle(ctx, msg); err != nil {
-			if errors.Is(err, chrome.ErrClientClosed) {
-				return fmt.Errorf("%w: %w", errBrowserDisconnected, err)
-			}
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-		}
 	}
 }
 

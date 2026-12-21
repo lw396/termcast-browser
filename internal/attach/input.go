@@ -80,8 +80,8 @@ func (v *viewerRuntime) handleInputBytes(ctx context.Context, data []byte, moves
 }
 
 func (v *viewerRuntime) dispatchInputEvent(ctx context.Context, ev term.InputEvent, moves *mouseMoveCoalescer) error {
-	if ev.Kind == term.InputEventControl && !v.isSettingsOpen() && ev.Control != nil && isCanvasMouseMove(*ev.Control) {
-		msg, sendNow := moves.submitMove(*ev.Control)
+	if ev.Kind == term.InputEventControl && !v.isSettingsOpen() && ev.Control != nil && isCoalescableCanvasMouse(*ev.Control) {
+		msg, sendNow := moves.submitMouse(*ev.Control)
 		if !sendNow {
 			return nil
 		}

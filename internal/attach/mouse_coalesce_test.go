@@ -67,6 +67,49 @@ func TestMouseMoveCoalescerImmediateFirstAndCoalescesBurst(t *testing.T) {
 	}
 }
 
+func makeWheelMsg(x, y, dy float64) protocol.ControlMessage {
+	return protocol.ControlMessage{
+		Type: protocol.MessageTypeMouse,
+		Mouse: &protocol.MouseEvent{
+			Action: protocol.MouseWheel,
+			X:      x,
+			Y:      y,
+			DeltaY: dy,
+		},
+	}
+}
+
+func TestMouseCoalescerSumsWheelDeltasAndFlushesAcrossActionSwitch(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	c := newMouseMoveCoalescer(16*time.Millisecond, func() time.Time { return now })
+	defer c.close()
+
+	got, ok := c.submitMouse(makeWheelMsg(100, 200, 40))
+	if !ok || got.Mouse.DeltaY != 40 {
+		t.Fatalf("first wheel = (%+v, %v), want DeltaY=40", got, ok)
+	}
+
+	now = now.Add(4 * time.Millisecond)
+	if _, ok := c.submitMouse(makeWheelMsg(102, 204, 50)); ok {
+		t.Fatal("second wheel inside 16ms sent immediately, want coalesced")
+	}
+	now = now.Add(4 * time.Millisecond)
+	if _, ok := c.submitMouse(makeWheelMsg(105, 208, 60)); ok {
+		t.Fatal("third wheel inside 16ms sent immediately, want coalesced")
+	}
+
+	// Switching to MouseMove flushes the summed wheel (DeltaY=110) before queuing the move.
+	now = now.Add(4 * time.Millisecond)
+	flushed, ok := c.submitMouse(makeMoveMsg(300, 400))
+	if !ok || flushed.Mouse.Action != protocol.MouseWheel || flushed.Mouse.DeltaY != 110 || flushed.Mouse.X != 105 {
+		t.Fatalf("action switch flush = (%+v, %v), want wheel DeltaY=110 X=105", flushed, ok)
+	}
+	moveMsg, ok := c.flush()
+	if !ok || moveMsg.Mouse.Action != protocol.MouseMove || moveMsg.Mouse.X != 300 {
+		t.Fatalf("pending move flush = (%+v, %v), want move X=300", moveMsg, ok)
+	}
+}
+
 type stubPendingSession struct {
 	pending int
 }
