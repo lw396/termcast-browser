@@ -242,8 +242,34 @@ func buildCodecSpecificArgs(spec videoArgsSpec, bitrate string) []string {
 			"-g", gop,
 		}
 	default:
-		// Use full-chroma 4:4:4 for software H.264 so colored webpage text and thin UI borders stay crisp.
-		return slices.Concat([]string{"-c:v", swEncoderH264, "-preset", "ultrafast", "-tune", "zerolatency", "-pix_fmt", "yuv444p"}, h264RateArgs)
+		// Software H.264 uses superfast (deblocking + CABAC), full-chroma 4:4:4, VBV-constrained CRF
+		// with a 2x burst buffer, and a 4s GOP (PLI handles loss recovery) to keep text crisp and
+		// avoid 16x16 macroblocks during rapid scrolling.
+		swGOP := strconv.Itoa(max(spec.fps*4, 30))
+		bufsize := fmt.Sprintf("%dk", max(spec.bitrateKbps*2, defaultBitrateKbps))
+		crf := strconv.Itoa(softwareH264CRF(spec.bitrateKbps))
+		return []string{
+			"-c:v", swEncoderH264,
+			"-preset", "superfast",
+			"-tune", "zerolatency",
+			"-pix_fmt", "yuv444p",
+			"-crf", crf,
+			"-maxrate", bitrate,
+			"-bufsize", bufsize,
+			"-bf", "0",
+			"-g", swGOP,
+		}
+	}
+}
+
+func softwareH264CRF(bitrateKbps int) int {
+	switch {
+	case bitrateKbps >= 3500:
+		return 18
+	case bitrateKbps >= 1500:
+		return 22
+	default:
+		return 26
 	}
 }
 

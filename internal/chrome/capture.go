@@ -40,6 +40,7 @@ type CapturedFrame struct {
 
 type CaptureOptions struct {
 	FirstFrameFallback time.Duration
+	HiDPISettleDelay   time.Duration
 	Format             ScreencastFormat
 }
 
@@ -97,8 +98,10 @@ type captureRunner struct {
 	session     string
 	gen         uint64
 	receivedGen uint64
+	frameSeq    uint64
 	opts        CaptureOptions
 	box         *latestFrameBox
+	settleCh    chan settleTarget
 	out         chan CapturedFrame
 	wg          sync.WaitGroup
 }
@@ -124,14 +127,15 @@ func (r *captureRunner) bumpGeneration() {
 	r.mu.Unlock()
 }
 
-func (r *captureRunner) markReceived(sessionID string, gen uint64) bool {
+func (r *captureRunner) markReceived(sessionID string, gen uint64) (uint64, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.session != sessionID || r.gen != gen {
-		return false
+		return 0, false
 	}
 	r.receivedGen = gen
-	return true
+	r.frameSeq++
+	return r.frameSeq, true
 }
 
 func (r *captureRunner) markFallbackReceived(sessionID string, gen uint64) bool {
@@ -188,12 +192,13 @@ func (c *Client) StartCaptureWithOptions(ctx context.Context, opts CaptureOption
 	}
 
 	runner := &captureRunner{
-		client:  c,
-		session: sessionID,
-		gen:     1,
-		opts:    normalizeCaptureOptions(opts),
-		box:     newLatestFrameBox(),
-		out:     make(chan CapturedFrame, 1),
+		client:   c,
+		session:  sessionID,
+		gen:      1,
+		opts:     normalizeCaptureOptions(opts),
+		box:      newLatestFrameBox(),
+		settleCh: make(chan settleTarget, 1),
+		out:      make(chan CapturedFrame, 1),
 	}
 
 	unsub := c.subscribe("Page.screencastFrame", runner.handleEvent)
@@ -298,13 +303,20 @@ func (r *captureRunner) decodeLoop(ctx context.Context) {
 			if err != nil || r.isStaleFrame(raw, frame) {
 				continue
 			}
-			if !r.markReceived(raw.sessionID, raw.gen) {
+			seq, ok := r.markReceived(raw.sessionID, raw.gen)
+			if !ok {
 				continue
 			}
 			if raw.meta.width > 0 && raw.meta.height > 0 {
 				r.client.updateSessionMetrics(raw.sessionID, raw.meta.width, raw.meta.height)
 			}
 			publishLatest(r.out, frame)
+			r.maybeScheduleHiDPISettle(settleTarget{
+				sessionID: raw.sessionID,
+				gen:       raw.gen,
+				seq:       seq,
+				prevWidth: frame.Width,
+			})
 		}
 	}
 }
@@ -352,6 +364,8 @@ func dimsNear(got, want pageMetrics) bool {
 func (r *captureRunner) focusAndFallbackLoop(ctx context.Context, sig captureSignals) {
 	timer := time.NewTimer(r.opts.FirstFrameFallback)
 	defer timer.Stop()
+	settle := newSettleLoopState()
+	defer settle.stop()
 
 	var fallbackCancel context.CancelFunc
 	cancelFallback := func() {
@@ -374,6 +388,7 @@ func (r *captureRunner) focusAndFallbackLoop(ctx context.Context, sig captureSig
 				continue
 			}
 			cancelFallback()
+			settle.stop()
 			prevSession := r.swapSession(nextSession)
 			r.client.stopScreencastBestEffort(prevSession)
 			startCtx, startCancel := context.WithTimeout(ctx, cdpOpTimeout)
@@ -382,8 +397,20 @@ func (r *captureRunner) focusAndFallbackLoop(ctx context.Context, sig captureSig
 			timer.Reset(r.opts.FirstFrameFallback)
 		case <-sig.viewport:
 			cancelFallback()
+			settle.stop()
 			r.bumpGeneration()
 			timer.Reset(r.opts.FirstFrameFallback)
+		case target := <-r.settleCh:
+			settle.schedule(target, r.opts.HiDPISettleDelay)
+		case <-settle.timer.C:
+			if !settle.active {
+				continue
+			}
+			target := settle.target
+			settle.stop()
+			shotCtx, cancel := context.WithTimeout(ctx, fallbackScreenshotTimeout)
+			settle.cancel = cancel
+			r.wg.Go(func() { r.runHiDPISettleScreenshot(shotCtx, cancel, target) })
 		case <-timer.C:
 			if r.isCurrentReceived() {
 				continue
@@ -437,6 +464,7 @@ func (c *Client) stopScreencastBestEffort(sessionID string) {
 
 func normalizeCaptureOptions(opts CaptureOptions) CaptureOptions {
 	opts.FirstFrameFallback = cmp.Or(opts.FirstFrameFallback, defaultFallbackDelay)
+	opts.HiDPISettleDelay = cmp.Or(opts.HiDPISettleDelay, defaultHiDPISettleDelay)
 	opts.Format = cmp.Or(opts.Format, defaultScreencastFormat)
 	return opts
 }

@@ -244,8 +244,8 @@ exec %q "$@"
 	mustSendControl(t, ctx, sess, protocol.ControlMessage{Type: protocol.MessageTypeRequestKeyFrame})
 	waitForDecodedFrameSize(t, ctx, decodedStream{sess: sess, dec: dec}, frameSize{640, 360})
 
-	wantInitialFlag := fmt.Sprintf("-b:v %dk", wantHigh)
-	wantLowFlag := fmt.Sprintf("-b:v %dk", wantLow)
+	wantInitialFlag := fmt.Sprintf("-maxrate %dk", wantHigh)
+	wantLowFlag := fmt.Sprintf("-maxrate %dk", wantLow)
 	waitForLogContains(t, ctx, logFile, []string{wantInitialFlag, wantLowFlag})
 }
 
@@ -294,7 +294,7 @@ func TestSessionStreamQualitySurvivesBrowserRestart(t *testing.T) {
 		_ = stream1.enc.Close()
 		t.Fatalf("initial status = %+v, want quality=balanced bitrate=%d", initStatus, wantBalanced)
 	}
-	waitForLogContains(t, ctx, logFile, []string{fmt.Sprintf("-b:v %dk", wantBalanced)})
+	waitForLogContains(t, ctx, logFile, []string{fmt.Sprintf("-maxrate %dk", wantBalanced)})
 
 	handler := controlHandler{status: stream1.status}
 	if err := handler.handle(ctx, protocol.ControlMessage{
@@ -327,8 +327,8 @@ func TestSessionStreamQualitySurvivesBrowserRestart(t *testing.T) {
 		t.Fatalf("recovered bitrateCtrl quality = %v, want high", stream2.bitrateCtrl)
 	}
 	waitForLogContains(t, ctx, logFile, []string{
-		fmt.Sprintf("-b:v %dk", wantBalanced),
-		fmt.Sprintf("-b:v %dk", wantHigh),
+		fmt.Sprintf("-maxrate %dk", wantBalanced),
+		fmt.Sprintf("-maxrate %dk", wantHigh),
 	})
 }
 

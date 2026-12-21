@@ -70,6 +70,8 @@ type videoPumpState struct {
 	statsProvider  transport.VideoSendStatsProvider
 	bitrateSetter  media.BitrateSetter
 	lastFrame      *chrome.CapturedFrame
+	lastEncodedW   int
+	lastEncodedH   int
 	lastPLI        time.Time
 	prevDropped    uint64
 	recoverTimer   *time.Timer
@@ -137,10 +139,21 @@ func (s *videoPumpState) handleCapturedFrame(ctx context.Context, captured chrom
 	frameCopy := captured
 	s.lastFrame = &frameCopy
 
+	if s.bitrateSetter != nil && (captured.Width != s.lastEncodedW || captured.Height != s.lastEncodedH) {
+		if target, changed := s.pump.bitrateCtrl.Observe(media.SendObservation{
+			Width:  captured.Width,
+			Height: captured.Height,
+		}); changed {
+			s.bitrateSetter.SetBitrate(target)
+		}
+	}
+
 	sendDur, err := encodeAndSendFrame(ctx, s.pump.sess, s.pump.enc, captured)
 	if err != nil {
 		return err
 	}
+	s.lastEncodedW = captured.Width
+	s.lastEncodedH = captured.Height
 
 	droppedDelta := s.observeSendStats(captured, sendDur)
 	if droppedDelta > 0 && s.keyRequester != nil && !s.recoverPending {

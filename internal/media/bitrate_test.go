@@ -281,7 +281,7 @@ exec %q "$@"
 	assertFrameColor(t, out3, frameExpectation{size: size, color: blue})
 
 	logged := readTestLog(t, logFile)
-	for _, want := range []string{"-b:v 2000k", "-b:v 800k", "-b:v 1400k"} {
+	for _, want := range []string{"-maxrate 2000k", "-maxrate 800k", "-maxrate 1400k"} {
 		if !strings.Contains(logged, want) {
 			t.Fatalf("ffmpeg log missing %q:\n%s", want, logged)
 		}

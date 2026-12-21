@@ -59,7 +59,7 @@ func TestFFmpegDecoderAwaitsKeyFrameAfterDroppedHeader(t *testing.T) {
 	}
 
 	var keyPkt *media.EncodedPacket
-	for i := range 35 {
+	for i := range 125 {
 		pkt, err := enc.Encode(makeSolidFrame(size, green, time.Duration(i+2)*33*time.Millisecond))
 		if err != nil {
 			t.Fatalf("Encode(frame %d) error = %v", i+3, err)

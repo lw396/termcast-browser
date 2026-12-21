@@ -420,7 +420,10 @@ exec %q "$@"
 	if err != nil {
 		t.Fatalf("ReadFile(log) error = %v", err)
 	}
-	if !strings.Contains(string(logBytes), "-c:v libx264") || !strings.Contains(string(logBytes), "-pix_fmt yuv444p") {
-		t.Fatalf("expected libx264 with yuv444p, log:\n%s", logBytes)
+	logged := string(logBytes)
+	for _, want := range []string{"-c:v libx264", "-preset superfast", "-pix_fmt yuv444p", "-crf ", "-maxrate ", "-bufsize ", "-g 120"} {
+		if !strings.Contains(logged, want) {
+			t.Fatalf("expected %q in software H.264 args, log:\n%s", want, logged)
+		}
 	}
 }
