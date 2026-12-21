@@ -21,7 +21,14 @@ jobs:
           go-version-file: go.mod
 
       - name: Verify code
-        run: go vet ./...
+        run: |
+          go build ./...
+          go vet ./...
+
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@v10
+        with:
+          version: v2.16
 
       - name: Build release binaries
         env:
