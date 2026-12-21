@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	json "encoding/json/v2"
 	"fmt"
 	"image/png"
 	"time"
@@ -235,15 +234,7 @@ func (r *captureRunner) publishBurstFallbackIfCurrent(target settleTarget) {
 
 func (r *captureRunner) runSettleScreenshot(ctx context.Context, cancel context.CancelFunc, target settleTarget) {
 	defer cancel()
-	var (
-		frame CapturedFrame
-		err   error
-	)
-	if target.losslessPNG {
-		frame, err = r.client.captureScreenshotPNGForSession(ctx, target.sessionID)
-	} else {
-		frame, err = r.client.captureScreenshotForSession(ctx, target.sessionID)
-	}
+	frame, err := r.client.captureScreenshotWithMode(ctx, target.sessionID, target.losslessPNG)
 	if err != nil || (target.requireUpscale && frame.Width <= target.prevWidth) {
 		r.publishBurstFallbackIfCurrent(target)
 		return
@@ -252,22 +243,11 @@ func (r *captureRunner) runSettleScreenshot(ctx context.Context, cancel context.
 }
 
 func (c *Client) captureScreenshotPNGForSession(ctx context.Context, sessionID string) (CapturedFrame, error) {
-	raw, err := c.call(ctx, cdpRequest{
-		Method:    "Page.captureScreenshot",
-		SessionID: sessionID,
-		Params:    map[string]any{"format": "png"},
-	})
+	data, err := c.captureScreenshotBase64(ctx, sessionID)
 	if err != nil {
 		return CapturedFrame{}, err
 	}
-
-	var result struct {
-		Data string `json:"data"`
-	}
-	if err := json.Unmarshal(raw, &result); err != nil {
-		return CapturedFrame{}, fmt.Errorf("chrome: decode screenshot response: %w", err)
-	}
-	return decodeBase64PNGHeader(result.Data, time.Duration(time.Now().UnixNano()))
+	return decodeBase64PNGHeader(data, time.Duration(time.Now().UnixNano()))
 }
 
 func decodeBase64PNGHeader(encoded string, ts time.Duration) (CapturedFrame, error) {

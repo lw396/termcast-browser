@@ -173,23 +173,38 @@ func (c *Client) CaptureScreenshot(ctx context.Context) (CapturedFrame, error) {
 	return c.captureScreenshotForSession(ctx, sessionID)
 }
 
-func (c *Client) captureScreenshotForSession(ctx context.Context, sessionID string) (CapturedFrame, error) {
+func (c *Client) captureScreenshotBase64(ctx context.Context, sessionID string) (string, error) {
 	raw, err := c.call(ctx, cdpRequest{
 		Method:    "Page.captureScreenshot",
 		SessionID: sessionID,
 		Params:    map[string]any{"format": "png"},
 	})
 	if err != nil {
-		return CapturedFrame{}, err
+		return "", err
 	}
 
 	var result struct {
 		Data string `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &result); err != nil {
-		return CapturedFrame{}, fmt.Errorf("chrome: decode screenshot response: %w", err)
+		return "", fmt.Errorf("chrome: decode screenshot response: %w", err)
 	}
-	return decodeBase64Frame(result.Data, time.Duration(time.Now().UnixNano()))
+	return result.Data, nil
+}
+
+func (c *Client) captureScreenshotForSession(ctx context.Context, sessionID string) (CapturedFrame, error) {
+	data, err := c.captureScreenshotBase64(ctx, sessionID)
+	if err != nil {
+		return CapturedFrame{}, err
+	}
+	return decodeBase64Frame(data, time.Duration(time.Now().UnixNano()))
+}
+
+func (c *Client) captureScreenshotWithMode(ctx context.Context, sessionID string, losslessPNG bool) (CapturedFrame, error) {
+	if losslessPNG {
+		return c.captureScreenshotPNGForSession(ctx, sessionID)
+	}
+	return c.captureScreenshotForSession(ctx, sessionID)
 }
 
 func (c *Client) StartCapture(ctx context.Context) (<-chan CapturedFrame, error) {
@@ -437,15 +452,7 @@ func (r *captureRunner) focusAndFallbackLoop(ctx context.Context, sig captureSig
 
 func (r *captureRunner) runFallbackScreenshot(ctx context.Context, cancel context.CancelFunc, sessionID string, gen uint64) {
 	defer cancel()
-	var (
-		frame CapturedFrame
-		err   error
-	)
-	if r.opts.IdleLossless {
-		frame, err = r.client.captureScreenshotPNGForSession(ctx, sessionID)
-	} else {
-		frame, err = r.client.captureScreenshotForSession(ctx, sessionID)
-	}
+	frame, err := r.client.captureScreenshotWithMode(ctx, sessionID, r.opts.IdleLossless)
 	if err != nil {
 		return
 	}

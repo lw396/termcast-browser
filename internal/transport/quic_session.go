@@ -45,6 +45,7 @@ type QUICSession struct {
 	recvSeqMu       sync.Mutex
 	lastRecvSeq     uint64
 	lastKeyFrameSeq uint64
+	lastLosslessSeq uint64
 	droppedVideoOut atomic.Uint64
 }
 
@@ -326,9 +327,15 @@ func (s *QUICSession) deliverInboundVideo(seq uint64, pkt VideoPacket) {
 		if seq <= s.lastRecvSeq {
 			return
 		}
+		prevSeq := s.lastRecvSeq
 		s.lastRecvSeq = seq
+		s.lastLosslessSeq = seq
+		if prevSeq > 0 && seq > prevSeq+1 {
+			s.recvGate.markBroken()
+			s.notifyVideoDrop()
+		}
 	} else if pkt.KeyFrame {
-		if seq <= s.lastKeyFrameSeq {
+		if seq <= s.lastKeyFrameSeq || seq <= s.lastLosslessSeq {
 			return
 		}
 		s.lastKeyFrameSeq = seq

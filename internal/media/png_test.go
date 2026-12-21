@@ -20,11 +20,11 @@ func encodeTestPNG(t *testing.T, img image.Image) []byte {
 	return buf.Bytes()
 }
 
-func makeTwoTonePNGImage(w, h int, left, right color.RGBA) *image.RGBA {
-	img := image.NewRGBA(image.Rect(0, 0, w, h))
-	for y := range h {
-		for x := range w {
-			if x < w/2 {
+func makeTwoTonePNGImage(size image.Point, left, right color.RGBA) *image.RGBA {
+	img := image.NewRGBA(image.Rect(0, 0, size.X, size.Y))
+	for y := range size.Y {
+		for x := range size.X {
+			if x < size.X/2 {
 				img.SetRGBA(x, y, left)
 			} else {
 				img.SetRGBA(x, y, right)
@@ -40,7 +40,7 @@ func TestPNGDecoderExactPixelRoundTripAndErrors(t *testing.T) {
 
 	left := color.RGBA{R: 230, G: 25, B: 75, A: 255}
 	right := color.RGBA{R: 60, G: 180, B: 75, A: 255}
-	pngBytes := encodeTestPNG(t, makeTwoTonePNGImage(8, 6, left, right))
+	pngBytes := encodeTestPNG(t, makeTwoTonePNGImage(image.Pt(8, 6), left, right))
 
 	frame, err := dec.Decode(&media.EncodedPacket{
 		Codec:     media.CodecPNG,
@@ -121,7 +121,7 @@ func TestMixedDecoderRoutesByPacketCodec(t *testing.T) {
 
 	// PNG packet bypasses primary decoder and decodes exact lossless RGBA.
 	exact := color.RGBA{R: 12, G: 234, B: 156, A: 255}
-	pngBytes := encodeTestPNG(t, makeTwoTonePNGImage(4, 4, exact, exact))
+	pngBytes := encodeTestPNG(t, makeTwoTonePNGImage(image.Pt(4, 4), exact, exact))
 	f2, err := mixed.Decode(&media.EncodedPacket{
 		Codec:     media.CodecPNG,
 		Data:      pngBytes,

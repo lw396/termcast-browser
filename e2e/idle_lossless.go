@@ -87,7 +87,12 @@ func startIdleLosslessTestSite(t *testing.T) *httptest.Server {
 	return srv
 }
 
-func waitForSHMFrameMatching(t *testing.T, vt *VirtualKittyTerminal, label string, pred func(CapturedKittyFrame) bool) CapturedKittyFrame {
+type losslessSHMExpect struct {
+	label string
+	match func(CapturedKittyFrame) bool
+}
+
+func waitForSHMFrameMatching(t *testing.T, vt *VirtualKittyTerminal, want losslessSHMExpect) CapturedKittyFrame {
 	t.Helper()
 	var matched CapturedKittyFrame
 	var last CapturedKittyFrame
@@ -101,14 +106,14 @@ func waitForSHMFrameMatching(t *testing.T, vt *VirtualKittyTerminal, label strin
 				continue
 			}
 			last = f
-			if pred(f) {
+			if want.match(f) {
 				matched = f
 				return nil
 			}
 			break
 		}
 		return fmt.Errorf("latest SHM frame (%dx%d, total=%d) does not satisfy %s (topLeft=%v topRight=%v botRight=%v)",
-			last.Width, last.Height, len(vt.Frames), label,
+			last.Width, last.Height, len(vt.Frames), want.label,
 			last.SamplePixel(image.Pt(last.Width/4, last.Height/4)),
 			last.SamplePixel(image.Pt((last.Width*3)/4, last.Height/4)),
 			last.SamplePixel(image.Pt((last.Width*3)/4, (last.Height*3)/4)),
@@ -126,7 +131,7 @@ func matchesLosslessPage1SHM(f CapturedKittyFrame) bool {
 		f.SamplePixel(image.Pt(480, 330)) != losslessBlue {
 		return false
 	}
-	// Verify crisp 1px alternating black/white vertical stripes at (40..103, 332).
+	// Verify crisp 1px alternating black/white vertical stripes at (40..63, 332).
 	for x := 40; x < 64; x++ {
 		want := losslessBlack
 		if (x-40)%2 == 1 {

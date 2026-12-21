@@ -656,11 +656,11 @@ func TestAttachMixedCodecVideoAndPNGPreservesFrameForAgentResizeRedraw(t *testin
 
 	// Send lossless PNG refinement in the same Viewing Session and verify exact canvas color.
 	sendPNG <- struct{}{}
-	waitForFramedExactColor(t, rc.out, image.Pt(600, 360), exactColor, true)
+	waitForFramedExactColor(t, rc.out, framedColorExpect{size: image.Pt(600, 360), color: exactColor, layout: "letterbox"})
 
 	// Resize without any new server frame: Viewer must redraw cached lossless PNG with Agent Space aspect-fit.
 	rc.winSrc.push(term.WinSize{Cols: 100, Rows: 17, WidthPx: 1000, HeightPx: 340})
-	waitForFramedExactColor(t, rc.out, image.Pt(1000, 300), exactColor, false)
+	waitForFramedExactColor(t, rc.out, framedColorExpect{size: image.Pt(1000, 300), color: exactColor, layout: "pillarbox"})
 
 	runCancel()
 	if err := <-rc.runDone; err != nil {
@@ -683,20 +683,26 @@ func encodeSolidRGBAAsPNG(t *testing.T, size image.Point, c color.RGBA) []byte {
 	return buf.Bytes()
 }
 
-func waitForFramedExactColor(t *testing.T, out *syncBuffer, want image.Point, c color.RGBA, letterbox bool) {
+type framedColorExpect struct {
+	size   image.Point
+	color  color.RGBA
+	layout string
+}
+
+func waitForFramedExactColor(t *testing.T, out *syncBuffer, want framedColorExpect) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		for _, f := range decodeAllKittyFrames(out.String()) {
-			if f.width != want.X || f.height != want.Y || len(f.rgba) != want.X*want.Y*4 {
+			if f.width != want.size.X || f.height != want.size.Y || len(f.rgba) != want.size.X*want.size.Y*4 {
 				continue
 			}
 			midIdx := ((f.height/2)*f.width + f.width/2) * 4
-			midMatch := f.rgba[midIdx] == c.R && f.rgba[midIdx+1] == c.G && f.rgba[midIdx+2] == c.B
+			midMatch := f.rgba[midIdx] == want.color.R && f.rgba[midIdx+1] == want.color.G && f.rgba[midIdx+2] == want.color.B
 			if !midMatch {
 				continue
 			}
-			if letterbox {
+			if want.layout == "letterbox" {
 				topIdx := (10*f.width + f.width/2) * 4
 				botIdx := ((f.height-10)*f.width + f.width/2) * 4
 				if f.rgba[topIdx] < 15 && f.rgba[botIdx] < 15 {
@@ -712,5 +718,5 @@ func waitForFramedExactColor(t *testing.T, out *syncBuffer, want image.Point, c 
 		}
 		time.Sleep(40 * time.Millisecond)
 	}
-	t.Fatalf("timed out waiting for %dx%d exact color %v (letterbox=%v)", want.X, want.Y, c, letterbox)
+	t.Fatalf("timed out waiting for %dx%d exact color %v (%s)", want.size.X, want.size.Y, want.color, want.layout)
 }

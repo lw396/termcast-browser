@@ -119,9 +119,6 @@ func (g *gopVideoGate) markBroken() {
 }
 
 func (g *gopVideoGate) enqueue(ctx context.Context, target videoEnqueueTarget, pkt VideoPacket) error {
-	if !isInterFrameCodec(pkt.Codec) {
-		return enqueueLatestVideo(ctx, target, pkt)
-	}
 	if err := checkSessionSendable(ctx, target.done, target.errFn); err != nil {
 		return err
 	}
@@ -129,6 +126,10 @@ func (g *gopVideoGate) enqueue(ctx context.Context, target videoEnqueueTarget, p
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
+	if !isInterFrameCodec(pkt.Codec) {
+		g.enqueueStandaloneLocked(target, pkt)
+		return nil
+	}
 	if pkt.KeyFrame {
 		g.awaitingKeyFrame = false
 		drainVideoQueue(target)
@@ -145,6 +146,31 @@ func (g *gopVideoGate) enqueue(ctx context.Context, target videoEnqueueTarget, p
 		g.awaitingKeyFrame = true
 		recordVideoDrop(target)
 		return nil
+	}
+}
+
+func (g *gopVideoGate) enqueueStandaloneLocked(target videoEnqueueTarget, pkt VideoPacket) {
+	select {
+	case target.ch <- pkt:
+		return
+	default:
+	}
+	if target.onDrop != nil {
+		target.onDrop()
+	}
+	select {
+	case evicted := <-target.ch:
+		if target.dropCounter != nil {
+			target.dropCounter.Add(1)
+		}
+		if isInterFrameCodec(evicted.Codec) {
+			g.awaitingKeyFrame = true
+		}
+	default:
+	}
+	select {
+	case target.ch <- pkt:
+	default:
 	}
 }
 

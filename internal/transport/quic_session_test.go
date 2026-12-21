@@ -291,3 +291,64 @@ func TestQUICSessionPNGDeliveryInOrderAndDropsStaleOutOfOrderPNG(t *testing.T) {
 		t.Fatalf("stale delayed PNG was delivered: %+v", got)
 	}
 }
+
+func TestQUICSessionPNGGapBreaksInterFrameGOPAndBlocksStaleKeyFrame(t *testing.T) {
+	s := &QUICSession{
+		videoIn:    make(chan VideoPacket, 8),
+		videoDrops: make(chan struct{}, 1),
+		done:       make(chan struct{}),
+	}
+
+	// Dropped P-frame seq=2 before PNG seq=3: PNG still delivers, but subsequent P-frame seq=4 must drop.
+	s.deliverInboundVideo(1, VideoPacket{Codec: "h264", Data: []byte("k1"), KeyFrame: true})
+	<-s.videoIn
+	s.deliverInboundVideo(3, VideoPacket{Codec: "png", Data: []byte("png3"), KeyFrame: true})
+	got := <-s.videoIn
+	if string(got.Data) != "png3" {
+		t.Fatalf("expected png3 to deliver across gap, got %q", string(got.Data))
+	}
+	select {
+	case <-s.videoDrops:
+	default:
+		t.Fatal("expected videoDrop when gap occurred before png3")
+	}
+
+	// Delayed keyframe seq=2 arriving after newer PNG seq=3 must be dropped.
+	s.deliverInboundVideo(2, VideoPacket{Codec: "h264", Data: []byte("stale-k2"), KeyFrame: true})
+	if len(s.videoIn) != 0 {
+		t.Fatalf("stale keyframe k2 overwrote newer png3")
+	}
+
+	// Dependent P-frame seq=4 must be dropped because seq=2 was missing.
+	s.deliverInboundVideo(4, VideoPacket{Codec: "h264", Data: []byte("p4"), KeyFrame: false})
+	if len(s.videoIn) != 0 {
+		t.Fatalf("dependent p4 delivered despite dropped seq=2 before png3")
+	}
+}
+
+func TestGOPVideoGatePNGEvictionBreaksInterFrameGOP(t *testing.T) {
+	var gate gopVideoGate
+	ch := make(chan VideoPacket, 1)
+	done := make(chan struct{})
+	target := videoEnqueueTarget{ch: ch, done: done}
+
+	if err := gate.enqueue(t.Context(), target, VideoPacket{Codec: "h264", Data: []byte("k1"), KeyFrame: true}); err != nil {
+		t.Fatalf("enqueue(k1) error = %v", err)
+	}
+	// Enqueue PNG into full 1-slot queue, evicting k1.
+	if err := gate.enqueue(t.Context(), target, VideoPacket{Codec: "png", Data: []byte("png"), KeyFrame: true}); err != nil {
+		t.Fatalf("enqueue(png) error = %v", err)
+	}
+	got := <-ch
+	if got.Codec != "png" {
+		t.Fatalf("got codec %q, want png", got.Codec)
+	}
+
+	// Dependent H.264 P-frame must now be dropped because k1 was evicted.
+	if err := gate.enqueue(t.Context(), target, VideoPacket{Codec: "h264", Data: []byte("p2"), KeyFrame: false}); err != nil {
+		t.Fatalf("enqueue(p2) error = %v", err)
+	}
+	if len(ch) != 0 {
+		t.Fatal("dependent p2 leaked through after PNG evicted k1")
+	}
+}
