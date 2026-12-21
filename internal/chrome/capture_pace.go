@@ -358,6 +358,7 @@ func (c *Client) noteInteraction() {
 		return
 	}
 	c.interactionBoostUntil.Store(time.Now().Add(defaultInteractiveBoostWindow).UnixNano())
+	c.capturePacing.paceWatchers.publish(struct{}{})
 }
 
 func (c *Client) inInteractionBoost(now time.Time) bool {
