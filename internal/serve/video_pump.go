@@ -14,6 +14,7 @@ type framePump struct {
 	frames           <-chan chrome.CapturedFrame
 	enc              media.Encoder
 	keyFrameRequests <-chan struct{}
+	forceKeyRequests <-chan struct{}
 	pliRequests      <-chan struct{}
 	bitrateCtrl      *media.BitrateController
 	metrics          *pipelineMetrics
@@ -112,22 +113,30 @@ func newVideoPumpState(p framePump) *videoPumpState {
 	return st
 }
 
+func startStatusTicker(interval time.Duration, onCheck func(context.Context) error) (<-chan time.Time, func()) {
+	if interval <= 0 || onCheck == nil {
+		return nil, func() {}
+	}
+	ticker := time.NewTicker(interval)
+	return ticker.C, ticker.Stop
+}
+
 func pumpCapturedFrames(ctx context.Context, p framePump) error {
 	st := newVideoPumpState(p)
 	defer st.recovery.close()
 
-	var statusTick <-chan time.Time
-	if p.statusInterval > 0 && p.onStatusCheck != nil {
-		ticker := time.NewTicker(p.statusInterval)
-		defer ticker.Stop()
-		statusTick = ticker.C
-	}
+	statusTick, stopStatus := startStatusTicker(p.statusInterval, p.onStatusCheck)
+	defer stopStatus()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-p.keyFrameRequests:
+			if err := st.recoverKeyFrame(ctx, true); err != nil {
+				return err
+			}
+		case <-p.forceKeyRequests:
 			if err := st.recoverKeyFrame(ctx, true); err != nil {
 				return err
 			}
@@ -161,16 +170,10 @@ func (s *videoPumpState) handlePLI(ctx context.Context) error {
 	if s.keyRequester == nil {
 		return nil
 	}
-	idleLossless := s.isIdleLossless()
-	switch s.recovery.requestPLI(idleLossless) {
-	case recoveryNow:
-		return s.recoverKeyFrame(ctx, false)
-	case recoveryDeferred:
-		if !idleLossless {
-			s.tile.invalidate()
-		}
+	if s.recovery.requestPLI(s.isIdleLossless()) != recoveryNow {
+		return nil
 	}
-	return nil
+	return s.recoverKeyFrame(ctx, false)
 }
 
 func (s *videoPumpState) isIdleLossless() bool {

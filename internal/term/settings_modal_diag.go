@@ -10,8 +10,7 @@ import (
 	"github.com/lw396/termcast-browser/internal/protocol"
 )
 
-type PipelineDiagnostics struct {
-	Host          *protocol.PipelineMetrics
+type ViewerPipelineMetrics struct {
 	FramesDecoded uint64
 	DecodeMs      float64
 	RenderMs      float64
@@ -20,6 +19,11 @@ type PipelineDiagnostics struct {
 	FPS           float64
 	ActiveMode    string
 	CodecFrames   map[string]uint64
+}
+
+type PipelineDiagnostics struct {
+	Host *protocol.PipelineMetrics
+	ViewerPipelineMetrics
 }
 
 func clonePipelineDiagnostics(p PipelineDiagnostics) PipelineDiagnostics {
@@ -43,7 +47,8 @@ func (m *SettingsModal) appendPipelineRowsLocked(rows []modalBodyRow, innerW int
 	if innerW >= modalTwoColMinInnerW {
 		return append(rows,
 			modalBodyRow{kind: modalRowStatusPair, left: viewerField, right: fpsField},
-			modalBodyRow{kind: modalRowStatusPair, left: queueField, right: modesField},
+			modalBodyRow{kind: modalRowStatusSingle, left: queueField},
+			modalBodyRow{kind: modalRowStatusSingle, left: modesField},
 		)
 	}
 	return append(rows,
@@ -94,22 +99,27 @@ func formatPipelineQueue(h *protocol.PipelineMetrics) string {
 
 func formatPipelineModes(p PipelineDiagnostics) string {
 	counts := p.CodecFrames
-	if p.Host != nil && len(p.Host.CodecFrames) > 0 {
-		counts = p.Host.CodecFrames
-	}
-	if len(counts) == 0 {
-		var hostMode string
-		if p.Host != nil {
-			hostMode = p.Host.ActiveMode
+	var activeMode string
+	if p.Host != nil {
+		if len(p.Host.CodecFrames) > 0 {
+			counts = p.Host.CodecFrames
 		}
-		return cmp.Or(hostMode, p.ActiveMode, modalEmptyValue)
+		activeMode = p.Host.ActiveMode
+	}
+	activeMode = cmp.Or(activeMode, p.ActiveMode)
+	if len(counts) == 0 {
+		return cmp.Or(activeMode, modalEmptyValue)
 	}
 	keys := slices.Sorted(maps.Keys(counts))
 	parts := make([]string, 0, len(keys))
 	for _, k := range keys {
 		parts = append(parts, fmt.Sprintf("%s:%d", k, counts[k]))
 	}
-	return strings.Join(parts, " ")
+	breakdown := strings.Join(parts, " ")
+	if activeMode == "" {
+		return breakdown
+	}
+	return fmt.Sprintf("%s (%s)", activeMode, breakdown)
 }
 
 func formatDiagMs(ms float64) string {

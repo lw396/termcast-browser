@@ -46,6 +46,8 @@ type viewerRuntime struct {
 	renderMu             sync.Mutex
 	scaleBuf             []byte
 	lastModalDiagRefresh time.Time
+	lastModalFPS         float64
+	lastModalFrames      uint64
 
 	stateMu              sync.Mutex
 	winSize              term.WinSize
@@ -135,6 +137,7 @@ func (v *viewerRuntime) runSession(ctx context.Context) (sessionEndKind, error) 
 	if notifier, ok := v.sess.(transport.VideoDropNotifier); ok {
 		wg.Go(func() { v.watchVideoDrops(loopCtx, notifier.VideoDrops()) })
 	}
+	wg.Go(func() { v.watchModalDiagnostics(loopCtx) })
 
 	_ = v.pumpControlFromServer(loopCtx)
 	cancel()

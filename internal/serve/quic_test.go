@@ -335,6 +335,9 @@ func TestDaemonQUICUpgradeAndPLIEmitFreshKeyFrameOnStaticBrowserPage(t *testing.
 	assertSessionDrainsToClose(t, ctx, sshSess)
 	waitForGreenVideoFrame(t, ctx, quicSess, hello.Codec)
 
+	// Wait past the recent-keyframe in-flight PLI suppression window before sending an explicit PLI.
+	time.Sleep(200 * time.Millisecond)
+
 	// Send explicit PLI (request_keyframe) on static page -> must emit another keyframe.
 	mustSendControl(t, ctx, quicSess, protocol.ControlMessage{
 		Type:            protocol.MessageTypeRequestKeyFrame,

@@ -116,8 +116,9 @@ func TestE2EMediaRealFFmpegPLIKeyFrameRecovery(t *testing.T) {
 	}
 	defer dec1.Close()
 
-	// Consume initial frame so stream is active.
+	// Consume initial frame so stream is active, then wait past the recent-keyframe suppression window.
 	waitForDecodedH264Frame(t, ctx, sess, dec1)
+	time.Sleep(200 * time.Millisecond)
 
 	// Start a fresh decoder mid-stream and request a keyframe via PLI.
 	dec2, err := media.NewFFmpegDecoder(media.DecoderConfig{Codec: media.CodecH264, FFmpegBin: realFFmpeg})

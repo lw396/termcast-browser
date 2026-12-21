@@ -672,9 +672,63 @@ func TestAttachSettingsModalDisplaysLivePipelineDiagnosticsFromDaemonAndViewer(t
 		wants: []string{
 			"cap 4.1ms · enc 1.9ms · send 0.6ms",
 			"2/16 · drop 2",
-			"raw:12",
+			"raw (raw:12)",
 		},
 	})
+
+	runCancel()
+	waitForRunExit(t, runDone, "context cancel")
+}
+
+func TestAttachSettingsModalIdleFPSDecaysToZeroWhileOpen(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	sockPath := filepath.Join(t.TempDir(), "diag-idle.sock")
+	startSettingsTestDaemon(t, ctx, sockPath, make(chan struct{}), make(chan protocol.ControlMessage, 8))
+
+	inR, inW := io.Pipe()
+	t.Cleanup(func() { _ = inW.Close(); _ = inR.Close() })
+	out := &syncBuffer{}
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	client := attach.NewClient(attach.Config{
+		SocketPath: sockPath,
+		Stdin:      inR,
+		Stdout:     out,
+		WinSize:    newFakeWinSizeSource(term.WinSize{Cols: 80, Rows: 24, WidthPx: 800, HeightPx: 480}),
+	})
+	t.Cleanup(func() { _ = client.Close() })
+
+	runDone := make(chan error, 1)
+	go func() { runDone <- client.Run(runCtx) }()
+
+	waitForMatchingKittyBlueFrame(t, out)
+	waitForOutputContains(t, out, "Docs")
+
+	// Open Settings Modal right after receiving the initial frame: FPS starts non-zero (1.0 fps).
+	openOff := out.Len()
+	_, _ = io.WriteString(inW, "\x1b[44;5u")
+	waitForOutputAfter(t, outputExpect{
+		out:    out,
+		offset: openOff,
+		wants:  []string{"Settings", "1.0 fps"},
+	})
+
+	// Without any incoming frames or SessionStatus updates, FPS must refresh and decay to 0.0 fps.
+	idleOff := out.Len()
+	waitForOutputAfter(t, outputExpect{
+		out:    out,
+		offset: idleOff,
+		wants:  []string{"0.0 fps"},
+	})
+
+	// Once decayed to 0.0 fps with no new frames, periodic ticks must not spam redundant redraws.
+	settledOff := out.Len()
+	time.Sleep(650 * time.Millisecond)
+	if out.Len() != settledOff {
+		t.Fatalf("unexpected redundant modal redraw after FPS settled at 0.0 fps (+%d bytes)", out.Len()-settledOff)
+	}
 
 	runCancel()
 	waitForRunExit(t, runDone, "context cancel")

@@ -72,11 +72,7 @@ func (d *Daemon) serveBrowserSession(ctx context.Context, vs *ViewingSession) er
 	for {
 		restarted := d.browser.Changed()
 		d.syncProxyUpstream()
-		err := d.attachAndStream(ctx, sessionAttachSpec{
-			vs:      vs,
-			cdpAddr: d.browser.Endpoint(),
-			state:   state,
-		})
+		err := d.attachAndStream(ctx, sessionAttachSpec{vs: vs, cdpAddr: d.browser.Endpoint(), state: state})
 		if err == nil || ctx.Err() != nil {
 			return nil
 		}
@@ -125,9 +121,7 @@ func (d *Daemon) prepareSessionStream(ctx context.Context, vs *ViewingSession, c
 	codec := d.negotiatedCodec(vs)
 	activeQuality := state.currentQuality()
 
-	enc, err := d.newSessionEncoder(sessionEncoderSpec{
-		codec: codec, width: width, height: height, quality: activeQuality,
-	})
+	enc, err := d.newSessionEncoder(sessionEncoderSpec{codec: codec, width: width, height: height, quality: activeQuality})
 	if err != nil {
 		return sessionStream{}, err
 	}
@@ -201,12 +195,7 @@ func startSessionSources(ctx context.Context, stream sessionStream) (sessionSour
 		return sessionSources{}, fmt.Errorf("%w: %w", errBrowserDisconnected, err)
 	}
 	stateCh, unsubState := stream.client.WatchState()
-	return sessionSources{
-		frames:      frames,
-		clipboardCh: clipboardCh,
-		stateCh:     stateCh,
-		unsubState:  unsubState,
-	}, nil
+	return sessionSources{frames: frames, clipboardCh: clipboardCh, stateCh: stateCh, unsubState: unsubState}, nil
 }
 
 type streamExitInput struct {
@@ -247,12 +236,17 @@ func (d *Daemon) streamSession(ctx context.Context, stream sessionStream) error 
 	defer src.unsubState()
 
 	pliCh := make(chan struct{}, 1)
+	forceKeyCh := make(chan struct{}, 1)
 	var browserDropped atomic.Bool
 	var wg sync.WaitGroup
 	wg.Go(func() { watchBrowserDrop(streamCtx, stream.client.Done(), &browserDropped, cancel) })
 	wg.Go(func() { d.pumpWorkspaceStates(streamCtx, stream.sess, src.stateCh) })
 	wg.Go(func() { pumpClipboardEvents(streamCtx, stream.sess, src.clipboardCh) })
 
+	var onStatusCheck func(context.Context) error
+	if stream.status != nil {
+		onStatusCheck = stream.status.emitIfChanged
+	}
 	videoErrCh := make(chan error, 1)
 	wg.Go(func() {
 		defer cancel()
@@ -261,19 +255,21 @@ func (d *Daemon) streamSession(ctx context.Context, stream sessionStream) error 
 			frames:           src.frames,
 			enc:              stream.enc,
 			keyFrameRequests: stream.keyFrameRequests,
+			forceKeyRequests: forceKeyCh,
 			pliRequests:      pliCh,
 			bitrateCtrl:      stream.bitrateCtrl,
 			metrics:          stream.metrics,
 			statusInterval:   defaultMetricsEmitInterval,
 			tileDiff:         stream.tileDiff,
-			onStatusCheck:    statusCheckFunc(stream.status),
+			onStatusCheck:    onStatusCheck,
 		})
 	})
 
 	ctrlErr := d.pumpControlMessages(streamCtx, stream.sess, controlHandler{
-		client: stream.client,
-		pliCh:  pliCh,
-		status: stream.status,
+		client:     stream.client,
+		pliCh:      pliCh,
+		forceKeyCh: forceKeyCh,
+		status:     stream.status,
 	})
 	cancel()
 	wg.Wait()
@@ -286,13 +282,6 @@ func (d *Daemon) streamSession(ctx context.Context, stream sessionStream) error 
 	})
 }
 
-func statusCheckFunc(status *sessionStatusTracker) func(context.Context) error {
-	if status == nil {
-		return nil
-	}
-	return status.emitIfChanged
-}
-
 func watchBrowserDrop(ctx context.Context, done <-chan struct{}, dropped *atomic.Bool, cancel context.CancelFunc) {
 	select {
 	case <-done:
@@ -303,9 +292,17 @@ func watchBrowserDrop(ctx context.Context, done <-chan struct{}, dropped *atomic
 }
 
 type controlHandler struct {
-	client *chrome.Client
-	pliCh  chan<- struct{}
-	status *sessionStatusTracker
+	client     *chrome.Client
+	pliCh      chan<- struct{}
+	forceKeyCh chan<- struct{}
+	status     *sessionStatusTracker
+}
+
+func signalNonBlocking(ch chan<- struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
 }
 
 func (d *Daemon) pumpControlMessages(ctx context.Context, sess transport.Session, handler controlHandler) error {
@@ -343,10 +340,7 @@ func (h controlHandler) handle(ctx context.Context, msg protocol.ControlMessage)
 		}
 		return h.client.SetAgentPaused(msg.Takeover.Space, msg.Takeover.Paused)
 	case protocol.MessageTypeRequestKeyFrame:
-		select {
-		case h.pliCh <- struct{}{}:
-		default:
-		}
+		signalNonBlocking(h.pliCh)
 		return nil
 	case protocol.MessageTypeStreamSettings:
 		if msg.StreamSettings == nil || h.status == nil {
@@ -354,10 +348,7 @@ func (h controlHandler) handle(ctx context.Context, msg protocol.ControlMessage)
 		}
 		changed, err := h.status.applyStreamSettings(ctx, *msg.StreamSettings)
 		if err == nil && changed {
-			select {
-			case h.pliCh <- struct{}{}:
-			default:
-			}
+			signalNonBlocking(h.forceKeyCh)
 		}
 		return err
 	default:
@@ -453,7 +444,7 @@ func (d *Daemon) pumpWorkspaceStates(ctx context.Context, sess transport.Session
 				return
 			}
 			d.setLastFocusedPage(state.FocusedPageID)
-			if err := sendWorkspaceState(ctx, sess, state); err != nil {
+			if sendWorkspaceState(ctx, sess, state) != nil {
 				return
 			}
 		}
@@ -461,10 +452,7 @@ func (d *Daemon) pumpWorkspaceStates(ctx context.Context, sess transport.Session
 }
 
 func sendWorkspaceState(ctx context.Context, sess transport.Session, state protocol.WorkspaceState) error {
-	return sess.SendControl(ctx, protocol.ControlMessage{
-		Type:           protocol.MessageTypeWorkspaceState,
-		WorkspaceState: &state,
-	})
+	return sess.SendControl(ctx, protocol.ControlMessage{Type: protocol.MessageTypeWorkspaceState, WorkspaceState: &state})
 }
 
 func pumpClipboardEvents(ctx context.Context, sess transport.Session, texts <-chan string) {
@@ -479,10 +467,8 @@ func pumpClipboardEvents(ctx context.Context, sess transport.Session, texts <-ch
 			if text == "" {
 				continue
 			}
-			if err := sess.SendControl(ctx, protocol.ControlMessage{
-				Type:      protocol.MessageTypeClipboard,
-				Clipboard: &protocol.ClipboardEvent{Text: text},
-			}); err != nil {
+			msg := protocol.ControlMessage{Type: protocol.MessageTypeClipboard, Clipboard: &protocol.ClipboardEvent{Text: text}}
+			if sess.SendControl(ctx, msg) != nil {
 				return
 			}
 		}

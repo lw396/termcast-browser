@@ -82,14 +82,55 @@ type tileDiffSpec struct {
 	tol uint8
 }
 
-type TileDiffEncoder struct {
+type tileAnchor struct {
 	mu       sync.Mutex
-	cfg      TileDiffConfig
-	pngDec   *PNGDecoder
 	refW     int
 	refH     int
 	refData  []byte
 	anchored bool
+}
+
+func (a *tileAnchor) HasAnchor() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.anchored
+}
+
+func (a *tileAnchor) Invalidate() {
+	a.mu.Lock()
+	a.invalidateLocked()
+	a.mu.Unlock()
+}
+
+func (a *tileAnchor) invalidateLocked() {
+	a.anchored = false
+	a.refW = 0
+	a.refH = 0
+	a.refData = nil
+}
+
+func (a *tileAnchor) SetAnchor(frame *Frame) error {
+	packed, err := clonePackedRGBAFrame(frame)
+	if err != nil {
+		return err
+	}
+	a.mu.Lock()
+	a.refW = frame.Width
+	a.refH = frame.Height
+	a.refData = packed
+	a.anchored = true
+	a.mu.Unlock()
+	return nil
+}
+
+func (a *tileAnchor) refViewLocked() tileFrameView {
+	return tileFrameView{width: a.refW, height: a.refH, stride: a.refW * 4, data: a.refData}
+}
+
+type TileDiffEncoder struct {
+	tileAnchor
+	cfg    TileDiffConfig
+	pngDec *PNGDecoder
 }
 
 func NewTileDiffEncoder(cfg TileDiffConfig) *TileDiffEncoder {
@@ -97,39 +138,6 @@ func NewTileDiffEncoder(cfg TileDiffConfig) *TileDiffEncoder {
 		cfg:    normalizeTileDiffConfig(cfg),
 		pngDec: NewPNGDecoder(),
 	}
-}
-
-func (e *TileDiffEncoder) HasAnchor() bool {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.anchored
-}
-
-func (e *TileDiffEncoder) Invalidate() {
-	e.mu.Lock()
-	e.invalidateLocked()
-	e.mu.Unlock()
-}
-
-func (e *TileDiffEncoder) invalidateLocked() {
-	e.anchored = false
-	e.refW = 0
-	e.refH = 0
-	e.refData = nil
-}
-
-func (e *TileDiffEncoder) SetAnchor(frame *Frame) error {
-	packed, err := clonePackedRGBAFrame(frame)
-	if err != nil {
-		return err
-	}
-	e.mu.Lock()
-	e.refW = frame.Width
-	e.refH = frame.Height
-	e.refData = packed
-	e.anchored = true
-	e.mu.Unlock()
-	return nil
 }
 
 func (e *TileDiffEncoder) SetAnchorPNG(pngData []byte) error {
@@ -162,7 +170,7 @@ func (e *TileDiffEncoder) Encode(frame *Frame) (TileDiffResult, error) {
 	}
 
 	cur := tileFrameView{width: frame.Width, height: frame.Height, stride: stride, data: frame.Data}
-	ref := tileFrameView{width: e.refW, height: e.refH, stride: e.refW * 4, data: e.refData}
+	ref := e.refViewLocked()
 	dirty, total := findDirtyTiles(tileDiffSpec{ref: ref, cur: cur, tol: e.cfg.ChannelTolerance}, e.cfg.TileSize)
 	if len(dirty) == 0 {
 		return TileDiffResult{Outcome: TileDiffUnchanged, TotalTiles: total}, nil
@@ -191,49 +199,12 @@ func (e *TileDiffEncoder) Encode(frame *Frame) (TileDiffResult, error) {
 }
 
 type TileDiffDecoder struct {
-	mu       sync.Mutex
-	refW     int
-	refH     int
-	refData  []byte
-	anchored bool
-	closed   atomic.Bool
+	tileAnchor
+	closed atomic.Bool
 }
 
 func NewTileDiffDecoder() *TileDiffDecoder {
 	return &TileDiffDecoder{}
-}
-
-func (d *TileDiffDecoder) HasAnchor() bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.anchored
-}
-
-func (d *TileDiffDecoder) Invalidate() {
-	d.mu.Lock()
-	d.invalidateLocked()
-	d.mu.Unlock()
-}
-
-func (d *TileDiffDecoder) invalidateLocked() {
-	d.anchored = false
-	d.refW = 0
-	d.refH = 0
-	d.refData = nil
-}
-
-func (d *TileDiffDecoder) SetAnchor(frame *Frame) error {
-	packed, err := clonePackedRGBAFrame(frame)
-	if err != nil {
-		return err
-	}
-	d.mu.Lock()
-	d.refW = frame.Width
-	d.refH = frame.Height
-	d.refData = packed
-	d.anchored = true
-	d.mu.Unlock()
-	return nil
 }
 
 func (d *TileDiffDecoder) Decode(pkt *EncodedPacket) (*Frame, error) {
@@ -269,7 +240,7 @@ func (d *TileDiffDecoder) Decode(pkt *EncodedPacket) (*Frame, error) {
 		return nil, err
 	}
 
-	ref := tileFrameView{width: d.refW, height: d.refH, stride: d.refW * 4, data: d.refData}
+	ref := d.refViewLocked()
 	for _, tile := range tiles {
 		compositeTileIntoRef(ref, tile)
 	}

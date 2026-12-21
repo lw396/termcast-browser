@@ -9,16 +9,17 @@ import (
 )
 
 const (
-	defaultMinPLIInterval   = 250 * time.Millisecond
+	// Strictly shorter than the Viewer's minViewerPLIInterval (200ms) so in-flight
+	// duplicates right after a fresh keyframe are suppressed while genuine retries recover immediately.
+	defaultMinPLIInterval   = 160 * time.Millisecond
 	defaultDropRecoverDelay = 120 * time.Millisecond
 )
 
 type recoveryDecision int
 
 const (
-	recoveryNone recoveryDecision = iota
+	recoverySuppressed recoveryDecision = iota
 	recoveryNow
-	recoveryDeferred
 )
 
 type recoveryConfig struct {
@@ -83,11 +84,8 @@ func (r *videoRecoveryState) requestPLI(idleLossless bool) recoveryDecision {
 	if idleLossless {
 		ref = r.lastLosslessAt
 	}
-	if !ref.IsZero() {
-		if elapsed := now.Sub(ref); elapsed < r.minPLIInterval {
-			r.schedule(now.Add(r.minPLIInterval - elapsed))
-			return recoveryDeferred
-		}
+	if !ref.IsZero() && now.Sub(ref) < r.minPLIInterval {
+		return recoverySuppressed
 	}
 	r.cancelPending()
 	return recoveryNow

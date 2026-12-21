@@ -312,12 +312,12 @@ func TestPumpCapturedFramesSlowEncoderRestartDoesNotStepDownBitrate(t *testing.T
 	}
 }
 
-func TestPumpCapturedFramesCoalescesBurstyPLIs(t *testing.T) {
+func TestPumpCapturedFramesSuppressesInFlightPLIBurstAndRecoversOnRetry(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
 	sess := &stubVideoSession{sentCh: make(chan struct{}, 16)}
-	enc := &restartSimEncoder{restartDelay: 170 * time.Millisecond}
+	enc := &restartSimEncoder{restartDelay: 20 * time.Millisecond}
 	frames := make(chan chrome.CapturedFrame, 8)
 	pliCh := make(chan struct{}, 1)
 
@@ -335,29 +335,41 @@ func TestPumpCapturedFramesCoalescesBurstyPLIs(t *testing.T) {
 	frames <- chrome.CapturedFrame{Width: 4, Height: 4, Data: make([]byte, 64), Timestamp: 10 * time.Millisecond}
 	<-sess.sentCh
 
-	// Burst of PLIs spanning longer than a single slow restart must coalesce into ONE recovery keyframe.
+	// Burst of in-flight PLIs within 90ms right after the fresh keyframe must be suppressed (0 extra restarts).
 	for range 5 {
 		select {
 		case pliCh <- struct{}{}:
 		default:
 		}
-		time.Sleep(45 * time.Millisecond)
+		time.Sleep(15 * time.Millisecond)
+	}
+	time.Sleep(180 * time.Millisecond)
+	if got := enc.RestartCount(); got != 1 {
+		t.Fatalf("RestartCount() after in-flight PLI burst = %d, want 1 (no redundant second restart)", got)
 	}
 
+	// A genuine viewer retry PLI arriving after the suppression window triggers ONE immediate recovery,
+	// and immediate follow-up burst PLIs are suppressed.
+	for range 5 {
+		select {
+		case pliCh <- struct{}{}:
+		default:
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
 	select {
 	case <-sess.sentCh:
 	case <-time.After(1500 * time.Millisecond):
-		t.Fatal("timed out waiting for coalesced deferred PLI recovery keyframe")
+		t.Fatal("timed out waiting for post-window PLI recovery keyframe")
 	}
 
-	// No extra runaway restarts after the single recovery keyframe.
-	time.Sleep(250 * time.Millisecond)
+	time.Sleep(220 * time.Millisecond)
 	close(frames)
 	if err := <-done; err != nil {
 		t.Fatalf("pumpCapturedFrames() error = %v", err)
 	}
 	if got := enc.RestartCount(); got != 2 {
-		t.Fatalf("RestartCount() after 5 bursty PLIs = %d, want 2 (1 initial + 1 coalesced recovery)", got)
+		t.Fatalf("RestartCount() after retry PLI burst = %d, want 2 (1 initial + 1 single recovery)", got)
 	}
 }
 
@@ -493,7 +505,8 @@ func TestPumpCapturedFramesIdlePNGPLIBurstAvoidsEncoderRestart(t *testing.T) {
 	frames <- chrome.CapturedFrame{Width: 4, Height: 4, PNG: pngPayload, Timestamp: 20 * time.Millisecond}
 	<-sess.sentCh
 
-	// Fire burst of PLIs while idle on PNG: must resend PNG without invoking lossy encoder.
+	// Wait past the recent-PNG suppression window so the first PLI executes, then burst duplicates.
+	time.Sleep(180 * time.Millisecond)
 	for range 4 {
 		select {
 		case pliCh <- struct{}{}:
@@ -505,6 +518,10 @@ func TestPumpCapturedFramesIdlePNGPLIBurstAvoidsEncoderRestart(t *testing.T) {
 	case <-sess.sentCh:
 	case <-time.After(1500 * time.Millisecond):
 		t.Fatal("timed out waiting for PNG PLI resend")
+	}
+	time.Sleep(200 * time.Millisecond)
+	if got := sess.sentCount(); got != 3 {
+		t.Fatalf("sentCount() after idle PNG PLI burst = %d, want 3 (no redundant PNG resend)", got)
 	}
 
 	if got := enc.encodeCalls.Load(); got != 1 {

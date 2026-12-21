@@ -130,26 +130,39 @@ type FFmpegEncoder struct {
 	closed            bool
 }
 
-func NewFFmpegEncoder(cfg EncoderConfig) (*FFmpegEncoder, error) {
+type resolvedEncoderConfig struct {
+	cfg  EncoderConfig
+	spec codecSpec
+	bin  string
+}
+
+func resolveEncoderConfig(cfg EncoderConfig) (resolvedEncoderConfig, error) {
 	cfg.Codec = cmp.Or(cfg.Codec, DefaultCodec)
 	spec, err := lookupCodecSpec(cfg.Codec)
 	if err != nil {
-		return nil, err
+		return resolvedEncoderConfig{}, err
 	}
 	hwMode, err := ParseHWAccelMode(string(cfg.HWAccel))
 	if err != nil {
-		return nil, err
+		return resolvedEncoderConfig{}, err
 	}
 	quality, err := ParseQualityPreset(string(cfg.Quality))
 	if err != nil {
-		return nil, err
+		return resolvedEncoderConfig{}, err
+	}
+	bin, err := resolveFFmpegBinary(cfg.FFmpegBin)
+	if err != nil {
+		return resolvedEncoderConfig{}, err
 	}
 	cfg.HWAccel = hwMode
 	cfg.Quality = quality
 	cfg.FPS = cmp.Or(cfg.FPS, defaultEncodeFPS)
 	cfg.BitrateKbps = cmp.Or(cfg.BitrateKbps, defaultBitrateKbps)
+	return resolvedEncoderConfig{cfg: cfg, spec: spec, bin: bin}, nil
+}
 
-	bin, err := resolveFFmpegBinary(cfg.FFmpegBin)
+func NewFFmpegEncoder(cfg EncoderConfig) (*FFmpegEncoder, error) {
+	resolved, err := resolveEncoderConfig(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -158,22 +171,19 @@ func NewFFmpegEncoder(cfg EncoderConfig) (*FFmpegEncoder, error) {
 	enc := &FFmpegEncoder{
 		closeCtx:    closeCtx,
 		closeCancel: closeCancel,
-		cfg:         cfg,
-		spec:        spec,
-		bin:         bin,
+		cfg:         resolved.cfg,
+		spec:        resolved.spec,
+		bin:         resolved.bin,
 	}
-	if ShouldProbeHardware(cfg.Codec, hwMode, quality) {
-		enc.hwProbe = ProbeHardwareEncoder(closeCtx, HWProbeOptions{
-			FFmpegBin: bin,
-			Codec:     cfg.Codec,
-		})
+	if ShouldProbeHardware(resolved.cfg.Codec, resolved.cfg.HWAccel, resolved.cfg.Quality) {
+		enc.hwProbe = ProbeHardwareEncoder(closeCtx, HWProbeOptions{FFmpegBin: resolved.bin, Codec: resolved.cfg.Codec})
 		enc.hwProbed = true
 	}
 	enc.applySelectionLocked()
 	enc.policyDirty = false
 
-	if cfg.Width > 0 && cfg.Height > 0 {
-		w, h := enc.targetDimsLocked(cfg.Width, cfg.Height)
+	if resolved.cfg.Width > 0 && resolved.cfg.Height > 0 {
+		w, h := enc.targetDimsLocked(resolved.cfg.Width, resolved.cfg.Height)
 		if err := enc.startWithFallbackLocked(w, h); err != nil {
 			closeCancel()
 			return nil, err
@@ -280,15 +290,11 @@ func (e *FFmpegEncoder) startWithFallbackLocked(width, height int) error {
 	if err == nil || !e.usingHW {
 		return err
 	}
-	e.switchToSoftwareLocked()
-	return e.startLocked(width, height)
-}
-
-func (e *FFmpegEncoder) switchToSoftwareLocked() {
 	e.hwFailed = true
 	e.usingHW = false
 	e.videoEncoder = e.spec.softwareEncoder
 	e.vaapiDevice = ""
+	return e.startLocked(width, height)
 }
 
 func (e *FFmpegEncoder) RequestKeyFrame() {
@@ -337,7 +343,15 @@ func (e *FFmpegEncoder) startLocked(width, height int) error {
 		e.proc = nil
 	}
 
-	args := e.buildEncoderArgs(width, height)
+	args := buildVideoEncoderArgs(videoArgsSpec{
+		encoder:     e.videoEncoder,
+		vaapiDevice: e.vaapiDevice,
+		width:       width,
+		height:      height,
+		fps:         e.cfg.FPS,
+		bitrateKbps: e.cfg.BitrateKbps,
+		container:   e.spec.container,
+	})
 	proc, err := startFFmpegProc("encoder", e.bin, args)
 	if err != nil {
 		return err
@@ -371,18 +385,6 @@ func (e *FFmpegEncoder) readEncodedFrameLocked() (codedFrame, error) {
 		coded.data = combined
 	}
 	return coded, nil
-}
-
-func (e *FFmpegEncoder) buildEncoderArgs(width, height int) []string {
-	return buildVideoEncoderArgs(videoArgsSpec{
-		encoder:     e.videoEncoder,
-		vaapiDevice: e.vaapiDevice,
-		width:       width,
-		height:      height,
-		fps:         e.cfg.FPS,
-		bitrateKbps: e.cfg.BitrateKbps,
-		container:   e.spec.container,
-	})
 }
 
 func startFFmpegProc(role, bin string, args []string) (*ffmpegProc, error) {

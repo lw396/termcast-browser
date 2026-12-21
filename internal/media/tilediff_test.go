@@ -11,8 +11,8 @@ import (
 	"github.com/lw396/termcast-browser/internal/media"
 )
 
-func makeSolidRGBAFrame(w, h int, c color.RGBA, ts time.Duration) *media.Frame {
-	data := make([]byte, w*h*4)
+func makeSolidRGBAFrame(size image.Point, c color.RGBA, ts time.Duration) *media.Frame {
+	data := make([]byte, size.X*size.Y*4)
 	for i := 0; i < len(data); i += 4 {
 		data[i] = c.R
 		data[i+1] = c.G
@@ -20,9 +20,9 @@ func makeSolidRGBAFrame(w, h int, c color.RGBA, ts time.Duration) *media.Frame {
 		data[i+3] = c.A
 	}
 	return &media.Frame{
-		Width:     w,
-		Height:    h,
-		Stride:    w * 4,
+		Width:     size.X,
+		Height:    size.Y,
+		Stride:    size.X * 4,
 		Format:    media.PixelFormatRGBA,
 		Data:      data,
 		Timestamp: ts,
@@ -57,7 +57,8 @@ func TestTileDiffRoundTripWithNonAlignedDimensions(t *testing.T) {
 	corner := color.RGBA{R: 60, G: 180, B: 75, A: 255}
 
 	// 150x100 partitions into 3x2 = 6 tiles of 64x64 with partial edge tiles (22x64, 64x36, 22x36).
-	anchor := makeSolidRGBAFrame(150, 100, bg, 10*time.Millisecond)
+	size := image.Pt(150, 100)
+	anchor := makeSolidRGBAFrame(size, bg, 10*time.Millisecond)
 	enc := media.NewTileDiffEncoder(media.TileDiffConfig{TileSize: 64, MotionThreshold: 0.4})
 	dec := media.NewTileDiffDecoder()
 	t.Cleanup(func() { _ = dec.Close() })
@@ -70,7 +71,7 @@ func TestTileDiffRoundTripWithNonAlignedDimensions(t *testing.T) {
 	}
 
 	// Mutate a localized box in the bottom-right partial edge tile (tx=2, ty=1).
-	next := makeSolidRGBAFrame(150, 100, bg, 20*time.Millisecond)
+	next := makeSolidRGBAFrame(size, bg, 20*time.Millisecond)
 	fillFrameRect(next, image.Rect(130, 70, 148, 95), corner)
 
 	res, err := enc.Encode(next)
@@ -96,7 +97,7 @@ func TestTileDiffRoundTripWithNonAlignedDimensions(t *testing.T) {
 	}
 
 	// Second localized update in top-left tile preserves the earlier bottom-right update.
-	next2 := makeSolidRGBAFrame(150, 100, bg, 30*time.Millisecond)
+	next2 := makeSolidRGBAFrame(size, bg, 30*time.Millisecond)
 	fillFrameRect(next2, image.Rect(130, 70, 148, 95), corner)
 	fillFrameRect(next2, image.Rect(8, 12, 24, 28), accent)
 
@@ -134,7 +135,7 @@ func TestTileDiffNoiseToleranceAndPNGAnchor(t *testing.T) {
 	}
 
 	// Minor JPEG-like channel jitter (<= DefaultTileChannelTolerance) across all tiles is ignored.
-	noisy := makeSolidRGBAFrame(128, 128, color.RGBA{R: 104, G: 116, B: 145, A: 255}, 15*time.Millisecond)
+	noisy := makeSolidRGBAFrame(image.Pt(128, 128), color.RGBA{R: 104, G: 116, B: 145, A: 255}, 15*time.Millisecond)
 	resNoisy, err := enc.Encode(noisy)
 	if err != nil {
 		t.Fatalf("Encode(noisy) error = %v", err)
@@ -160,7 +161,8 @@ func TestTileDiffFallbackAndAnchorInvalidationOnMotionAndResize(t *testing.T) {
 	enc := media.NewTileDiffEncoder(media.TileDiffConfig{TileSize: 64, MotionThreshold: 0.35})
 
 	// Without anchor, Encode falls back to video.
-	f0 := makeSolidRGBAFrame(128, 128, bg, time.Millisecond)
+	size := image.Pt(128, 128)
+	f0 := makeSolidRGBAFrame(size, bg, time.Millisecond)
 	res0, err := enc.Encode(f0)
 	if err != nil || res0.Outcome != media.TileDiffFallbackVideo {
 		t.Fatalf("Encode(unanchored) = (%+v, %v), want FallbackVideo", res0, err)
@@ -170,7 +172,7 @@ func TestTileDiffFallbackAndAnchorInvalidationOnMotionAndResize(t *testing.T) {
 	if err := enc.SetAnchor(f0); err != nil {
 		t.Fatalf("SetAnchor() error = %v", err)
 	}
-	large := makeSolidRGBAFrame(128, 128, bg, 2*time.Millisecond)
+	large := makeSolidRGBAFrame(size, bg, 2*time.Millisecond)
 	fillFrameRect(large, image.Rect(0, 0, 128, 64), fg)
 	resLarge, err := enc.Encode(large)
 	if err != nil || resLarge.Outcome != media.TileDiffFallbackVideo || resLarge.DirtyTiles != 2 {
@@ -184,7 +186,7 @@ func TestTileDiffFallbackAndAnchorInvalidationOnMotionAndResize(t *testing.T) {
 	if err := enc.SetAnchor(f0); err != nil {
 		t.Fatalf("SetAnchor() error = %v", err)
 	}
-	resized := makeSolidRGBAFrame(192, 128, bg, 3*time.Millisecond)
+	resized := makeSolidRGBAFrame(image.Pt(192, 128), bg, 3*time.Millisecond)
 	resResize, err := enc.Encode(resized)
 	if err != nil || resResize.Outcome != media.TileDiffFallbackVideo {
 		t.Fatalf("Encode(resized) = (%+v, %v), want FallbackVideo", resResize, err)
@@ -195,10 +197,11 @@ func TestTileDiffFallbackAndAnchorInvalidationOnMotionAndResize(t *testing.T) {
 }
 
 func TestTileDiffDecoderAwaitingAnchorAndCorruptPacketIsolation(t *testing.T) {
+	size := image.Pt(128, 128)
 	bg := color.RGBA{R: 30, G: 60, B: 90, A: 255}
 	fg := color.RGBA{R: 250, G: 100, B: 50, A: 255}
-	anchor := makeSolidRGBAFrame(128, 128, bg, time.Millisecond)
-	changed := makeSolidRGBAFrame(128, 128, bg, 2*time.Millisecond)
+	anchor := makeSolidRGBAFrame(size, bg, time.Millisecond)
+	changed := makeSolidRGBAFrame(size, bg, 2*time.Millisecond)
 	fillFrameRect(changed, image.Rect(0, 0, 16, 16), fg)
 
 	enc := media.NewTileDiffEncoder(media.TileDiffConfig{TileSize: 64, MotionThreshold: 0.5})
@@ -216,7 +219,7 @@ func TestTileDiffDecoderAwaitingAnchorAndCorruptPacketIsolation(t *testing.T) {
 	}
 
 	// Decoding with mismatched dimensions invalidates anchor and returns ErrAwaitingKeyFrame.
-	if err := dec.SetAnchor(makeSolidRGBAFrame(64, 64, bg, time.Millisecond)); err != nil {
+	if err := dec.SetAnchor(makeSolidRGBAFrame(image.Pt(64, 64), bg, time.Millisecond)); err != nil {
 		t.Fatalf("SetAnchor(64x64) error = %v", err)
 	}
 	if _, err := dec.Decode(res.Packet); !errors.Is(err, media.ErrAwaitingKeyFrame) {

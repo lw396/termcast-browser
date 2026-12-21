@@ -116,7 +116,7 @@ func (v *viewerRuntime) openSettingsModal() {
 	v.settings.modal.SetWinSize(ws)
 	v.settings.modal.SetStatus(status)
 	v.settings.modal.SetItems(items)
-	v.lastModalDiagRefresh = time.Now()
+	v.recordModalDiagSnapshotLocked(status.Pipeline)
 	_ = v.settings.modal.Render()
 }
 
@@ -224,8 +224,43 @@ func (v *viewerRuntime) refreshSettingsModalLocked() {
 	v.settings.modal.SetWinSize(ws)
 	v.settings.modal.SetStatus(status)
 	v.settings.modal.SetItems(items)
-	v.lastModalDiagRefresh = time.Now()
+	v.recordModalDiagSnapshotLocked(status.Pipeline)
 	_ = v.settings.modal.Render()
+}
+
+func (v *viewerRuntime) recordModalDiagSnapshotLocked(p term.PipelineDiagnostics) {
+	v.lastModalDiagRefresh = time.Now()
+	v.lastModalFPS = p.FPS
+	v.lastModalFrames = p.FramesDecoded
+}
+
+func (v *viewerRuntime) watchModalDiagnostics(ctx context.Context) {
+	ticker := time.NewTicker(modalDiagRefreshInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			v.refreshSettingsModalIfDiagChanged()
+		}
+	}
+}
+
+func (v *viewerRuntime) refreshSettingsModalIfDiagChanged() {
+	if !v.isSettingsOpen() {
+		return
+	}
+	v.renderMu.Lock()
+	defer v.renderMu.Unlock()
+	if !v.isSettingsOpen() {
+		return
+	}
+	snap := v.metrics.snapshot()
+	if snap.FPS == v.lastModalFPS && snap.FramesDecoded == v.lastModalFrames {
+		return
+	}
+	v.refreshSettingsModalLocked()
 }
 
 func (v *viewerRuntime) handleSettingsInputEvent(ctx context.Context, ev term.InputEvent) {
@@ -314,7 +349,6 @@ func (v *viewerRuntime) settingsStatusLocked() term.SettingsStatus {
 		dpr = term.ResolveDPR(v.winSize, v.dprOverride)
 	}
 	codec := cmp.Or(v.settings.daemonStatus.Codec, v.settings.negotiatedCodec)
-	vsnap := v.metrics.snapshot()
 	return term.SettingsStatus{
 		Transport:      cmp.Or(v.settings.transportMode, v.settings.baseTransport),
 		Target:         v.settings.targetHost,
@@ -332,15 +366,8 @@ func (v *viewerRuntime) settingsStatusLocked() term.SettingsStatus {
 		ProfileDir:     v.settings.daemonStatus.ProfileDir,
 		Workspace:      formatWorkspaceLabel(v.focusedPage),
 		Pipeline: term.PipelineDiagnostics{
-			Host:          v.settings.daemonStatus.Pipeline,
-			FramesDecoded: vsnap.FramesDecoded,
-			DecodeMs:      vsnap.DecodeMs,
-			RenderMs:      vsnap.RenderMs,
-			HasDecode:     vsnap.HasDecode,
-			HasRender:     vsnap.HasRender,
-			FPS:           vsnap.FPS,
-			ActiveMode:    vsnap.ActiveMode,
-			CodecFrames:   vsnap.CodecFrames,
+			Host:                  v.settings.daemonStatus.Pipeline,
+			ViewerPipelineMetrics: v.metrics.snapshot(),
 		},
 	}
 }

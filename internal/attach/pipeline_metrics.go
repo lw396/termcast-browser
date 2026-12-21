@@ -5,6 +5,8 @@ import (
 	"math"
 	"sync"
 	"time"
+
+	"github.com/lw396/termcast-browser/internal/term"
 )
 
 const (
@@ -13,17 +15,6 @@ const (
 	viewerMinFPSSpan  = 250 * time.Millisecond
 	viewerFPSRingSize = 256
 )
-
-type viewerPipelineSnapshot struct {
-	FramesDecoded uint64
-	DecodeMs      float64
-	RenderMs      float64
-	HasDecode     bool
-	HasRender     bool
-	FPS           float64
-	ActiveMode    string
-	CodecFrames   map[string]uint64
-}
 
 type viewerEWMA struct {
 	value       float64
@@ -124,14 +115,14 @@ func (m *viewerPipelineMetrics) reset() {
 	clear(m.codecFrames)
 }
 
-func (m *viewerPipelineMetrics) snapshot() viewerPipelineSnapshot {
+func (m *viewerPipelineMetrics) snapshot() term.ViewerPipelineMetrics {
 	if m == nil {
-		return viewerPipelineSnapshot{}
+		return term.ViewerPipelineMetrics{}
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	return viewerPipelineSnapshot{
+	return term.ViewerPipelineMetrics{
 		FramesDecoded: m.framesDecoded,
 		DecodeMs:      m.decodeEWMA.roundedMs(),
 		RenderMs:      m.renderEWMA.roundedMs(),

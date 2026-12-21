@@ -389,6 +389,9 @@ exec %q "$@"
 	// Verify initial frame streams cleanly after hardware probe fallback.
 	waitForDecodedFrameSize(t, ctx, decodedStream{sess: sess, dec: dec1}, frameSize{320, 240})
 
+	// Wait past the recent-keyframe in-flight PLI suppression window before requesting mid-stream recovery.
+	time.Sleep(200 * time.Millisecond)
+
 	// Spin up a fresh decoder mid-stream and send request_keyframe (PLI) to recover immediately.
 	dec2, err := media.NewFFmpegDecoder(media.DecoderConfig{Codec: media.CodecH264, FFmpegBin: realFFmpeg})
 	if err != nil {

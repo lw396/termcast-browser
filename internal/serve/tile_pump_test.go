@@ -14,8 +14,13 @@ import (
 	"github.com/lw396/termcast-browser/internal/transport"
 )
 
-func makeServeSolidRGBA(w, h int, c color.RGBA) []byte {
-	data := make([]byte, w*h*4)
+type rgbaCanvas struct {
+	data  []byte
+	width int
+}
+
+func makeServeSolidRGBA(size image.Point, c color.RGBA) []byte {
+	data := make([]byte, size.X*size.Y*4)
 	for i := 0; i < len(data); i += 4 {
 		data[i] = c.R
 		data[i+1] = c.G
@@ -25,22 +30,22 @@ func makeServeSolidRGBA(w, h int, c color.RGBA) []byte {
 	return data
 }
 
-func paintServeRect(data []byte, w int, rect image.Rectangle, c color.RGBA) {
+func paintServeRect(canvas rgbaCanvas, rect image.Rectangle, c color.RGBA) {
 	for y := rect.Min.Y; y < rect.Max.Y; y++ {
 		for x := rect.Min.X; x < rect.Max.X; x++ {
-			off := (y*w + x) * 4
-			data[off] = c.R
-			data[off+1] = c.G
-			data[off+2] = c.B
-			data[off+3] = c.A
+			off := (y*canvas.width + x) * 4
+			canvas.data[off] = c.R
+			canvas.data[off+1] = c.G
+			canvas.data[off+2] = c.B
+			canvas.data[off+3] = c.A
 		}
 	}
 }
 
-func encodeServeSolidPNG(t *testing.T, w, h int, c color.RGBA) []byte {
+func encodeServeSolidPNG(t *testing.T, size image.Point, c color.RGBA) []byte {
 	t.Helper()
-	img := image.NewRGBA(image.Rect(0, 0, w, h))
-	copy(img.Pix, makeServeSolidRGBA(w, h, c))
+	img := image.NewRGBA(image.Rect(0, 0, size.X, size.Y))
+	copy(img.Pix, makeServeSolidRGBA(size, c))
 	var buf bytes.Buffer
 	if err := png.Encode(&buf, img); err != nil {
 		t.Fatalf("png.Encode() error = %v", err)
@@ -68,13 +73,14 @@ func TestPumpCapturedFramesTileDiffBypassAndVideoModeSwitch(t *testing.T) {
 		})
 	}()
 
+	size := image.Pt(128, 128)
 	bg := color.RGBA{R: 30, G: 60, B: 90, A: 255}
 	spot := color.RGBA{R: 230, G: 25, B: 75, A: 255}
 	full := color.RGBA{R: 245, G: 130, B: 49, A: 255}
-	pngBytes := encodeServeSolidPNG(t, 128, 128, bg)
+	pngBytes := encodeServeSolidPNG(t, size, bg)
 
 	// 1. Initial motion frame before any PNG anchor goes through video encoder.
-	frames <- chrome.CapturedFrame{Width: 128, Height: 128, Data: makeServeSolidRGBA(128, 128, bg), Timestamp: 10 * time.Millisecond}
+	frames <- chrome.CapturedFrame{Width: 128, Height: 128, Data: makeServeSolidRGBA(size, bg), Timestamp: 10 * time.Millisecond}
 	<-sess.sentCh
 	if got := enc.encodeCalls.Load(); got != 1 {
 		t.Fatalf("encodeCalls after initial motion = %d, want 1", got)
@@ -88,8 +94,8 @@ func TestPumpCapturedFramesTileDiffBypassAndVideoModeSwitch(t *testing.T) {
 	}
 
 	// 3. Localized change (1 of 4 tiles = 25% <= 35%) transmits CodecTile and bypasses video encoder.
-	small := makeServeSolidRGBA(128, 128, bg)
-	paintServeRect(small, 128, image.Rect(8, 8, 24, 24), spot)
+	small := makeServeSolidRGBA(size, bg)
+	paintServeRect(rgbaCanvas{data: small, width: 128}, image.Rect(8, 8, 24, 24), spot)
 	frames <- chrome.CapturedFrame{Width: 128, Height: 128, Data: small, Timestamp: 30 * time.Millisecond}
 	<-sess.sentCh
 	if got := enc.encodeCalls.Load(); got != 1 {
@@ -97,7 +103,7 @@ func TestPumpCapturedFramesTileDiffBypassAndVideoModeSwitch(t *testing.T) {
 	}
 
 	// 4. Large-area motion (>35%) switches cleanly back to video encoder with a fresh keyframe.
-	frames <- chrome.CapturedFrame{Width: 128, Height: 128, Data: makeServeSolidRGBA(128, 128, full), Timestamp: 40 * time.Millisecond}
+	frames <- chrome.CapturedFrame{Width: 128, Height: 128, Data: makeServeSolidRGBA(size, full), Timestamp: 40 * time.Millisecond}
 	<-sess.sentCh
 	if got := enc.encodeCalls.Load(); got != 2 {
 		t.Fatalf("encodeCalls after large motion = %d, want 2", got)
@@ -168,13 +174,17 @@ func TestPumpCapturedFramesTileDiffPLIRecoversWithFullKeyFrame(t *testing.T) {
 		})
 	}()
 
+	size := image.Pt(128, 128)
 	bg := color.RGBA{R: 10, G: 20, B: 30, A: 255}
 	spot := color.RGBA{R: 250, G: 250, B: 0, A: 255}
-	frames <- chrome.CapturedFrame{Width: 128, Height: 128, PNG: encodeServeSolidPNG(t, 128, 128, bg), Timestamp: 10 * time.Millisecond}
+	frames <- chrome.CapturedFrame{Width: 128, Height: 128, PNG: encodeServeSolidPNG(t, size, bg), Timestamp: 10 * time.Millisecond}
 	<-sess.sentCh
 
-	small := makeServeSolidRGBA(128, 128, bg)
-	paintServeRect(small, 128, image.Rect(0, 0, 20, 20), spot)
+	// Duplicate in-flight PLI immediately after fresh PNG is suppressed and preserves the tile anchor.
+	pliReqs <- struct{}{}
+
+	small := makeServeSolidRGBA(size, bg)
+	paintServeRect(rgbaCanvas{data: small, width: 128}, image.Rect(0, 0, 20, 20), spot)
 	frames <- chrome.CapturedFrame{Width: 128, Height: 128, Data: small, Timestamp: 20 * time.Millisecond}
 	<-sess.sentCh
 
@@ -192,6 +202,9 @@ func TestPumpCapturedFramesTileDiffPLIRecoversWithFullKeyFrame(t *testing.T) {
 	sess.mu.Unlock()
 	if len(sent) != 3 {
 		t.Fatalf("sent %d packets, want 3", len(sent))
+	}
+	if sent[1].Codec != string(media.CodecTile) {
+		t.Fatalf("sent[1].Codec = %q, want tile (suppressed PLI must not invalidate tile anchor)", sent[1].Codec)
 	}
 	if sent[2].Codec != string(media.CodecH264) || !sent[2].KeyFrame {
 		t.Fatalf("PLI recovery packet = {Codec:%q KeyFrame:%v}, want h264 keyframe", sent[2].Codec, sent[2].KeyFrame)
@@ -227,6 +240,7 @@ func TestPumpCapturedFramesTileDiffRecordsPipelineMetricsAndNoFalseBitrateStepDo
 		})
 	}()
 
+	frameSize := image.Pt(frameW, frameH)
 	bg := color.RGBA{R: 15, G: 30, B: 45, A: 255}
 	spot := color.RGBA{R: 220, G: 50, B: 50, A: 255}
 	full := color.RGBA{R: 50, G: 200, B: 80, A: 255}
@@ -235,15 +249,15 @@ func TestPumpCapturedFramesTileDiffRecordsPipelineMetricsAndNoFalseBitrateStepDo
 	frames <- chrome.CapturedFrame{
 		Width:      frameW,
 		Height:     frameH,
-		PNG:        encodeServeSolidPNG(t, frameW, frameH, bg),
+		PNG:        encodeServeSolidPNG(t, frameSize, bg),
 		Timestamp:  10 * time.Millisecond,
 		CapturedAt: time.Now().Add(-3 * time.Millisecond),
 	}
 	<-sess.sentCh
 
 	// 2. Small update encodes as CodecTile and records tile metrics.
-	small := makeServeSolidRGBA(frameW, frameH, bg)
-	paintServeRect(small, frameW, image.Rect(4, 4, 24, 24), spot)
+	small := makeServeSolidRGBA(frameSize, bg)
+	paintServeRect(rgbaCanvas{data: small, width: frameW}, image.Rect(4, 4, 24, 24), spot)
 	frames <- chrome.CapturedFrame{
 		Width:      frameW,
 		Height:     frameH,
@@ -258,7 +272,7 @@ func TestPumpCapturedFramesTileDiffRecordsPipelineMetricsAndNoFalseBitrateStepDo
 	frames <- chrome.CapturedFrame{
 		Width:      frameW,
 		Height:     frameH,
-		Data:       makeServeSolidRGBA(frameW, frameH, full),
+		Data:       makeServeSolidRGBA(frameSize, full),
 		Timestamp:  30 * time.Millisecond,
 		CapturedAt: time.Now().Add(-2 * time.Millisecond),
 	}
@@ -266,7 +280,7 @@ func TestPumpCapturedFramesTileDiffRecordsPipelineMetricsAndNoFalseBitrateStepDo
 	frames <- chrome.CapturedFrame{
 		Width:      frameW,
 		Height:     frameH,
-		Data:       makeServeSolidRGBA(frameW, frameH, full),
+		Data:       makeServeSolidRGBA(frameSize, full),
 		Timestamp:  40 * time.Millisecond,
 		CapturedAt: time.Now().Add(-2 * time.Millisecond),
 	}
@@ -316,15 +330,16 @@ func TestPumpCapturedFramesTileDropInvalidatesAnchorAndRecoversWithKeyFrame(t *t
 		})
 	}()
 
+	size := image.Pt(128, 128)
 	bg := color.RGBA{R: 12, G: 24, B: 36, A: 255}
 	spot := color.RGBA{R: 240, G: 180, B: 20, A: 255}
-	frames <- chrome.CapturedFrame{Width: 128, Height: 128, PNG: encodeServeSolidPNG(t, 128, 128, bg), Timestamp: 10 * time.Millisecond}
+	frames <- chrome.CapturedFrame{Width: 128, Height: 128, PNG: encodeServeSolidPNG(t, size, bg), Timestamp: 10 * time.Millisecond}
 	<-sess.sentCh
 
 	// Drop occurs on a CodecTile frame: tile anchor must invalidate and drop recovery must emit a video keyframe.
 	sess.dropped.Add(1)
-	small := makeServeSolidRGBA(128, 128, bg)
-	paintServeRect(small, 128, image.Rect(0, 0, 20, 20), spot)
+	small := makeServeSolidRGBA(size, bg)
+	paintServeRect(rgbaCanvas{data: small, width: 128}, image.Rect(0, 0, 20, 20), spot)
 	frames <- chrome.CapturedFrame{Width: 128, Height: 128, Data: small, Timestamp: 20 * time.Millisecond}
 	<-sess.sentCh
 

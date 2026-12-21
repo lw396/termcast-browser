@@ -69,7 +69,7 @@ func TestSettingsModalRendersFullPipelineDiagnosticsAndFits24Rows(t *testing.T) 
 		"dec 1.1ms · ren 0.7ms",
 		"24.5 fps",
 		"1/16 · drop 2",
-		"h264:42 png:3",
+		"h264 (h264:42 png:3)",
 		"Preferences",
 		"Reset to Defaults",
 		"Esc Close",
@@ -123,10 +123,54 @@ func TestSettingsModalRendersViewerOnlyDiagnosticsForOlderDaemon(t *testing.T) {
 		"Host",
 		"dec 0.05ms · ren 1.3ms",
 		"12.0 fps",
-		"h264:12",
+		"h264 (h264:12)",
 	} {
 		if !strings.Contains(plain, want) {
 			t.Fatalf("viewer-only modal missing %q:\n%s", want, plain)
 		}
+	}
+}
+
+func TestSettingsModalActiveModeTransitionsWithNonZeroCounts(t *testing.T) {
+	counts := map[string]uint64{"h264": 42, "png": 3, "tile": 5}
+	for _, tc := range []struct {
+		mode string
+		want string
+	}{
+		{mode: "h264", want: "h264 (h264:42 png:3 tile:5)"},
+		{mode: "png", want: "png (h264:42 png:3 tile:5)"},
+		{mode: "tile", want: "tile (h264:42 png:3 tile:5)"},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			var out bytes.Buffer
+			m := term.NewSettingsModal(&out)
+			m.SetWinSize(term.WinSize{Cols: 80, Rows: 24})
+			m.SetStatus(term.SettingsStatus{
+				Transport: "QUIC",
+				Codec:     "h264",
+				Pipeline: term.PipelineDiagnostics{
+					Host: &protocol.PipelineMetrics{
+						FramesSent:  50,
+						ActiveMode:  tc.mode,
+						CodecFrames: counts,
+					},
+					FramesDecoded: 50,
+					HasDecode:     true,
+					FPS:           15.0,
+				},
+			})
+			if err := m.Render(); err != nil {
+				t.Fatalf("Render() error = %v", err)
+			}
+			plain := stripANSI(out.String())
+			if !strings.Contains(plain, tc.want) {
+				t.Fatalf("80-col modal missing %q:\n%s", tc.want, plain)
+			}
+			for row, line := range parseCursorRows(out.String()) {
+				if w := utf8.RuneCountInString(line); w > 80 {
+					t.Fatalf("row %d rune width %d exceeds 80: %q", row, w, line)
+				}
+			}
+		})
 	}
 }

@@ -176,7 +176,7 @@ func TestMixedDecoderTileDiffAnchorCompositeAndVideoInvalidation(t *testing.T) {
 	if err := tileEnc.SetAnchorPNG(pngBytes); err != nil {
 		t.Fatalf("tileEnc.SetAnchorPNG() error = %v", err)
 	}
-	updated := makeSolidRGBAFrame(128, 128, bg, 25*time.Millisecond)
+	updated := makeSolidRGBAFrame(image.Pt(128, 128), bg, 25*time.Millisecond)
 	fillFrameRect(updated, image.Rect(10, 10, 30, 30), spot)
 	res, err := tileEnc.Encode(updated)
 	if err != nil || res.Outcome != media.TileDiffEncoded {

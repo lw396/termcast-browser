@@ -93,7 +93,7 @@ case " $* " in
     exit 1
     ;;
   *" -c:v h264_vaapi "*)
-    exec %q -hide_banner -loglevel error -f rawvideo -pix_fmt rgba -s 160x128 -r 30 -i pipe:0 -frames:v 1 -c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p -f flv pipe:1
+    exec %q -hide_banner -loglevel error -f rawvideo -pix_fmt rgba -s 160x128 -r 30 -i pipe:0 -frames:v 1 -c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p -flush_packets 1 -f flv pipe:1
     ;;
 esac
 exit 1
@@ -290,11 +290,12 @@ case " $* " in
   *" -c:v h264_nvenc "*|*" -c:v h264_videotoolbox "*)
     case " $* " in
       *" -frames:v 1 "*)
-        exec %q -hide_banner -loglevel error -f rawvideo -pix_fmt rgba -s 160x128 -r 30 -i pipe:0 -frames:v 1 -c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p -f flv pipe:1
+        exec %q -hide_banner -loglevel error -f rawvideo -pix_fmt rgba -s 160x128 -r 30 -i pipe:0 -frames:v 1 -c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p -flush_packets 1 -f flv pipe:1
         ;;
       *)
         # Succeed for 1 streaming frame, then exit to simulate a mid-stream hardware crash on frame 2.
-        exec %q -hide_banner -loglevel error -f rawvideo -pix_fmt rgba -s 128x96 -r 30 -i pipe:0 -frames:v 1 -c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p -f flv pipe:1
+        head -c 49152 | %q -hide_banner -loglevel error -f rawvideo -pix_fmt rgba -s 128x96 -r 30 -i pipe:0 -frames:v 1 -c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p -flush_packets 1 -f flv pipe:1
+        exit $?
         ;;
     esac
     ;;

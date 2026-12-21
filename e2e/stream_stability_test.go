@@ -50,7 +50,7 @@ func TestE2EStreamStabilityContinuousAnimationResizeScrollAndCleanExitOverPTY(t 
 	vt := NewVirtualKittyTerminal(viewer, VirtualKittyConfig{SupportSHM: true, SupportFile: true})
 
 	// 1. Continuous animation streams uninterrupted to POSIX SHM (t=s) at 640x440.
-	waitForAnimatedSHMPhases(t, vt, image.Pt(640, 440), 2)
+	waitForAnimatedSHMPhases(t, vt, animatedSHMExpect{size: image.Pt(640, 440), minPhases: 2})
 
 	// 2. Drive continuous scrolling while animation runs.
 	for range 6 {
@@ -71,18 +71,18 @@ func TestE2EStreamStabilityContinuousAnimationResizeScrollAndCleanExitOverPTY(t 
 		}
 		return context.DeadlineExceeded
 	})
-	waitForAnimatedSHMPhases(t, vt, image.Pt(640, 440), 2)
+	waitForAnimatedSHMPhases(t, vt, animatedSHMExpect{size: image.Pt(640, 440), minPhases: 2})
 
 	// 3. Resize viewport twice and verify continuous SHM delivery without wedging the encoder.
 	if err := viewer.Resize(pty.Winsize{Cols: 100, Rows: 28, X: 800, Y: 560}); err != nil {
 		t.Fatalf("Resize(800x560) error = %v", err)
 	}
-	waitForAnimatedSHMPhases(t, vt, image.Pt(800, 520), 2)
+	waitForAnimatedSHMPhases(t, vt, animatedSHMExpect{size: image.Pt(800, 520), minPhases: 2})
 
 	if err := viewer.Resize(pty.Winsize{Cols: 80, Rows: 24, X: 640, Y: 480}); err != nil {
 		t.Fatalf("Resize(640x480) error = %v", err)
 	}
-	waitForAnimatedSHMPhases(t, vt, image.Pt(640, 440), 2)
+	waitForAnimatedSHMPhases(t, vt, animatedSHMExpect{size: image.Pt(640, 440), minPhases: 2})
 
 	// 4. Verify bounded encoder subprocess spawns (no runaway restart storm).
 	spawns := countEncoderSpawns(shim.ReadLog(t))
@@ -133,11 +133,12 @@ func TestE2EStreamStabilityBurstyPLICoalescingAndRecovery(t *testing.T) {
 	}
 	defer dec1.Close()
 
-	// Wait for active H.264 stream.
+	// Wait for active H.264 stream and let the initial-keyframe suppression window elapse.
 	waitForDecodedH264Frame(t, ctx, sess, dec1)
+	time.Sleep(220 * time.Millisecond)
 	beforeSpawns := countEncoderSpawns(shim.ReadLog(t))
 
-	// Send a burst of 6 PLIs while swapping to a fresh decoder.
+	// Send a 90ms burst of 6 PLIs while swapping to a fresh decoder.
 	dec2, err := media.NewFFmpegDecoder(media.DecoderConfig{Codec: media.CodecH264, FFmpegBin: realFFmpeg})
 	if err != nil {
 		t.Fatalf("NewFFmpegDecoder(2) error = %v", err)
@@ -159,12 +160,12 @@ func TestE2EStreamStabilityBurstyPLICoalescingAndRecovery(t *testing.T) {
 		t.Fatalf("recovered PLI frame size = %dx%d, want 320x240", frame.Width, frame.Height)
 	}
 
-	// Give the daemon a brief moment to settle, then confirm the 6 bursty PLIs coalesced cleanly.
+	// Give the daemon a brief moment to settle, then confirm the 90ms PLI burst triggered at most 1 restart.
 	time.Sleep(300 * time.Millisecond)
 	afterSpawns := countEncoderSpawns(shim.ReadLog(t))
 	delta := afterSpawns - beforeSpawns
-	if delta > 2 {
-		t.Fatalf("6 bursty PLIs caused %d encoder restarts (before=%d after=%d), want <= 2\nlog:\n%s",
+	if delta > 1 {
+		t.Fatalf("6 bursty PLIs caused %d encoder restarts (before=%d after=%d), want <= 1\nlog:\n%s",
 			delta, beforeSpawns, afterSpawns, shim.ReadLog(t))
 	}
 }

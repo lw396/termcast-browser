@@ -130,7 +130,12 @@ func dominantPrimaryChannel(c color.RGBA) string {
 	return ""
 }
 
-func waitForAnimatedSHMPhases(t *testing.T, vt *VirtualKittyTerminal, wantSize image.Point, minPhases int) int {
+type animatedSHMExpect struct {
+	size      image.Point
+	minPhases int
+}
+
+func waitForAnimatedSHMPhases(t *testing.T, vt *VirtualKittyTerminal, want animatedSHMExpect) int {
 	t.Helper()
 	startIdx := len(vt.Frames)
 	seen := make(map[string]bool)
@@ -140,7 +145,7 @@ func waitForAnimatedSHMPhases(t *testing.T, vt *VirtualKittyTerminal, wantSize i
 		}
 		for i := startIdx; i < len(vt.Frames); i++ {
 			f := vt.Frames[i]
-			if f.Medium != "s" || f.Width != wantSize.X || f.Height != wantSize.Y {
+			if f.Medium != "s" || f.Width != want.size.X || f.Height != want.size.Y {
 				continue
 			}
 			px := f.SamplePixel(image.Pt(f.Width/2, f.Height/5))
@@ -148,11 +153,11 @@ func waitForAnimatedSHMPhases(t *testing.T, vt *VirtualKittyTerminal, wantSize i
 				seen[ch] = true
 			}
 		}
-		if len(seen) >= minPhases {
+		if len(seen) >= want.minPhases {
 			return nil
 		}
 		return fmt.Errorf("observed %d/%d animated color phases at %dx%d (seen=%v, frames=%d)",
-			len(seen), minPhases, wantSize.X, wantSize.Y, seen, len(vt.Frames)-startIdx)
+			len(seen), want.minPhases, want.size.X, want.size.Y, seen, len(vt.Frames)-startIdx)
 	})
 	return len(vt.Frames) - startIdx
 }
