@@ -12,6 +12,7 @@ func TestHelloRoundTrip(t *testing.T) {
 	t.Run("ClientHelloQuality", testClientHelloQualityRoundTrip)
 	t.Run("IdleLossless", testIdleLosslessRoundTrip)
 	t.Run("TileDiff", testTileDiffRoundTrip)
+	t.Run("NetworkFeedback", testNetworkFeedbackRoundTrip)
 	t.Run("ServerHello", testServerHelloRoundTrip)
 	t.Run("QUICBootstrap", testQUICBootstrapRoundTrip)
 	t.Run("Phase1Compatibility", testPhase1HelloCompatibility)
@@ -149,7 +150,7 @@ func testPhase1HelloCompatibility(t *testing.T) {
 		Error   string `json:"error,omitempty"`
 	}
 
-	p2ClientRaw, err := (ClientHello{Version: Version, Codecs: []string{"h264"}, QUIC: true, Quality: "high", IdleLossless: true, TileDiff: true}).Marshal()
+	p2ClientRaw, err := (ClientHello{Version: Version, Codecs: []string{"h264"}, QUIC: true, Quality: "high", IdleLossless: true, TileDiff: true, NetworkFeedback: true}).Marshal()
 	if err != nil {
 		t.Fatalf("Marshal() error = %v", err)
 	}
@@ -162,11 +163,12 @@ func testPhase1HelloCompatibility(t *testing.T) {
 	}
 
 	p2ServerRaw, err := (ServerHello{
-		Version:      Version,
-		Codec:        "h264",
-		IdleLossless: true,
-		TileDiff:     true,
-		QUIC:         &QUICBootstrap{Addrs: []string{"127.0.0.1:9223"}, Port: 9223, SPKISHA256: "abc", Token: "tok"},
+		Version:         Version,
+		Codec:           "h264",
+		IdleLossless:    true,
+		TileDiff:        true,
+		NetworkFeedback: true,
+		QUIC:            &QUICBootstrap{Addrs: []string{"127.0.0.1:9223"}, Port: 9223, SPKISHA256: "abc", Token: "tok"},
 	}).Marshal()
 	if err != nil {
 		t.Fatalf("Marshal() error = %v", err)
@@ -263,5 +265,48 @@ func testTileDiffRoundTrip(t *testing.T) {
 	gotServer, err := UnmarshalServerHello(rawSHTrue)
 	if err != nil || !gotServer.TileDiff {
 		t.Fatalf("UnmarshalServerHello() = (%+v, %v), want TileDiff=true", gotServer, err)
+	}
+}
+
+func testNetworkFeedbackRoundTrip(t *testing.T) {
+	chFalse := ClientHello{Version: Version, Codecs: []string{"h264"}}
+	rawFalse, err := chFalse.Marshal()
+	if err != nil {
+		t.Fatalf("ClientHello.Marshal(false) error = %v", err)
+	}
+	if strings.Contains(string(rawFalse), `"network_feedback"`) {
+		t.Fatalf("expected network_feedback=false to be omitted from %s", rawFalse)
+	}
+
+	chTrue := ClientHello{Version: Version, Codecs: []string{"h264"}, NetworkFeedback: true}
+	rawTrue, err := chTrue.Marshal()
+	if err != nil {
+		t.Fatalf("ClientHello.Marshal(true) error = %v", err)
+	}
+	if !strings.Contains(string(rawTrue), `"network_feedback":true`) {
+		t.Fatalf("wire JSON %s missing network_feedback:true", rawTrue)
+	}
+	gotClient, err := UnmarshalClientHello(rawTrue)
+	if err != nil || !gotClient.NetworkFeedback {
+		t.Fatalf("UnmarshalClientHello() = (%+v, %v), want NetworkFeedback=true", gotClient, err)
+	}
+
+	shFalse := ServerHello{Version: Version, Codec: "h264"}
+	rawSHFalse, err := shFalse.Marshal()
+	if err != nil {
+		t.Fatalf("ServerHello.Marshal(false) error = %v", err)
+	}
+	if strings.Contains(string(rawSHFalse), `"network_feedback"`) {
+		t.Fatalf("expected network_feedback=false to be omitted from %s", rawSHFalse)
+	}
+
+	shTrue := ServerHello{Version: Version, Codec: "h264", NetworkFeedback: true}
+	rawSHTrue, err := shTrue.Marshal()
+	if err != nil {
+		t.Fatalf("ServerHello.Marshal(true) error = %v", err)
+	}
+	gotServer, err := UnmarshalServerHello(rawSHTrue)
+	if err != nil || !gotServer.NetworkFeedback {
+		t.Fatalf("UnmarshalServerHello() = (%+v, %v), want NetworkFeedback=true", gotServer, err)
 	}
 }

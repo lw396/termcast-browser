@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 
@@ -38,6 +39,8 @@ func (m *SettingsModal) appendPipelineRowsLocked(rows []modalBodyRow, innerW int
 	viewerField := statusField{"Viewer", formatViewerPipeline(p)}
 	fpsField := statusField{"FPS", formatPipelineFPS(p)}
 	queueField := statusField{"Queue", formatPipelineQueue(p.Host)}
+	captureVal := formatPipelineCapture(p.Host)
+	networkVal := formatPipelineNetwork(m.status.LinkState, p.Host)
 	modesField := statusField{"Modes", formatPipelineModes(p)}
 
 	rows = append(rows,
@@ -45,18 +48,29 @@ func (m *SettingsModal) appendPipelineRowsLocked(rows []modalBodyRow, innerW int
 		modalBodyRow{kind: modalRowStatusSingle, left: hostField},
 	)
 	if innerW >= modalTwoColMinInnerW {
-		return append(rows,
-			modalBodyRow{kind: modalRowStatusPair, left: viewerField, right: fpsField},
-			modalBodyRow{kind: modalRowStatusSingle, left: queueField},
-			modalBodyRow{kind: modalRowStatusSingle, left: modesField},
-		)
+		rows = append(rows, modalBodyRow{kind: modalRowStatusPair, left: viewerField, right: fpsField})
+		if captureVal != "" {
+			rows = append(rows, modalBodyRow{kind: modalRowStatusPair, left: queueField, right: statusField{"Capture", captureVal}})
+		} else {
+			rows = append(rows, modalBodyRow{kind: modalRowStatusSingle, left: queueField})
+		}
+		if networkVal != "" {
+			rows = append(rows, modalBodyRow{kind: modalRowStatusSingle, left: statusField{"Network", networkVal}})
+		}
+		return append(rows, modalBodyRow{kind: modalRowStatusSingle, left: modesField})
 	}
-	return append(rows,
+	rows = append(rows,
 		modalBodyRow{kind: modalRowStatusSingle, left: viewerField},
 		modalBodyRow{kind: modalRowStatusSingle, left: fpsField},
 		modalBodyRow{kind: modalRowStatusSingle, left: queueField},
-		modalBodyRow{kind: modalRowStatusSingle, left: modesField},
 	)
+	if captureVal != "" {
+		rows = append(rows, modalBodyRow{kind: modalRowStatusSingle, left: statusField{"Capture", captureVal}})
+	}
+	if networkVal != "" {
+		rows = append(rows, modalBodyRow{kind: modalRowStatusSingle, left: statusField{"Network", networkVal}})
+	}
+	return append(rows, modalBodyRow{kind: modalRowStatusSingle, left: modesField})
 }
 
 func formatHostPipeline(h *protocol.PipelineMetrics) string {
@@ -143,4 +157,57 @@ func formatDiagMsOpt(ms float64, present bool) string {
 		return "0ms"
 	}
 	return formatDiagMs(ms)
+}
+
+func formatPipelineNetwork(linkState string, h *protocol.PipelineMetrics) string {
+	var parts []string
+	if linkState != "" {
+		parts = append(parts, linkState)
+	}
+	if h != nil {
+		if rttPart := formatNetworkRTT(h.RTTMs, h.MinRTTMs); rttPart != "" {
+			parts = append(parts, rttPart)
+		}
+		if h.EstimatedKbps > 0 {
+			parts = append(parts, formatBandwidthKbps(h.EstimatedKbps))
+		}
+	}
+	return strings.Join(parts, " · ")
+}
+
+func formatNetworkRTT(rttMs, minRTTMs float64) string {
+	if rttMs <= 0 && minRTTMs <= 0 {
+		return ""
+	}
+	if rttMs > 0 && minRTTMs > 0 {
+		return fmt.Sprintf("rtt %s (min %s)", formatDiagMs(rttMs), formatDiagMs(minRTTMs))
+	}
+	if rttMs > 0 {
+		return "rtt " + formatDiagMs(rttMs)
+	}
+	return "min rtt " + formatDiagMs(minRTTMs)
+}
+
+func formatBandwidthKbps(kbps int) string {
+	if kbps >= 1000 {
+		return fmt.Sprintf("%.1f Mbps", float64(kbps)/1000.0)
+	}
+	return fmt.Sprintf("%d kbps", kbps)
+}
+
+func formatPipelineCapture(h *protocol.PipelineMetrics) string {
+	if h == nil {
+		return ""
+	}
+	var parts []string
+	if h.CaptureFormat != "" {
+		parts = append(parts, h.CaptureFormat)
+	}
+	if h.TargetFPS > 0 {
+		parts = append(parts, fmt.Sprintf("%dfps", h.TargetFPS))
+	}
+	if h.MotionScale > 0 && h.MotionScale < 0.999 {
+		parts = append(parts, fmt.Sprintf("%d%%", int(math.Round(h.MotionScale*100))))
+	}
+	return strings.Join(parts, " · ")
 }

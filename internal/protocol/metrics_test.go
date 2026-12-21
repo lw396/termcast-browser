@@ -136,3 +136,82 @@ func TestPipelineMetricsCloneAndEqual(t *testing.T) {
 		t.Fatal("Equal() = true after mutating CodecFrames")
 	}
 }
+
+func TestPipelineAndSessionStatusNetworkDiagnosticsRoundTrip(t *testing.T) {
+	orig := ControlMessage{
+		Type: MessageTypeSessionStatus,
+		SessionStatus: &SessionStatus{
+			Codec:        "h264",
+			Encoder:      "libx264",
+			Quality:      "balanced",
+			LinkState:    "fast",
+			AdaptiveTier: "ultra",
+			Pipeline: &PipelineMetrics{
+				FramesSent:    12,
+				EstimatedKbps: 16500,
+				RTTMs:         4.2,
+				MinRTTMs:      2.1,
+				CaptureFormat: "png",
+				TargetFPS:     30,
+				MotionScale:   0.75,
+			},
+		},
+	}
+	raw, err := orig.Marshal()
+	if err != nil {
+		t.Fatalf("Marshal() error = %v", err)
+	}
+	wire := string(raw)
+	for _, want := range []string{
+		`"link_state":"fast"`,
+		`"adaptive_tier":"ultra"`,
+		`"estimated_kbps":16500`,
+		`"rtt_ms":4.2`,
+		`"min_rtt_ms":2.1`,
+		`"capture_format":"png"`,
+		`"target_fps":30`,
+		`"motion_scale":0.75`,
+	} {
+		if !strings.Contains(wire, want) {
+			t.Fatalf("wire JSON %s missing %s", wire, want)
+		}
+	}
+	got, err := UnmarshalControlMessage(raw)
+	if err != nil {
+		t.Fatalf("UnmarshalControlMessage() error = %v", err)
+	}
+	if got.SessionStatus == nil || got.SessionStatus.LinkState != "fast" || got.SessionStatus.AdaptiveTier != "ultra" {
+		t.Fatalf("round-trip SessionStatus = %+v", got.SessionStatus)
+	}
+	if !got.SessionStatus.Pipeline.Equal(orig.SessionStatus.Pipeline) {
+		t.Fatalf("round-trip Pipeline = %+v, want %+v", got.SessionStatus.Pipeline, orig.SessionStatus.Pipeline)
+	}
+
+	diff := orig.SessionStatus.Pipeline.Clone()
+	diff.EstimatedKbps = 4000
+	if orig.SessionStatus.Pipeline.Equal(diff) {
+		t.Fatal("Equal() = true when EstimatedKbps differs")
+	}
+
+	// Zero-value optional diagnostics must be omitted on wire for legacy/raw sessions.
+	empty := ControlMessage{
+		Type: MessageTypeSessionStatus,
+		SessionStatus: &SessionStatus{
+			Codec:    "raw",
+			Pipeline: &PipelineMetrics{FramesSent: 1},
+		},
+	}
+	emptyRaw, err := empty.Marshal()
+	if err != nil {
+		t.Fatalf("Marshal(empty) error = %v", err)
+	}
+	emptyWire := string(emptyRaw)
+	for _, omit := range []string{
+		`"link_state"`, `"adaptive_tier"`, `"estimated_kbps"`,
+		`"rtt_ms"`, `"min_rtt_ms"`, `"capture_format"`, `"target_fps"`, `"motion_scale"`,
+	} {
+		if strings.Contains(emptyWire, omit) {
+			t.Fatalf("expected zero field %s omitted in %s", omit, emptyWire)
+		}
+	}
+}

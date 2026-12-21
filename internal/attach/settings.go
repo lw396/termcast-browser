@@ -176,6 +176,7 @@ func (v *viewerRuntime) teardownSettingsModalLocked(ws term.WinSize) {
 }
 
 func (v *viewerRuntime) onQUICUpgraded() {
+	v.networkFeedback.reset(v.networkFeedback.isEnabled())
 	v.renderMu.Lock()
 	defer v.renderMu.Unlock()
 
@@ -356,6 +357,8 @@ func (v *viewerRuntime) settingsStatusLocked() term.SettingsStatus {
 		Encoder:        v.settings.daemonStatus.Encoder,
 		Chroma:         v.settings.daemonStatus.Chroma,
 		BitrateKbps:    v.settings.daemonStatus.BitrateKbps,
+		LinkState:      v.settings.daemonStatus.LinkState,
+		AdaptiveTier:   v.settings.daemonStatus.AdaptiveTier,
 		CanvasWidth:    v.canvasW,
 		CanvasHeight:   v.canvasH,
 		ViewportWidth:  v.viewport.Width,

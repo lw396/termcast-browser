@@ -24,10 +24,11 @@ const (
 )
 
 type ViewingSession struct {
-	ClientHello      protocol.ClientHello
-	ServerHello      protocol.ServerHello
-	Session          transport.Session
-	KeyFrameRequests <-chan struct{}
+	ClientHello       protocol.ClientHello
+	ServerHello       protocol.ServerHello
+	Session           transport.Session
+	KeyFrameRequests  <-chan struct{}
+	TransportUpgrades <-chan struct{}
 }
 
 type ViewingSessionHandler func(ctx context.Context, vs *ViewingSession) error
@@ -52,6 +53,7 @@ type DaemonConfig struct {
 type activeSession struct {
 	switchable *transport.SwitchableSession
 	keyFrameCh chan struct{}
+	upgradeCh  chan struct{}
 	cancel     context.CancelFunc
 	ready      chan struct{}
 	done       chan struct{}
@@ -92,6 +94,13 @@ func (a *activeSession) preempt() {
 func (a *activeSession) triggerKeyFrame() {
 	select {
 	case a.keyFrameCh <- struct{}{}:
+	default:
+	}
+}
+
+func (a *activeSession) triggerTransportUpgrade() {
+	select {
+	case a.upgradeCh <- struct{}{}:
 	default:
 	}
 }
@@ -276,6 +285,7 @@ func (d *Daemon) watchProxyUpstream(ctx context.Context) {
 func (d *Daemon) handleConnection(ctx context.Context, conn net.Conn) {
 	current := &activeSession{
 		keyFrameCh: make(chan struct{}, 1),
+		upgradeCh:  make(chan struct{}, 1),
 		ready:      make(chan struct{}),
 		done:       make(chan struct{}),
 	}
@@ -306,10 +316,11 @@ func (d *Daemon) negotiateHello(ch protocol.ClientHello, target *activeSession) 
 	negotiated := media.NegotiateCodec(ch.Codecs, d.cfg.Codec)
 	idleLossless := ch.IdleLossless && negotiated.IsInterFrame()
 	hello := protocol.ServerHello{
-		Version:      protocol.Version,
-		Codec:        string(negotiated),
-		IdleLossless: idleLossless,
-		TileDiff:     ch.TileDiff && idleLossless,
+		Version:         protocol.Version,
+		Codec:           string(negotiated),
+		IdleLossless:    idleLossless,
+		TileDiff:        ch.TileDiff && idleLossless,
+		NetworkFeedback: ch.NetworkFeedback && negotiated.IsInterFrame(),
 	}
 	if ch.QUIC {
 		hello.QUIC = d.issueQUICBootstrap(target, ch.SSHConnection)
@@ -340,10 +351,11 @@ func (d *Daemon) runViewingSession(ctx context.Context, res transport.HandshakeR
 	}
 
 	vs := &ViewingSession{
-		ClientHello:      res.Client,
-		ServerHello:      res.Server,
-		Session:          current.switchable,
-		KeyFrameRequests: current.keyFrameCh,
+		ClientHello:       res.Client,
+		ServerHello:       res.Server,
+		Session:           current.switchable,
+		KeyFrameRequests:  current.keyFrameCh,
+		TransportUpgrades: current.upgradeCh,
 	}
 	handler := d.cfg.OnSession
 	if handler == nil {
@@ -425,6 +437,7 @@ func (d *Daemon) commitUpgradeActiveSession(
 	if err := pending.Commit(next); err != nil {
 		return err
 	}
+	target.triggerTransportUpgrade()
 	target.triggerKeyFrame()
 	return nil
 }

@@ -271,7 +271,7 @@ func (c *Client) buildViewerRuntime(uiCtx context.Context, setup runtimeSetup) *
 	inputChunks, resizeCh := startRuntimeInputs(uiCtx, setup)
 
 	c.mu.Lock()
-	vp, codec := c.cfg.Viewport, c.serverHello.Codec
+	vp, codec, netFeedback := c.cfg.Viewport, c.serverHello.Codec, c.serverHello.NetworkFeedback
 	c.mu.Unlock()
 
 	physW, physH := setup.initialWS.CanvasPhysicalSize(term.TopBarRows)
@@ -291,6 +291,7 @@ func (c *Client) buildViewerRuntime(uiCtx context.Context, setup runtimeSetup) *
 		out:             setup.out,
 		settings:        c.newSettingsState(setup, theme, codec),
 		metrics:         newViewerPipelineMetrics(nil),
+		networkFeedback: newNetworkFeedbackTracker(netFeedback, nil),
 		winSize:         setup.initialWS,
 		dprOverride:     c.cfg.DPR,
 		canvasW:         physW,
@@ -460,13 +461,14 @@ func (c *Client) performHandshake(ctx context.Context, conn io.ReadWriteCloser, 
 	preferred := cmp.Or(live.codec, media.DefaultCodecForMode(c.isLocal()))
 	idleLossless := preferred.IsInterFrame()
 	req := protocol.ClientHello{
-		Version:      protocol.Version,
-		Viewport:     vp,
-		Codecs:       media.PreferredCodecs(preferred),
-		QUIC:         !c.isLocal() && !live.disableQUIC,
-		Quality:      live.quality,
-		IdleLossless: idleLossless,
-		TileDiff:     idleLossless,
+		Version:         protocol.Version,
+		Viewport:        vp,
+		Codecs:          media.PreferredCodecs(preferred),
+		QUIC:            !c.isLocal() && !live.disableQUIC,
+		Quality:         live.quality,
+		IdleLossless:    idleLossless,
+		TileDiff:        idleLossless,
+		NetworkFeedback: !c.isLocal() && idleLossless,
 	}
 	hello, err := transport.ClientHandshake(ctx, conn, req)
 	if err != nil {

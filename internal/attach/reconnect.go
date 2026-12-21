@@ -295,6 +295,7 @@ func (v *viewerRuntime) applyReconnectedSession(ctx context.Context, next reconn
 	v.preempted.Store(false)
 	v.parser.Reset()
 	v.metrics.reset()
+	v.networkFeedback.reset(next.hello.NetworkFeedback)
 
 	v.pliMu.Lock()
 	v.lastPLI = time.Time{}
