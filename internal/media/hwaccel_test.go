@@ -428,3 +428,62 @@ exec %q "$@"
 		}
 	}
 }
+
+func TestSoftwareH264ScaleFilterPreventsUltraHiDPIVBVUnderflow(t *testing.T) {
+	// Low bitrate on 3552x1762 (6.26 MP) must scale down to prevent x264 VBV-underflow gray bars.
+	lowLog := filepath.Join(t.TempDir(), "low.log")
+	lowShim := writeFakeFFmpeg(t, fmt.Sprintf("#!/bin/sh\necho \"$@\" >> %q\nsleep 5\n", lowLog))
+	lowEnc, err := media.NewFFmpegEncoder(media.EncoderConfig{
+		Codec:       media.CodecH264,
+		Width:       3552,
+		Height:      1762,
+		FPS:         30,
+		BitrateKbps: 1400,
+		Quality:     media.QualityAuto,
+		FFmpegBin:   lowShim,
+		HWAccel:     media.HWAccelOff,
+	})
+	if err != nil {
+		t.Fatalf("NewFFmpegEncoder(low) error = %v", err)
+	}
+	lowArgs := waitFileNonEmpty(t, lowLog)
+	_ = lowEnc.Close()
+	if !strings.Contains(lowArgs, "-vf scale=") || !strings.Contains(lowArgs, "-pix_fmt yuv420p") {
+		t.Fatalf("expected -vf scale= and yuv420p for 3552x1762 @ 1400k, got: %s", lowArgs)
+	}
+
+	// Fast LAN bitrate on 3552x1762 (6.26 MP @ 16 Mbps) must stay 1:1 native without scaling.
+	fastLog := filepath.Join(t.TempDir(), "fast.log")
+	fastShim := writeFakeFFmpeg(t, fmt.Sprintf("#!/bin/sh\necho \"$@\" >> %q\nsleep 5\n", fastLog))
+	fastEnc, err := media.NewFFmpegEncoder(media.EncoderConfig{
+		Codec:       media.CodecH264,
+		Width:       3552,
+		Height:      1762,
+		FPS:         30,
+		BitrateKbps: 16000,
+		Quality:     media.QualityHigh,
+		FFmpegBin:   fastShim,
+		HWAccel:     media.HWAccelOff,
+	})
+	if err != nil {
+		t.Fatalf("NewFFmpegEncoder(fast) error = %v", err)
+	}
+	fastArgs := waitFileNonEmpty(t, fastLog)
+	_ = fastEnc.Close()
+	if strings.Contains(fastArgs, "-vf scale=") || !strings.Contains(fastArgs, "-pix_fmt yuv444p") {
+		t.Fatalf("expected native 4:4:4 without -vf scale= for 3552x1762 @ 16000k, got: %s", fastArgs)
+	}
+}
+
+func waitFileNonEmpty(t *testing.T, path string) string {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if b, err := os.ReadFile(path); err == nil && len(b) > 0 {
+			return string(b)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", path)
+	return ""
+}

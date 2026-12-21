@@ -188,7 +188,7 @@ func NewFFmpegEncoder(cfg EncoderConfig) (*FFmpegEncoder, error) {
 	if resolved.cfg.Quality == QualityAuto {
 		enc.chromaPref = ChromaPref420
 		enc.profileCRF = 24
-		enc.vbvBufMultiplier = 1.0
+		enc.vbvBufMultiplier = 1.5
 	}
 	if ShouldProbeHardware(resolved.cfg.Codec, resolved.cfg.HWAccel, resolved.cfg.Quality) {
 		enc.hwProbe = ProbeHardwareEncoder(closeCtx, HWProbeOptions{FFmpegBin: resolved.bin, Codec: resolved.cfg.Codec})

@@ -252,7 +252,8 @@ func buildCodecSpecificArgs(spec videoArgsSpec, bitrate string) []string {
 	default:
 		// Software H.264 uses superfast (deblocking + CABAC), VBV-constrained CRF, and a 4s GOP
 		// (PLI handles loss recovery). Upper tiers use full-chroma 4:4:4; lower tiers use 4:2:0
-		// with tighter VBV burst caps to keep interactive frames compact on slower WAN links.
+		// and automatically scale down ultra-HiDPI frames when bits-per-megapixel would otherwise
+		// cause x264 VBV underflow (solid-gray macroblock bands).
 		swGOP := strconv.Itoa(max(spec.fps*4, 30))
 		bufMult := spec.vbvBufMultiplier
 		if bufMult <= 0 {
@@ -264,7 +265,11 @@ func buildCodecSpecificArgs(spec videoArgsSpec, bitrate string) []string {
 		if spec.prefer420 {
 			pixFmt = "yuv420p"
 		}
-		return []string{
+		var out []string
+		if vf := softwareH264ScaleFilter(spec); vf != "" {
+			out = append(out, "-vf", vf)
+		}
+		return append(out,
 			"-c:v", swEncoderH264,
 			"-preset", "superfast",
 			"-tune", "zerolatency",
@@ -274,8 +279,26 @@ func buildCodecSpecificArgs(spec videoArgsSpec, bitrate string) []string {
 			"-bufsize", bufsize,
 			"-bf", "0",
 			"-g", swGOP,
-		}
+		)
 	}
+}
+
+func softwareH264ScaleFilter(spec videoArgsSpec) string {
+	pixels := spec.width * spec.height
+	if pixels <= 1_500_000 || spec.bitrateKbps <= 0 {
+		return ""
+	}
+	kbpsPerMP := float64(spec.bitrateKbps) / (float64(pixels) / 1e6)
+	if kbpsPerMP >= 600.0 {
+		return ""
+	}
+	scale := min(max(math.Sqrt(kbpsPerMP/650.0), 0.5), 1.0)
+	outW := max(2, int(math.Round(float64(spec.width)*scale))&^1)
+	outH := max(2, int(math.Round(float64(spec.height)*scale))&^1)
+	if outW >= spec.width && outH >= spec.height {
+		return ""
+	}
+	return fmt.Sprintf("scale=%d:%d:flags=fast_bilinear", outW, outH)
 }
 
 func softwareH264CRF(bitrateKbps int) int {

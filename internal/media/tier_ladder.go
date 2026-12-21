@@ -80,8 +80,8 @@ type tierSpec struct {
 }
 
 var tierSpecs = [...]tierSpec{
-	{tier: TierLow, boundaryKbps: 0, refKbps: 1250, minKbps: 300, maxKbps: 2500, crf: 28, vbvMult: 0.75, fullChroma: false},
-	{tier: TierBalanced, boundaryKbps: tierBoundaryBalancedKbps, refKbps: 2500, minKbps: 400, maxKbps: 6000, crf: 24, vbvMult: 1.0, fullChroma: false},
+	{tier: TierLow, boundaryKbps: 0, refKbps: 1250, minKbps: 300, maxKbps: 2500, crf: 28, vbvMult: 1.5, fullChroma: false},
+	{tier: TierBalanced, boundaryKbps: tierBoundaryBalancedKbps, refKbps: 2500, minKbps: 400, maxKbps: 6000, crf: 24, vbvMult: 1.5, fullChroma: false},
 	{tier: TierHigh, boundaryKbps: tierBoundaryHighKbps, refKbps: 4000, minKbps: 800, maxKbps: 12000, crf: 18, vbvMult: 2.0, fullChroma: true},
 	{tier: TierUltra, boundaryKbps: tierBoundaryUltraKbps, refKbps: 5500, minKbps: 1600, maxKbps: 20000, crf: 16, vbvMult: 3.0, fullChroma: true},
 }
@@ -300,7 +300,7 @@ func (l *TierLadder) updateCPUGuardrailLocked(now time.Time, encodeMs float64) b
 	if encodeMs <= 0 {
 		return false
 	}
-	budget := l.cfg.EncodeBudgetMs
+	budget := l.effectiveEncodeBudgetMsLocked()
 	changed := false
 	if encodeMs > budget {
 		l.cpuLowHold.since = time.Time{}
@@ -323,6 +323,14 @@ func (l *TierLadder) updateCPUGuardrailLocked(now time.Time, encodeMs float64) b
 		changed = true
 	}
 	return changed
+}
+
+func (l *TierLadder) effectiveEncodeBudgetMsLocked() float64 {
+	budget := l.cfg.EncodeBudgetMs
+	if pixels := l.width * l.height; pixels > 4_000_000 {
+		budget *= min(float64(pixels)/4_000_000.0, 2.0)
+	}
+	return budget
 }
 
 func (l *TierLadder) effectiveCPURecoverHoldLocked() time.Duration {
@@ -427,7 +435,6 @@ func (l *TierLadder) resetCPUStateLocked() {
 	l.cpuConstrained, l.severeCPUConstrained, l.cpuTripCount = false, false, 0
 	l.cpuHighHold, l.severeCPUHold, l.cpuLowHold = holdTracker{}, holdTracker{}, holdTracker{}
 }
-
 func coldStartTier(snap BWESnapshot) AdaptiveTier {
 	if snap.LinkState == LinkStateCongested {
 		if snap.EstimatedKbps < tierBoundaryBalancedKbps {
@@ -446,7 +453,6 @@ func coldStartTier(snap BWESnapshot) AdaptiveTier {
 	}
 	return TierLow
 }
-
 func initialTierForQuality(quality QualityPreset) AdaptiveTier {
 	switch quality {
 	case QualityLow:
@@ -457,7 +463,6 @@ func initialTierForQuality(quality QualityPreset) AdaptiveTier {
 		return TierBalanced
 	}
 }
-
 func maxTierForQuality(quality QualityPreset) AdaptiveTier {
 	switch quality {
 	case QualityLow:
@@ -468,7 +473,6 @@ func maxTierForQuality(quality QualityPreset) AdaptiveTier {
 		return TierUltra
 	}
 }
-
 func tierRank(tier AdaptiveTier) int {
 	for i, s := range tierSpecs {
 		if s.tier == tier {

@@ -575,3 +575,54 @@ func TestBWEViewportScaledBoundsClampSmallAndHiDPI(t *testing.T) {
 		t.Fatalf("after shrink to 640x360 EstimatedKbps = %d, want <= %d", clamped.EstimatedKbps, smallMax)
 	}
 }
+
+func TestBWEWiFiLANLowFPSBrowsingDoesNotCollapseToAckedThroughput(t *testing.T) {
+	clk := newVirtualClock()
+	bwe := media.NewBandwidthEstimator(media.BWEConfig{
+		Width:  3552,
+		Height: 1762,
+		Now:    clk.Now,
+	})
+	window := 200 * time.Millisecond
+
+	// Cold-start on fast Wi-Fi LAN (3ms RTT), then browse at low app-limited throughput (1.5 Mbps).
+	snap := bwe.ObserveFeedback(media.NetworkFeedbackObservation{
+		RTT:            3 * time.Millisecond,
+		BytesReceived:  bytesForKbps(1500, window),
+		FramesReceived: 2,
+		Window:         window,
+	})
+	if snap.EstimatedKbps < 12000 || snap.LinkState != media.LinkStateFast {
+		t.Fatalf("initial LAN snap = %+v, want fast >= 12000 kbps", snap)
+	}
+
+	// Simulate normal Wi-Fi LAN jitter (18-22ms RTT) and a brief mild delay bump while browsing at 1.5 Mbps.
+	for range 3 {
+		clk.Advance(window)
+		snap = bwe.ObserveFeedback(media.NetworkFeedbackObservation{
+			RTT:             20 * time.Millisecond,
+			BytesReceived:   bytesForKbps(1500, window),
+			FramesReceived:  2,
+			Window:          window,
+			QueueDelayDelta: 5 * time.Millisecond,
+		})
+	}
+	if snap.EstimatedKbps < 10000 || snap.LinkState != media.LinkStateFast {
+		t.Fatalf("Wi-Fi LAN jitter collapsed BWE during low-FPS browsing: %+v, want fast >= 10000 kbps", snap)
+	}
+
+	// Even a brief 30ms overuse spike must step down gently (0.85x), NOT crash to acked 1.5 Mbps.
+	for range 2 {
+		clk.Advance(window)
+		snap = bwe.ObserveFeedback(media.NetworkFeedbackObservation{
+			RTT:             32 * time.Millisecond,
+			BytesReceived:   bytesForKbps(1500, window),
+			FramesReceived:  2,
+			Window:          window,
+			QueueDelayDelta: 12 * time.Millisecond,
+		})
+	}
+	if snap.EstimatedKbps < 10000 {
+		t.Fatalf("transient Wi-Fi spike collapsed LAN BWE to app-limited acked rate: %+v, want >= 10000 kbps", snap)
+	}
+}

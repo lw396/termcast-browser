@@ -333,8 +333,8 @@ func (e *BandwidthEstimator) updateDelayTrackLocked(now time.Time, obs NetworkFe
 	}
 
 	delaySignal := (obs.QueueDelayDelta > 0 && e.delayTrendMs >= e.overuseThreshMs) ||
-		(e.hasRTT && rttInflationMs >= max(15.0, minRTTMs*0.4))
-	severeInflation := e.hasRTT && rttInflationMs >= max(40.0, minRTTMs)
+		(e.hasRTT && rttInflationMs >= max(25.0, minRTTMs*0.5))
+	severeInflation := e.hasRTT && rttInflationMs >= max(45.0, minRTTMs*1.5)
 	backlogPressure := obs.RenderBacklog >= bweBacklogThreshold
 
 	if delaySignal || backlogPressure {
@@ -342,7 +342,7 @@ func (e *BandwidthEstimator) updateDelayTrackLocked(now time.Time, obs NetworkFe
 		if e.overuseStreak >= 2 || severeInflation {
 			e.overusing = true
 			e.lastOveruseAt = now
-			e.reduceDelayTargetLocked()
+			e.reduceDelayTargetLocked(severeInflation || e.queueCongested || e.overuseStreak >= 3)
 			return
 		}
 		return
@@ -366,11 +366,10 @@ func (e *BandwidthEstimator) adaptOveruseThresholdLocked(absTrendMs float64) {
 	e.overuseThreshMs = min(bweMaxOveruseThresh, e.overuseThreshMs+0.5)
 }
 
-func (e *BandwidthEstimator) reduceDelayTargetLocked() {
+func (e *BandwidthEstimator) reduceDelayTargetLocked(severe bool) {
 	next := int(math.Round(float64(e.delayTargetKbps) * 0.85))
-	if e.ackedKbps > 0 {
-		ackedCap := int(math.Round(e.ackedKbps * 0.85))
-		next = min(next, ackedCap)
+	if severe && e.ackedKbps > 0 {
+		next = min(next, int(math.Round(e.ackedKbps*0.85)))
 	}
 	e.delayTargetKbps = clampInt(next, e.cfg.MinKbps, e.cfg.MaxKbps)
 }
@@ -478,7 +477,7 @@ func (e *BandwidthEstimator) classifyLinkStateLocked(now time.Time, estKbps int)
 	}
 
 	recentOveruse := !e.lastOveruseAt.IsZero() && now.Sub(e.lastOveruseAt) < bweRecentOveruseHold
-	lowRTT := e.hasRTT && e.minRTT < e.cfg.FastRTTThreshold && e.smoothedRTT <= e.cfg.FastRTTThreshold+5*time.Millisecond
+	lowRTT := e.hasRTT && e.minRTT < e.cfg.FastRTTThreshold && e.smoothedRTT <= e.cfg.FastRTTThreshold+10*time.Millisecond
 	fastMinKbps := min(bweFastMinKbps, int(math.Round(float64(e.cfg.MaxKbps)*0.75)))
 	if e.hasFeedback && lowRTT && !recentOveruse && estKbps >= fastMinKbps {
 		return LinkStateFast
