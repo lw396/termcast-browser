@@ -147,7 +147,7 @@ func (r *captureRunner) applyMotionScale(ctx context.Context) {
 	r.client.stopScreencastBestEffort(curSession)
 	startCtx, cancel := context.WithTimeout(ctx, cdpOpTimeout)
 	defer cancel()
-	_ = r.client.startScreencastCommand(startCtx, curSession, r.opts.Format)
+	_ = r.client.startScreencastCommand(startCtx, curSession, r.currentFormat())
 }
 
 func normalizeMotionScale(scale float64) float64 {

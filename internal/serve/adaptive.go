@@ -72,12 +72,17 @@ func newSessionAdaptive(spec adaptiveSpec) *sessionAdaptive {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	var listeners []func(media.BWESnapshot)
+	if spec.onSnapshot != nil {
+		listeners = append(listeners, spec.onSnapshot)
+	}
 	return &sessionAdaptive{
-		bwe:             media.NewBandwidthEstimator(media.BWEConfig{Now: nowFn}),
-		now:             nowFn,
-		sessionStart:    nowFn().Add(-time.Millisecond),
-		feedbackEnabled: spec.feedbackEnabled,
-		onSnapshot:      spec.onSnapshot,
+		bwe:               media.NewBandwidthEstimator(media.BWEConfig{Now: nowFn}),
+		now:               nowFn,
+		sessionStart:      nowFn().Add(-time.Millisecond),
+		feedbackEnabled:   spec.feedbackEnabled,
+		onSnapshot:        spec.onSnapshot,
+		snapshotListeners: listeners,
 	}
 }
 
@@ -161,6 +166,7 @@ func (a *sessionAdaptive) onTransportUpgrade() {
 	a.mu.Unlock()
 
 	a.bwe.OnTransportUpgrade()
+	a.notifySnapshot(a.bwe.Snapshot())
 	for _, fn := range listeners {
 		fn()
 	}
@@ -250,9 +256,6 @@ func (a *sessionAdaptive) applyDiagnostics(status *protocol.SessionStatus) {
 }
 
 func (a *sessionAdaptive) notifySnapshot(snap media.BWESnapshot) {
-	if a.onSnapshot != nil {
-		a.onSnapshot(snap)
-	}
 	a.mu.Lock()
 	listeners := slices.Clone(a.snapshotListeners)
 	a.mu.Unlock()

@@ -1,10 +1,12 @@
 package serve
 
 import (
+	"context"
 	"time"
 
 	"github.com/lw396/termcast-browser/internal/chrome"
 	"github.com/lw396/termcast-browser/internal/media"
+	"github.com/lw396/termcast-browser/internal/transport"
 )
 
 const (
@@ -49,6 +51,10 @@ func (p *tilePump) onPNGAnchor(pngData []byte) {
 	if err := p.enc.SetAnchorPNG(pngData); err != nil {
 		p.enc.Invalidate()
 	}
+}
+
+func (p *tilePump) hasAnchor() bool {
+	return p != nil && p.enc.HasAnchor()
 }
 
 func (p *tilePump) invalidate() {
@@ -102,15 +108,19 @@ func (p *tilePump) tryEncodeFrame(captured chrome.CapturedFrame) tilePumpDecisio
 	if p == nil || !p.enc.HasAnchor() {
 		return tilePumpDecision{}
 	}
+	tol := p.cfg.ChannelTolerance
+	if captured.SourceFormat == chrome.ScreencastFormatPNG {
+		tol = 0
+	}
 	encodeStart := time.Now()
-	res, err := p.enc.Encode(&media.Frame{
+	res, err := p.enc.EncodeWithTolerance(&media.Frame{
 		Width:     captured.Width,
 		Height:    captured.Height,
 		Stride:    captured.Width * 4,
 		Format:    media.PixelFormatRGBA,
 		Data:      captured.Data,
 		Timestamp: captured.Timestamp,
-	})
+	}, tol)
 	encodeDur := time.Since(encodeStart)
 	if err != nil {
 		p.enc.Invalidate()
@@ -124,4 +134,18 @@ func (p *tilePump) tryEncodeFrame(captured chrome.CapturedFrame) tilePumpDecisio
 	default:
 		return tilePumpDecision{needVideoKey: true}
 	}
+}
+
+func sendTilePacket(ctx context.Context, sess transport.Session, decision tilePumpDecision) (frameSendOutcome, error) {
+	sendDur, err := sendEncodedPacket(ctx, sess, decision.packet)
+	if err != nil {
+		return frameSendOutcome{}, err
+	}
+	return frameSendOutcome{
+		codec:     string(decision.packet.Codec),
+		encodeDur: decision.encodeDur,
+		hasEncode: true,
+		sendDur:   sendDur,
+		sent:      true,
+	}, nil
 }

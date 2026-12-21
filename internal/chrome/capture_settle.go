@@ -283,9 +283,10 @@ func decodeBase64PNGHeader(encoded string, ts time.Duration) (CapturedFrame, err
 		return CapturedFrame{}, fmt.Errorf("chrome: decode png header: %w", err)
 	}
 	return CapturedFrame{
-		Width:     cfg.Width,
-		Height:    cfg.Height,
-		PNG:       raw,
-		Timestamp: ts,
+		Width:        cfg.Width,
+		Height:       cfg.Height,
+		PNG:          raw,
+		SourceFormat: ScreencastFormatPNG,
+		Timestamp:    ts,
 	}, nil
 }
