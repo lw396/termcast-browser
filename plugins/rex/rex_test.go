@@ -304,3 +304,84 @@ return res
 		t.Fatalf("mock rex calls = %q, missing %q", calls, wantSplit)
 	}
 }
+
+func TestLuaPluginOpenViaNativeRexRPC(t *testing.T) {
+	rexBin := requireRexCLI(t)
+	script := fmt.Sprintf(`
+local plugin = dofile(%q)
+local split_call = nil
+local res = plugin.open(
+  { session_id = "session:s1", block_id = "block:b1" },
+  {},
+  {
+    ratio = 45,
+    bin = "/opt/bin/termcast-browser",
+    attach_args = { "--codec", "vp8" },
+    exec = function() error("CLI exec should not be called when native rex.call succeeds", 0) end,
+    call = function(method, params)
+      if method == "block.method" and params.method == "com.superlogical.terminal.process" then
+        return { foreground = { pid = 99, name = "fish" } }
+      end
+      if method == "session.list_blocks" then
+        return { blocks = { { block_id = "block:b1", host_id = "host-gpu-1", creator_name = "com.superlogical.terminal", placement = "placed" } } }
+      end
+      if method == "hosts.list" then
+        return { hosts = { { host_id = "host-gpu-1", label = "gpu", endpoints = { "ssh://alice@gpu.example" } } } }
+      end
+      if method == "session.new_split" then
+        split_call = params
+        return { anchor_id = params.anchor_id, block_ids = { "block:new-9" }, split_ids = { "split:1" }, revision = 2 }
+      end
+      error("unexpected rpc method: " .. tostring(method), 0)
+    end,
+    read_cmdline = function() return { "fish" } end,
+  }
+)
+if not split_call then error("session.new_split was not called", 0) end
+if split_call.session_id ~= "session:s1" or split_call.anchor_id ~= "block:b1" then
+  error("unexpected target ids", 0)
+end
+if split_call.direction ~= "horizontal" or split_call.side ~= "after" or split_call.focus ~= true then
+  error("unexpected split geometry/focus", 0)
+end
+if math.abs(split_call.ratio - 0.55) > 1e-6 then
+  error("ratio = " .. tostring(split_call.ratio) .. ", want 0.55 for 45%% right split", 0)
+end
+local blk = split_call.layout and split_call.layout.block
+if not blk or blk.flavor ~= "com.superlogical.terminal.shell" or blk.label ~= "browser:alice@gpu.example" then
+  error("unexpected split block spec", 0)
+end
+local cmd = table.concat(blk.options.command, " ")
+if cmd ~= "/opt/bin/termcast-browser attach --codec vp8 alice@gpu.example" then
+  error("unexpected command: " .. cmd, 0)
+end
+if res.new_block_id ~= "block:new-9" or res.host ~= "alice@gpu.example" or res.mode ~= "remote" then
+  error("unexpected open result", 0)
+end
+return res
+`, pluginPath())
+
+	if _, err := runLua(t.Context(), rexBin, script); err != nil {
+		t.Fatalf("RunLua(native-rpc) error = %v", err)
+	}
+}
+
+func TestLuaPluginOpenCLISpawnErrorSurfacesReason(t *testing.T) {
+	rexBin := requireRexCLI(t)
+	script := fmt.Sprintf(`
+local plugin = dofile(%q)
+local ok, err = pcall(plugin.open, { block_id = "block:b1" }, {}, {
+  use_cli = true,
+  exec = function() return nil, "rex: executable file not found in PATH" end,
+})
+if ok then error("expected error when exec fails to spawn", 0) end
+if not tostring(err):find("executable file not found in PATH", 1, true) then
+  error("error did not surface exec spawn failure: " .. tostring(err), 0)
+end
+return { ok = true }
+`, pluginPath())
+
+	if _, err := runLua(t.Context(), rexBin, script); err != nil {
+		t.Fatalf("RunLua(cli-spawn-err) error = %v", err)
+	}
+}

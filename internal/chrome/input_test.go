@@ -78,8 +78,8 @@ func dispatchSampleInputsAndViewport(t *testing.T, ctx context.Context, client *
 
 func assertSampleCDPCommands(t *testing.T, cmds []recordedCDPCommand) {
 	t.Helper()
-	if len(cmds) != 5 {
-		t.Fatalf("recorded %d commands, want 5: %+v", len(cmds), cmds)
+	if len(cmds) != 6 {
+		t.Fatalf("recorded %d commands, want 6: %+v", len(cmds), cmds)
 	}
 	assertCDPCommand(t, cmds[0], cdpCommandExpect{method: "Input.dispatchMouseEvent", cdpType: "mousePressed", button: "left"})
 	if cmds[0].Params["modifiers"] != float64(protocol.ModShift) {
@@ -96,11 +96,15 @@ func assertSampleCDPCommands(t *testing.T, cmds []recordedCDPCommand) {
 	if cmds[3].Params["autoRepeat"] != true || cmds[3].Params["text"] != "a" {
 		t.Fatalf("repeat key params = %+v", cmds[3].Params)
 	}
-	if cmds[4].Method != "Emulation.setDeviceMetricsOverride" ||
-		cmds[4].Params["width"] != float64(640) ||
-		cmds[4].Params["height"] != float64(480) ||
-		cmds[4].Params["deviceScaleFactor"] != float64(2) {
-		t.Fatalf("viewport command = %+v", cmds[4])
+	bounds, _ := cmds[4].Params["bounds"].(map[string]any)
+	if cmds[4].Method != "Browser.setWindowBounds" || cmds[4].Params["windowId"] != float64(7) || bounds["left"] != float64(2560) {
+		t.Fatalf("HiDPI window bounds command = %+v", cmds[4])
+	}
+	if cmds[5].Method != "Emulation.setDeviceMetricsOverride" ||
+		cmds[5].Params["width"] != float64(640) ||
+		cmds[5].Params["height"] != float64(480) ||
+		cmds[5].Params["deviceScaleFactor"] != float64(2) {
+		t.Fatalf("viewport command = %+v", cmds[5])
 	}
 }
 
@@ -200,6 +204,8 @@ func startFakeInputCDPServer(t *testing.T, onCommand func(recordedCDPCommand)) *
 				}}
 			case "Target.attachToTarget":
 				result = map[string]any{"sessionId": "sess-1"}
+			case "Browser.getWindowForTarget":
+				result = map[string]any{"windowId": 7}
 			case "Target.activateTarget", "Target.setDiscoverTargets", "Page.enable":
 			default:
 				onCommand(recordedCDPCommand{

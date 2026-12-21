@@ -24,6 +24,12 @@ const (
 	defaultRestartDelay  = 200 * time.Millisecond
 	processStopGrace     = 2 * time.Second
 	devtoolsListeningKey = "DevTools listening on "
+
+	// Primary virtual display stays 1x for Agent Space and standard viewports;
+	// secondary display at x=2560 provides a native 2x Retina backing surface
+	// for HiDPI User Space screencast frames without altering Agent DPR.
+	headlessPrimaryScreenW = 2560
+	headlessScreenInfoFlag = "--screen-info={2560x1440}{3840x2160 devicePixelRatio=2.0}"
 )
 
 var ErrLaunchFailed = errors.New("chrome: launch failed")
@@ -447,6 +453,9 @@ func (p *Process) buildChromeArgs(bin string, noSandbox bool) []string {
 		"--disable-dev-shm-usage",
 		"--password-store=basic",
 		"--use-mock-keychain",
+	}
+	if headlessFlag == "--headless=new" {
+		args = append(args, headlessScreenInfoFlag)
 	}
 	if noSandbox {
 		args = append(args, "--no-sandbox")

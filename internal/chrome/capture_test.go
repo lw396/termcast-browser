@@ -680,3 +680,92 @@ func TestCapturePopulatesCapturedAtForScreencastAndScreenshots(t *testing.T) {
 		}
 	}
 }
+
+func TestStartScreencastAppliesPhysicalBoundsAndUpdatesOnResize(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	fake := newFakeCDPServer(t, color.RGBA{R: 10, G: 20, B: 30, A: 255})
+	client := chrome.NewClient(fake.srv.URL)
+	t.Cleanup(func() { _ = client.Close() })
+	if err := client.Connect(ctx); err != nil {
+		t.Fatalf("Connect() error = %v", err)
+	}
+	if err := client.SetViewport(ctx, protocol.ResizeEvent{Width: 600, Height: 400, DeviceScaleFactor: 2}); err != nil {
+		t.Fatalf("SetViewport() error = %v", err)
+	}
+	if _, err := client.StartCapture(ctx); err != nil {
+		t.Fatalf("StartCapture() error = %v", err)
+	}
+
+	first := <-fake.startParams
+	if gotW, gotH := first["maxWidth"], first["maxHeight"]; gotW != float64(1200) || gotH != float64(800) {
+		t.Fatalf("initial startScreencast max=(%v,%v), want (1200,800)", gotW, gotH)
+	}
+
+	if err := client.SetViewport(ctx, protocol.ResizeEvent{Width: 900, Height: 500, DeviceScaleFactor: 2}); err != nil {
+		t.Fatalf("SetViewport(resize) error = %v", err)
+	}
+	select {
+	case resized := <-fake.startParams:
+		if gotW, gotH := resized["maxWidth"], resized["maxHeight"]; gotW != float64(1800) || gotH != float64(1000) {
+			t.Fatalf("resized startScreencast max=(%v,%v), want (1800,1000)", gotW, gotH)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for restarted Page.startScreencast after viewport resize")
+	}
+}
+
+func TestCaptureHiDPIDPR2ScreencastMatchesRetinaPhysicalSizeRealChromium(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real Chromium HiDPI screencast test in short mode")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<!doctype html><html><body style="margin:0;background:#104080;color:#fff;font-size:24px;">HiDPI Native Screencast</body></html>`))
+	}))
+	defer srv.Close()
+
+	proc := chrome.NewProcess(chrome.ProcessConfig{
+		UserDataDir: t.TempDir(),
+		InitialURL:  srv.URL,
+	})
+	t.Cleanup(func() { _ = proc.Close() })
+	if err := proc.Start(ctx); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+
+	client := chrome.NewClient(proc.BrowserWSURL())
+	t.Cleanup(func() { _ = client.Close() })
+	if err := client.Connect(ctx); err != nil {
+		t.Fatalf("Connect() error = %v", err)
+	}
+	if err := client.SetViewport(ctx, protocol.ResizeEvent{Width: 600, Height: 400, DeviceScaleFactor: 2}); err != nil {
+		t.Fatalf("SetViewport() error = %v", err)
+	}
+
+	// Long fallback and HiDPISettleDelay ensure we receive the raw screencast frame, not a settle screenshot.
+	frames, err := client.StartCaptureWithOptions(ctx, chrome.CaptureOptions{
+		FirstFrameFallback: 10 * time.Second,
+		HiDPISettleDelay:   10 * time.Second,
+		Format:             chrome.ScreencastFormatPNG,
+	})
+	if err != nil {
+		t.Fatalf("StartCaptureWithOptions() error = %v", err)
+	}
+	if err := client.Reload(ctx); err != nil {
+		t.Fatalf("Reload() error = %v", err)
+	}
+
+	select {
+	case frame := <-frames:
+		if frame.Width != 1200 || frame.Height != 800 {
+			t.Fatalf("HiDPI dpr=2 screencast frame = %dx%d, want native 1200x800", frame.Width, frame.Height)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for native 2x HiDPI screencast frame")
+	}
+}

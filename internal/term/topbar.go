@@ -16,6 +16,7 @@ const (
 	defaultTopBarWidth  = 80
 	minTabDisplayWidth  = 10
 	maxTabDisplayWidth  = 26
+	maxWindowTitleWidth = 36
 	row1SafeRightMargin = 16
 	minWidthForSafeZone = 56
 	backBtnLabel        = " ‹ "

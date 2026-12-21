@@ -9,6 +9,7 @@
 local M = {}
 
 local TERMINAL = "com.superlogical.terminal"
+local TERMINAL_SHELL = "com.superlogical.terminal.shell"
 local DEFAULT_ACTION = "termcast_browser_open"
 local DEFAULT_KEY = "shift+ctrl+b"
 local DEFAULT_RATIO = 50
@@ -314,6 +315,43 @@ function M.build_split_command(spec)
   return argv
 end
 
+function M.build_split_rpc_params(spec)
+  spec = spec or {}
+  local session_id = trim(spec.session_id)
+  if session_id == "" then
+    error("termcast-browser: session_id is required for session.new_split", 0)
+  end
+  local block_id = trim(spec.block_id)
+  if block_id == "" then
+    error("termcast-browser: block_id is required to open a Rex split", 0)
+  end
+  local host = trim(spec.host)
+  local new_pct = normalize_ratio(spec.ratio)
+  local command = {}
+  append_attach_argv(command, spec, host)
+  return {
+    session_id = session_id,
+    anchor_id = block_id,
+    direction = "horizontal",
+    side = "after",
+    ratio = (100 - new_pct) / 100,
+    focus = spec.focus ~= false,
+    layout = {
+      block = {
+        flavor = TERMINAL_SHELL,
+        label = resolve_split_label(spec.label, host),
+        options = {
+          command = command,
+        },
+      },
+    },
+  }
+end
+
+local function can_use_rpc(run)
+  return not run.opts.use_cli and type(run.call_fn) == "function"
+end
+
 local function rex_cli_json(run, cli_args)
   local argv = { run.rex_bin }
   for _, part in ipairs(cli_args) do argv[#argv + 1] = part end
@@ -330,6 +368,12 @@ local function rex_cli_json(run, cli_args)
 end
 
 local function list_blocks(run)
+  if can_use_rpc(run) and run.session_id ~= "" then
+    local ok, data = pcall(run.call_fn, "session.list_blocks", { session_id = run.session_id })
+    if ok and type(data) == "table" and type(data.blocks) == "table" then
+      return data.blocks
+    end
+  end
   local cli_args = { "block", "ls" }
   if run.session_id ~= "" then
     cli_args[#cli_args + 1] = "--session"
@@ -349,6 +393,10 @@ local function resolve_session_id(ctx, args, opts)
   if explicit ~= "" then return explicit end
   local ctx_id = (type(ctx) == "table" and trim(ctx.session_id)) or ""
   if ctx_id ~= "" then return ctx_id end
+  if not opts.use_cli and type(rex) == "table" then
+    local rex_id = trim(rex.session_id)
+    if rex_id ~= "" then return rex_id end
+  end
   return trim(getenv("REX_SESSION"))
 end
 
@@ -359,6 +407,11 @@ local function resolve_block_id(run)
 
   local ctx_id = (type(run.ctx) == "table" and trim(run.ctx.block_id)) or ""
   if ctx_id ~= "" then return ctx_id end
+
+  if not run.opts.use_cli and type(rex) == "table" then
+    local rex_id = trim(rex.block_id)
+    if rex_id ~= "" then return rex_id end
+  end
 
   local env_id = trim(getenv("REX_BLOCK"))
   if env_id ~= "" then return env_id end
@@ -378,18 +431,49 @@ local function resolve_block_id(run)
   error("termcast-browser: no active Rex terminal pane found.", 0)
 end
 
-local function fetch_process_info(run)
-  if not run.opts.use_cli
-    and type(rex) == "table"
-    and type(rex.block) == "table"
-    and type(rex.block.call) == "function"
-  then
-    local call_args = { block_id = run.block_id }
-    if run.session_id ~= "" then
-      call_args.session_id = run.session_id
+local function resolve_session_for_block(run)
+  if run.session_id ~= "" then return run.session_id end
+  if not can_use_rpc(run) then return "" end
+  local ok, listed = pcall(run.call_fn, "session.list")
+  if not ok or type(listed) ~= "table" or type(listed.sessions) ~= "table" then
+    return ""
+  end
+  for _, sess in ipairs(listed.sessions) do
+    local sid = type(sess) == "table" and trim(sess.session_id) or ""
+    if sid ~= "" then
+      local bok, bdata = pcall(run.call_fn, "session.list_blocks", { session_id = sid })
+      if bok and type(bdata) == "table" and type(bdata.blocks) == "table" then
+        for _, block in ipairs(bdata.blocks) do
+          if type(block) == "table" and block.block_id == run.block_id then
+            return sid
+          end
+        end
+      end
     end
-    local ok, info = pcall(rex.block.call, TERMINAL, "process", call_args)
-    if ok and type(info) == "table" then return info end
+  end
+  return ""
+end
+
+local function fetch_process_info(run)
+  if can_use_rpc(run) then
+    local session_id = resolve_session_for_block(run)
+    if session_id ~= "" then
+      local ok, info = pcall(run.call_fn, "block.method", {
+        session_id = session_id,
+        block_id = run.block_id,
+        method = TERMINAL .. ".process",
+      })
+      if ok and type(info) == "table" then return info end
+    end
+    if type(rex) == "table" and type(rex.block) == "table" and type(rex.block.call) == "function" then
+      local call_args = { block_id = run.block_id }
+      if session_id ~= "" then
+        call_args.session_id = session_id
+      end
+      local ok, info = pcall(rex.block.call, TERMINAL, "process", call_args)
+      if ok and type(info) == "table" then return info end
+    end
+    return nil
   end
   local cli_args = { "block", "call", "process" }
   if run.session_id ~= "" then
@@ -421,7 +505,7 @@ function M.resolve_remote_host(block_host_id, server_label, hosts_payload)
     return nil
   end
   for _, entry in ipairs(hosts_payload.hosts) do
-    local detail = type(entry) == "table" and entry.host or nil
+    local detail = type(entry) == "table" and (type(entry.host) == "table" and entry.host or entry) or nil
     if type(detail) == "table" then
       local id_match = block_host_id ~= nil and block_host_id ~= "" and detail.host_id == block_host_id
       local label_match = server_label ~= nil and server_label ~= "" and detail.label == server_label
@@ -447,7 +531,15 @@ local function resolve_remote_rex_host(run)
     end
   end
   if block_host_id == "" and server_label == "" then return nil end
-  local hosts = rex_cli_json(run, { "hosts", "--json" })
+  local hosts = nil
+  if can_use_rpc(run) then
+    local ok, data = pcall(run.call_fn, "hosts.list")
+    if ok and type(data) == "table" then
+      hosts = data
+    end
+  else
+    hosts = rex_cli_json(run, { "hosts", "--json" })
+  end
   return M.resolve_remote_host(block_host_id, server_label, hosts)
 end
 
@@ -472,11 +564,16 @@ local function build_run_context(ctx, args, opts)
   opts = opts or {}
   local rex_bin = trim(opts.rex_bin)
   if rex_bin == "" then rex_bin = DEFAULT_REX_BIN end
+  local call_fn = opts.call
+  if call_fn == nil and type(rex) == "table" and type(rex.call) == "function" then
+    call_fn = rex.call
+  end
   local run = {
     ctx = ctx,
     args = args,
     opts = opts,
     exec_fn = opts.exec or default_exec,
+    call_fn = call_fn,
     rex_bin = rex_bin,
     session_id = resolve_session_id(ctx, args, opts),
   }
@@ -505,12 +602,33 @@ local function resolve_target_host(run)
   return "", false
 end
 
+local function open_split_via_rpc(run, split_spec, host)
+  local session_id = resolve_session_for_block(run)
+  if session_id == "" then
+    return nil, false
+  end
+  split_spec.session_id = session_id
+  local params = M.build_split_rpc_params(split_spec)
+  local ok, res, rpc_err = pcall(run.call_fn, "session.new_split", params)
+  if not ok then
+    local target = host ~= "" and host or "local"
+    error("termcast-browser: couldn't open right split for " .. target .. ": " .. trim(tostring(res)), 0)
+  end
+  if type(res) ~= "table" then
+    local target = host ~= "" and host or "local"
+    local why = trim(tostring(rpc_err or ""))
+    if why == "" then why = "session.new_split failed" end
+    error("termcast-browser: couldn't open right split for " .. target .. ": " .. why, 0)
+  end
+  return res, true
+end
+
 function M.open(ctx, args, opts)
   local run = build_run_context(ctx, args, opts)
   local host, canceled = resolve_target_host(run)
   if canceled then return nil end
 
-  local split_argv = M.build_split_command({
+  local split_spec = {
     rex_bin = run.rex_bin,
     session_id = run.session_id,
     block_id = run.block_id,
@@ -520,15 +638,37 @@ function M.open(ctx, args, opts)
     attach_args = run.opts.attach_args,
     label = run.opts.label,
     focus = run.opts.focus,
-  })
-  local res = run.exec_fn(split_argv, { timeout = 15 })
+  }
+  local split_argv = M.build_split_command(split_spec)
+  local mode = host ~= "" and "remote" or "local"
+
+  if can_use_rpc(run) then
+    local rpc_res, used = open_split_via_rpc(run, split_spec, host)
+    if used then
+      local new_block_id = type(rpc_res.block_ids) == "table" and rpc_res.block_ids[1] or nil
+      return {
+        block_id = run.block_id,
+        new_block_id = new_block_id,
+        host = host ~= "" and host or nil,
+        mode = mode,
+        argv = split_argv,
+      }
+    end
+  end
+
+  local res, exec_err = run.exec_fn(split_argv, { timeout = 15 })
   if type(res) ~= "table" or not res.ok then
     local target = host ~= "" and host or "local"
-    local why = type(res) == "table" and trim(res.stderr) or "rex split failed"
-    if why == "" then why = "rex split exited with code " .. tostring(type(res) == "table" and res.code or "?") end
+    local why = type(res) == "table" and trim(res.stderr) or trim(tostring(exec_err or ""))
+    if why == "" then
+      if type(res) == "table" and res.code ~= nil then
+        why = "rex split exited with code " .. tostring(res.code)
+      else
+        why = "rex split failed"
+      end
+    end
     error("termcast-browser: couldn't open right split for " .. target .. ": " .. why, 0)
   end
-  local mode = host ~= "" and "remote" or "local"
   return {
     block_id = run.block_id,
     host = host ~= "" and host or nil,

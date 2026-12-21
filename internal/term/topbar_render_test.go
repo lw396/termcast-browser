@@ -167,3 +167,23 @@ func TestTopBarRendersAndClearsToastOnRow2(t *testing.T) {
 		t.Fatalf("toast persisted after ClearToast: %q", out.String())
 	}
 }
+
+func TestTopBarTruncatesLongWindowTitle(t *testing.T) {
+	var out bytes.Buffer
+	bar := term.NewTopBar(&out)
+	bar.SetWidth(120)
+	longTitle := "GitHub - lw396/pi-agent-action: GitHub Action that runs the pi coding agent on issues and pull requests"
+	bar.SetState(protocol.WorkspaceState{
+		FocusedPageID: "p1",
+		Pages: []protocol.PageSummary{
+			{PageID: "p1", Space: "user", Kind: protocol.WorkspaceUser, Title: longTitle, URL: "https://github.com/lw396/pi-agent-action"},
+		},
+	})
+	if err := bar.Render(); err != nil {
+		t.Fatalf("Render() error = %v", err)
+	}
+	want := "\x1b]2;GitHub - lw396/pi-agent-action: Git…\x1b\\"
+	if !strings.Contains(out.String(), want) {
+		t.Fatalf("Render() output missing truncated OSC 2 %q in %q", want, out.String())
+	}
+}

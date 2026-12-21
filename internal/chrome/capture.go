@@ -501,6 +501,11 @@ func (r *captureRunner) focusAndFallbackLoop(ctx context.Context, sig captureSig
 			cancelAnchor()
 			settle.stop()
 			r.bumpGeneration()
+			curSession, _ := r.currentSession()
+			r.client.stopScreencastBestEffort(curSession)
+			startCtx, startCancel := context.WithTimeout(ctx, cdpOpTimeout)
+			_ = r.client.startScreencastCommand(startCtx, curSession, r.opts.Format)
+			startCancel()
 			timer.Reset(r.opts.FirstFrameFallback)
 		case target := <-r.settleCh:
 			settle.schedule(target)
@@ -552,6 +557,10 @@ func (c *Client) startScreencastCommand(ctx context.Context, sessionID string, f
 	}
 	if format == ScreencastFormatJPEG {
 		params["quality"] = defaultScreencastQuality
+	}
+	if exp := c.expectedUserViewport(sessionID); exp.phys.width > 0 && exp.phys.height > 0 {
+		params["maxWidth"] = exp.phys.width
+		params["maxHeight"] = exp.phys.height
 	}
 	_, err := c.call(ctx, cdpRequest{
 		Method:    "Page.startScreencast",

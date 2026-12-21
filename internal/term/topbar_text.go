@@ -33,7 +33,8 @@ func sanitizeWindowTitle(s string) string {
 		}
 		b.WriteRune(r)
 	}
-	return cmp.Or(strings.TrimSpace(b.String()), defaultWindowTitle)
+	cleaned := cmp.Or(strings.TrimSpace(b.String()), defaultWindowTitle)
+	return truncateDisplay(cleaned, maxWindowTitleWidth)
 }
 
 func shortURLTitle(raw string) string {

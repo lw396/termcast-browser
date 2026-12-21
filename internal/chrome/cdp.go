@@ -164,6 +164,7 @@ type Client struct {
 	sessionToPage map[string]string
 	lastViewport  protocol.ResizeEvent
 	zoomFactor    float64
+	windowScreen  int8
 
 	stateWatchers    watcherHub[protocol.WorkspaceState]
 	focusWatchers    watcherHub[string]

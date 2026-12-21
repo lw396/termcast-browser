@@ -2,6 +2,7 @@ package chrome
 
 import (
 	"context"
+	json "encoding/json/v2"
 	"fmt"
 
 	"github.com/lw396/termcast-browser/internal/protocol"
@@ -87,6 +88,7 @@ func (c *Client) applyViewportToSession(ctx context.Context, sessionID string, e
 	if scale <= 0 {
 		scale = 1
 	}
+	c.syncUserWindowDisplay(ctx, sessionID, scale)
 	_, err := c.call(ctx, cdpRequest{
 		Method:    "Emulation.setDeviceMetricsOverride",
 		SessionID: sessionID,
@@ -98,6 +100,61 @@ func (c *Client) applyViewportToSession(ctx context.Context, sessionID string, e
 		},
 	})
 	return err
+}
+
+func (c *Client) syncUserWindowDisplay(ctx context.Context, sessionID string, scale float64) {
+	wantScreen := int8(1)
+	left := 0
+	if scale > 1 {
+		wantScreen = 2
+		left = headlessPrimaryScreenW
+	}
+
+	c.mu.Lock()
+	targetID := c.sessionToPage[sessionID]
+	page := c.pages[targetID]
+	if targetID == "" || page == nil || page.kind != protocol.WorkspaceUser || c.windowScreen == wantScreen {
+		c.mu.Unlock()
+		return
+	}
+	if c.windowScreen == 0 && wantScreen == 1 {
+		c.windowScreen = 1
+		c.mu.Unlock()
+		return
+	}
+	c.mu.Unlock()
+
+	raw, err := c.call(ctx, cdpRequest{
+		Method: "Browser.getWindowForTarget",
+		Params: map[string]any{"targetId": targetID},
+	})
+	if err != nil {
+		return
+	}
+	var win struct {
+		WindowID int64 `json:"windowId"`
+	}
+	if err := json.Unmarshal(raw, &win); err != nil || win.WindowID <= 0 {
+		return
+	}
+	_, err = c.call(ctx, cdpRequest{
+		Method: "Browser.setWindowBounds",
+		Params: map[string]any{
+			"windowId": win.WindowID,
+			"bounds": map[string]any{
+				"left":   left,
+				"top":    0,
+				"width":  defaultInitialWidth,
+				"height": defaultInitialHeight,
+			},
+		},
+	})
+	if err != nil {
+		return
+	}
+	c.mu.Lock()
+	c.windowScreen = wantScreen
+	c.mu.Unlock()
 }
 
 func buildCDPMouseParams(evt protocol.MouseEvent) (map[string]any, error) {
