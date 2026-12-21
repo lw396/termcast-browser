@@ -333,20 +333,3 @@ func verifyDaemonAcceptsSession(t *testing.T, sockPath string) {
 		t.Fatalf("reconnect initial control type = %q, want %q", msg.Type, protocol.MessageTypeWorkspaceState)
 	}
 }
-
-func waitForCondition(t *testing.T, timeout time.Duration, check func() error) {
-	t.Helper()
-
-	deadline := time.Now().Add(timeout)
-	var lastErr error
-	for time.Now().Before(deadline) {
-		lastErr = check()
-		if lastErr == nil {
-			return
-		}
-		time.Sleep(defaultPollInterval)
-	}
-	if err := check(); err != nil {
-		t.Fatal(err)
-	}
-}

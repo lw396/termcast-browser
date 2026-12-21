@@ -151,6 +151,21 @@ func waitUntil(timeout time.Duration, pred func() bool) bool {
 	return false
 }
 
+func waitForCondition(t *testing.T, timeout time.Duration, check func() error) {
+	t.Helper()
+
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if check() == nil {
+			return
+		}
+		time.Sleep(defaultPollInterval)
+	}
+	if err := check(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func (h *Harness) StartAttach(ctx context.Context, size pty.Winsize, extraArgs ...string) (*PTYProcess, error) {
 	args := []string{
 		"attach",
