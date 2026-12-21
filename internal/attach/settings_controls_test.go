@@ -989,3 +989,133 @@ func waitStringChan(t *testing.T, ch <-chan string) string {
 		return ""
 	}
 }
+
+func TestAttachSettingsModalQualityDisplaysAndUpdatesChromaStatusLive(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	sockPath := filepath.Join(t.TempDir(), "chroma.sock")
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+
+	statusForQuality := func(q string) *protocol.SessionStatus {
+		switch q {
+		case config.QualityHigh:
+			return &protocol.SessionStatus{
+				Codec:       string(media.CodecH264),
+				Encoder:     "libx264",
+				Chroma:      string(media.Chroma444),
+				BitrateKbps: 4000,
+				Quality:     config.QualityHigh,
+			}
+		case config.QualityLow:
+			return &protocol.SessionStatus{
+				Codec:       string(media.CodecH264),
+				Encoder:     "h264_vaapi",
+				Chroma:      string(media.Chroma420),
+				BitrateKbps: 1250,
+				Quality:     config.QualityLow,
+			}
+		default:
+			return &protocol.SessionStatus{
+				Codec:       string(media.CodecH264),
+				Encoder:     "h264_vaapi",
+				Chroma:      string(media.Chroma420),
+				BitrateKbps: 2500,
+				Quality:     config.QualityBalanced,
+			}
+		}
+	}
+
+	ipc := serve.NewIPCServer(sockPath)
+	srvCtx, srvCancel := context.WithCancel(ctx)
+	srvDone := make(chan error, 1)
+	go func() {
+		srvDone <- ipc.Serve(srvCtx, func(connCtx context.Context, conn net.Conn) {
+			res, err := transport.ServerHandshake(connCtx, conn, func(ch protocol.ClientHello) protocol.ServerHello {
+				return protocol.ServerHello{Version: protocol.Version, Codec: string(media.CodecH264)}
+			})
+			if err != nil {
+				return
+			}
+			sess := transport.NewStreamSession(conn)
+			defer sess.Close()
+			_ = sess.SendControl(connCtx, protocol.ControlMessage{
+				Type: protocol.MessageTypeWorkspaceState,
+				WorkspaceState: &protocol.WorkspaceState{
+					FocusedPageID: "u1",
+					Pages:         []protocol.PageSummary{{PageID: "u1", Space: protocol.UserSpace, Kind: protocol.WorkspaceUser, Title: "Chroma", URL: "https://chroma.test"}},
+				},
+			})
+			_ = sess.SendControl(connCtx, protocol.ControlMessage{
+				Type:          protocol.MessageTypeSessionStatus,
+				SessionStatus: statusForQuality(res.Client.Quality),
+			})
+			for {
+				msg, err := sess.RecvControl(connCtx)
+				if err != nil {
+					return
+				}
+				if msg.Type == protocol.MessageTypeStreamSettings && msg.StreamSettings != nil {
+					_ = sess.SendControl(connCtx, protocol.ControlMessage{
+						Type:          protocol.MessageTypeSessionStatus,
+						SessionStatus: statusForQuality(msg.StreamSettings.Quality),
+					})
+				}
+			}
+		})
+	}()
+	t.Cleanup(func() { srvCancel(); <-srvDone })
+	waitIPCReady(t, ipc.Ready(), srvDone)
+
+	inR, inW := io.Pipe()
+	t.Cleanup(func() { _ = inW.Close(); _ = inR.Close() })
+	out := &syncBuffer{}
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	t.Cleanup(runCancel)
+	client := attach.NewClient(attach.Config{
+		SocketPath:  sockPath,
+		ConfigPath:  cfgPath,
+		Preferences: config.Defaults(),
+		Codec:       media.CodecH264,
+		Quality:     config.QualityBalanced,
+		Stdin:       inR,
+		Stdout:      out,
+		WinSize:     newFakeWinSizeSource(term.WinSize{Cols: 80, Rows: 24, WidthPx: 800, HeightPx: 480}),
+	})
+	t.Cleanup(func() { _ = client.Close() })
+
+	runDone := make(chan error, 1)
+	go func() { runDone <- client.Run(runCtx) }()
+
+	waitForOutputContains(t, out, "Chroma", "⚙")
+
+	openOff := out.Len()
+	_, _ = io.WriteString(inW, "\x1b[44;5u")
+	waitForOutputAfter(t, outputExpect{
+		out:    out,
+		offset: openOff,
+		wants:  []string{"h264 4:2:0 (h264_vaapi)", "‹ balanced › (4:2:0)", "2500 kbps"},
+	})
+
+	// Navigate to Video Quality (jj) and step balanced -> high: updates live to libx264 4:4:4.
+	highOff := out.Len()
+	_, _ = io.WriteString(inW, "jj\x1b[C")
+	waitForOutputAfter(t, outputExpect{
+		out:    out,
+		offset: highOff,
+		wants:  []string{"h264 4:4:4 (libx264)", "‹ high › (4:4:4)", "4000 kbps"},
+	})
+
+	// Step high -> low (wrap right): updates live back to h264_vaapi 4:2:0.
+	lowOff := out.Len()
+	_, _ = io.WriteString(inW, "\x1b[C")
+	waitForOutputAfter(t, outputExpect{
+		out:    out,
+		offset: lowOff,
+		wants:  []string{"h264 4:2:0 (h264_vaapi)", "‹ low › (4:2:0)", "1250 kbps"},
+	})
+
+	runCancel()
+	waitForRunExit(t, runDone, "context cancel")
+}

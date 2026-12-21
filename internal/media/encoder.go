@@ -33,6 +33,7 @@ type EncoderConfig struct {
 	Height      int
 	FPS         int
 	BitrateKbps int
+	Quality     QualityPreset
 	FFmpegBin   string
 	HWAccel     HWAccelMode
 }
@@ -105,9 +106,16 @@ func (b *limitedBuffer) String() string {
 
 type FFmpegEncoder struct {
 	mu                sync.Mutex
+	probeMu           sync.Mutex
+	closeCtx          context.Context
+	closeCancel       context.CancelFunc
 	cfg               EncoderConfig
 	spec              codecSpec
 	bin               string
+	hwProbed          bool
+	hwProbe           HWProbeResult
+	hwFailed          bool
+	swFailed          bool
 	videoEncoder      string
 	vaapiDevice       string
 	usingHW           bool
@@ -117,6 +125,7 @@ type FFmpegEncoder struct {
 	proc              *ffmpegProc
 	streamHeader      []byte
 	forceKeyFrame     bool
+	policyDirty       bool
 	restarts          atomic.Uint64
 	closed            bool
 }
@@ -131,7 +140,12 @@ func NewFFmpegEncoder(cfg EncoderConfig) (*FFmpegEncoder, error) {
 	if err != nil {
 		return nil, err
 	}
+	quality, err := ParseQualityPreset(string(cfg.Quality))
+	if err != nil {
+		return nil, err
+	}
 	cfg.HWAccel = hwMode
+	cfg.Quality = quality
 	cfg.FPS = cmp.Or(cfg.FPS, defaultEncodeFPS)
 	cfg.BitrateKbps = cmp.Or(cfg.BitrateKbps, defaultBitrateKbps)
 
@@ -140,32 +154,28 @@ func NewFFmpegEncoder(cfg EncoderConfig) (*FFmpegEncoder, error) {
 		return nil, err
 	}
 
-	videoEnc := spec.softwareEncoder
-	var vaapiDev string
-	usingHW := false
-	if hwMode == HWAccelAuto && cfg.Codec == CodecH264 {
-		probe := ProbeHardwareEncoder(context.Background(), HWProbeOptions{
+	closeCtx, closeCancel := context.WithCancel(context.Background())
+	enc := &FFmpegEncoder{
+		closeCtx:    closeCtx,
+		closeCancel: closeCancel,
+		cfg:         cfg,
+		spec:        spec,
+		bin:         bin,
+	}
+	if ShouldProbeHardware(cfg.Codec, hwMode, quality) {
+		enc.hwProbe = ProbeHardwareEncoder(closeCtx, HWProbeOptions{
 			FFmpegBin: bin,
 			Codec:     cfg.Codec,
 		})
-		if probe.Selected != "" {
-			videoEnc = probe.Selected
-			vaapiDev = probe.VAAPIDevice
-			usingHW = true
-		}
+		enc.hwProbed = true
 	}
+	enc.applySelectionLocked()
+	enc.policyDirty = false
 
-	enc := &FFmpegEncoder{
-		cfg:          cfg,
-		spec:         spec,
-		bin:          bin,
-		videoEncoder: videoEnc,
-		vaapiDevice:  vaapiDev,
-		usingHW:      usingHW,
-	}
 	if cfg.Width > 0 && cfg.Height > 0 {
 		w, h := enc.targetDimsLocked(cfg.Width, cfg.Height)
 		if err := enc.startWithFallbackLocked(w, h); err != nil {
+			closeCancel()
 			return nil, err
 		}
 	}
@@ -203,12 +213,13 @@ func (e *FFmpegEncoder) Encode(frame *Frame) (*EncodedPacket, error) {
 
 	wantW, wantH := e.targetDimsLocked(frame.Width, frame.Height)
 	needsRestart := e.proc == nil || e.width != wantW || e.height != wantH ||
-		e.forceKeyFrame || e.cfg.BitrateKbps != e.activeBitrateKbps
+		e.forceKeyFrame || e.cfg.BitrateKbps != e.activeBitrateKbps || e.policyDirty
 	if needsRestart {
 		if err := e.startWithFallbackLocked(wantW, wantH); err != nil {
 			return nil, err
 		}
 		e.forceKeyFrame = false
+		e.policyDirty = false
 	}
 
 	rawRGBA, err := packEvenRGBA(frame, e.width, e.height)
@@ -216,7 +227,7 @@ func (e *FFmpegEncoder) Encode(frame *Frame) (*EncodedPacket, error) {
 		return nil, err
 	}
 
-	coded, err := e.encodeRawFrameLocked(rawRGBA, wantW, wantH)
+	coded, err := e.encodeRawFrameLocked(frame, rawRGBA)
 	if err != nil {
 		return nil, err
 	}
@@ -228,21 +239,17 @@ func (e *FFmpegEncoder) Encode(frame *Frame) (*EncodedPacket, error) {
 	}, nil
 }
 
-func (e *FFmpegEncoder) encodeRawFrameLocked(rawRGBA []byte, width, height int) (codedFrame, error) {
+func (e *FFmpegEncoder) encodeRawFrameLocked(frame *Frame, rawRGBA []byte) (codedFrame, error) {
 	coded, err := e.writeAndReadFrameLocked(rawRGBA)
 	if err == nil {
 		return coded, nil
 	}
 	e.resetProcLocked()
-	if !e.usingHW {
-		return codedFrame{}, err
+	fallbackRGBA, fbErr := e.fallbackAfterEncodeErrorLocked(frame, err)
+	if fbErr != nil {
+		return codedFrame{}, fbErr
 	}
-	e.switchToSoftwareLocked()
-	if startErr := e.startLocked(width, height); startErr != nil {
-		return codedFrame{}, startErr
-	}
-	e.forceKeyFrame = false
-	coded, err = e.writeAndReadFrameLocked(rawRGBA)
+	coded, err = e.writeAndReadFrameLocked(fallbackRGBA)
 	if err != nil {
 		e.resetProcLocked()
 	}
@@ -278,6 +285,7 @@ func (e *FFmpegEncoder) startWithFallbackLocked(width, height int) error {
 }
 
 func (e *FFmpegEncoder) switchToSoftwareLocked() {
+	e.hwFailed = true
 	e.usingHW = false
 	e.videoEncoder = e.spec.softwareEncoder
 	e.vaapiDevice = ""
@@ -313,8 +321,12 @@ func (e *FFmpegEncoder) Close() error {
 	e.closed = true
 	proc := e.proc
 	e.proc = nil
+	cancel := e.closeCancel
 	e.mu.Unlock()
 
+	if cancel != nil {
+		cancel()
+	}
 	proc.stop()
 	return nil
 }

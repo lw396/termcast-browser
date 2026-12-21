@@ -26,6 +26,7 @@ type SettingsStatus struct {
 	Target         string
 	Codec          string
 	Encoder        string
+	Chroma         string
 	BitrateKbps    int
 	CanvasWidth    int
 	CanvasHeight   int
@@ -325,6 +326,9 @@ func formatTransportTarget(s SettingsStatus) string {
 
 func formatCodecEncoder(s SettingsStatus) string {
 	codec := cmp.Or(s.Codec, modalEmptyValue)
+	if s.Chroma != "" {
+		codec += " " + s.Chroma
+	}
 	if s.Encoder == "" || s.Encoder == s.Codec {
 		return codec
 	}

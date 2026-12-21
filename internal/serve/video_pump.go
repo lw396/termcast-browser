@@ -54,6 +54,7 @@ func (d *Daemon) newSessionEncoder(spec sessionEncoderSpec) (media.Encoder, erro
 		Width:       spec.width,
 		Height:      spec.height,
 		BitrateKbps: media.ViewportBaseBitrateKbpsForQuality(spec.width, spec.height, spec.quality),
+		Quality:     spec.quality,
 		FFmpegBin:   d.cfg.FFmpegBin,
 		HWAccel:     d.cfg.HWAccel,
 	})
