@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -52,9 +53,42 @@ func newReleaseServerFixture(t *testing.T, tag string, payload []byte, badSHA bo
 	return fix
 }
 
-func writeIsolatedSSHShim(t *testing.T, remoteHome, remotePath string) string {
+func isolatedRemotePath(t *testing.T, extraDirs ...string) string {
 	t.Helper()
 
+	cleanBin := t.TempDir()
+	tools := []string{
+		"uname", "mkdir", "mktemp", "chmod", "mv", "rm", "awk",
+		"curl", "wget", "sha256sum", "shasum", "openssl",
+	}
+	for _, tool := range tools {
+		target, err := exec.LookPath(tool)
+		if err != nil {
+			continue
+		}
+		absTarget, err := filepath.Abs(target)
+		if err != nil {
+			t.Fatalf("Abs(%s) error = %v", target, err)
+		}
+		if err := os.Symlink(absTarget, filepath.Join(cleanBin, tool)); err != nil {
+			t.Fatalf("Symlink(%s) error = %v", tool, err)
+		}
+	}
+
+	dirs := make([]string, 0, len(extraDirs)+1)
+	for _, dir := range extraDirs {
+		if dir != "" {
+			dirs = append(dirs, dir)
+		}
+	}
+	dirs = append(dirs, cleanBin)
+	return strings.Join(dirs, string(os.PathListSeparator))
+}
+
+func writeIsolatedSSHShim(t *testing.T, remoteHome string, extraPathDirs ...string) string {
+	t.Helper()
+
+	remotePath := isolatedRemotePath(t, extraPathDirs...)
 	shimPath := filepath.Join(t.TempDir(), "ssh-sync-shim.sh")
 	script := fmt.Sprintf(`#!/bin/sh
 while [ "$#" -gt 0 ]; do
@@ -95,8 +129,7 @@ func TestProbeRemoteChecksPathThenLocalBin(t *testing.T) {
 	localBin := filepath.Join(remoteHome, ".local", "bin", "termcast-browser")
 	writeFakeRemoteBinary(t, localBin, "v0.1.0")
 
-	nonLoginPath := pathBinDir + ":/usr/bin:/bin"
-	shim := writeIsolatedSSHShim(t, remoteHome, nonLoginPath)
+	shim := writeIsolatedSSHShim(t, remoteHome, pathBinDir)
 
 	probe, err := ProbeRemote(t.Context(), SyncConfig{
 		Host:   "devbox",
@@ -126,7 +159,7 @@ func TestProbeRemoteChecksPathThenLocalBin(t *testing.T) {
 
 func TestSyncRemoteBinaryAutoInstallsMissingWithChecksumAndProgress(t *testing.T) {
 	remoteHome := t.TempDir()
-	shim := writeIsolatedSSHShim(t, remoteHome, os.Getenv("PATH"))
+	shim := writeIsolatedSSHShim(t, remoteHome)
 	payload := []byte("#!/bin/sh\necho 'termcast-browser version v0.2.0'\n")
 	fix := newReleaseServerFixture(t, "v0.2.0", payload, false)
 
@@ -176,7 +209,7 @@ func TestSyncRemoteBinaryAutoInstallsMissingWithChecksumAndProgress(t *testing.T
 
 func TestSyncRemoteBinaryRejectsSHA256MismatchAndCleansUp(t *testing.T) {
 	remoteHome := t.TempDir()
-	shim := writeIsolatedSSHShim(t, remoteHome, os.Getenv("PATH"))
+	shim := writeIsolatedSSHShim(t, remoteHome)
 	payload := []byte("#!/bin/sh\necho bad\n")
 	fix := newReleaseServerFixture(t, "v0.2.0", payload, true)
 
@@ -201,7 +234,7 @@ func TestSyncRemoteBinaryRejectsSHA256MismatchAndCleansUp(t *testing.T) {
 
 func TestSyncRemoteBinaryMissingRespectsNoAutoInstall(t *testing.T) {
 	remoteHome := t.TempDir()
-	shim := writeIsolatedSSHShim(t, remoteHome, os.Getenv("PATH"))
+	shim := writeIsolatedSSHShim(t, remoteHome)
 	fix := newReleaseServerFixture(t, "v0.2.0", []byte("unused"), false)
 
 	_, err := SyncRemoteBinary(t.Context(), SyncConfig{
@@ -226,7 +259,7 @@ func TestSyncRemoteBinaryVersionMismatchPromptAndAutoUpgrade(t *testing.T) {
 		remoteHome := t.TempDir()
 		localBin := filepath.Join(remoteHome, ".local", "bin", "termcast-browser")
 		writeFakeRemoteBinary(t, localBin, "v0.1.0")
-		shim := writeIsolatedSSHShim(t, remoteHome, os.Getenv("PATH"))
+		shim := writeIsolatedSSHShim(t, remoteHome)
 		fix := newReleaseServerFixture(t, "v0.2.0", newPayload, false)
 
 		var progress bytes.Buffer
@@ -257,7 +290,7 @@ func TestSyncRemoteBinaryVersionMismatchPromptAndAutoUpgrade(t *testing.T) {
 		remoteHome := t.TempDir()
 		localBin := filepath.Join(remoteHome, ".local", "bin", "termcast-browser")
 		writeFakeRemoteBinary(t, localBin, "v0.1.0")
-		shim := writeIsolatedSSHShim(t, remoteHome, os.Getenv("PATH"))
+		shim := writeIsolatedSSHShim(t, remoteHome)
 		fix := newReleaseServerFixture(t, "v0.2.0", newPayload, false)
 
 		var progress bytes.Buffer
@@ -288,7 +321,7 @@ func TestSyncRemoteBinaryVersionMismatchPromptAndAutoUpgrade(t *testing.T) {
 		remoteHome := t.TempDir()
 		localBin := filepath.Join(remoteHome, ".local", "bin", "termcast-browser")
 		writeFakeRemoteBinary(t, localBin, "v0.1.0")
-		shim := writeIsolatedSSHShim(t, remoteHome, os.Getenv("PATH"))
+		shim := writeIsolatedSSHShim(t, remoteHome)
 		fix := newReleaseServerFixture(t, "v0.2.0", newPayload, false)
 
 		var progress bytes.Buffer
@@ -318,7 +351,7 @@ func TestSyncRemoteBinaryDevBuildBehavior(t *testing.T) {
 		remoteHome := t.TempDir()
 		localBin := filepath.Join(remoteHome, ".local", "bin", "termcast-browser")
 		writeFakeRemoteBinary(t, localBin, "v0.1.0")
-		shim := writeIsolatedSSHShim(t, remoteHome, os.Getenv("PATH"))
+		shim := writeIsolatedSSHShim(t, remoteHome)
 		fix := newReleaseServerFixture(t, "v0.3.0", []byte("new"), false)
 
 		var progress bytes.Buffer
@@ -346,7 +379,7 @@ func TestSyncRemoteBinaryDevBuildBehavior(t *testing.T) {
 
 	t.Run("dev build with missing remote binary prompts for --remote-version", func(t *testing.T) {
 		remoteHome := t.TempDir()
-		shim := writeIsolatedSSHShim(t, remoteHome, os.Getenv("PATH"))
+		shim := writeIsolatedSSHShim(t, remoteHome)
 		_, err := SyncRemoteBinary(t.Context(), SyncConfig{
 			Host:         "devbox",
 			SSHBin:       shim,
@@ -359,7 +392,7 @@ func TestSyncRemoteBinaryDevBuildBehavior(t *testing.T) {
 
 	t.Run("dev build with explicit --remote-version installs specified tag", func(t *testing.T) {
 		remoteHome := t.TempDir()
-		shim := writeIsolatedSSHShim(t, remoteHome, os.Getenv("PATH"))
+		shim := writeIsolatedSSHShim(t, remoteHome)
 		payload := []byte("#!/bin/sh\necho 'termcast-browser version v0.3.0'\n")
 		fix := newReleaseServerFixture(t, "v0.3.0", payload, false)
 
@@ -402,7 +435,7 @@ func TestSyncRemoteBinaryMismatchNoAutoInstallAndReadOnlyPathFallback(t *testing
 		remoteHome := t.TempDir()
 		localBin := filepath.Join(remoteHome, ".local", "bin", "termcast-browser")
 		writeFakeRemoteBinary(t, localBin, "v0.1.0")
-		shim := writeIsolatedSSHShim(t, remoteHome, os.Getenv("PATH"))
+		shim := writeIsolatedSSHShim(t, remoteHome)
 		fix := newReleaseServerFixture(t, "v0.2.0", []byte("unused"), false)
 
 		var progress bytes.Buffer
@@ -448,7 +481,7 @@ func TestSyncRemoteBinaryMismatchNoAutoInstallAndReadOnlyPathFallback(t *testing
 			t.Fatalf("WriteFile(sudo trap) error = %v", err)
 		}
 
-		shim := writeIsolatedSSHShim(t, remoteHome, trapDir+":"+roDir+":"+os.Getenv("PATH"))
+		shim := writeIsolatedSSHShim(t, remoteHome, trapDir, roDir)
 		newPayload := []byte("#!/bin/sh\necho 'termcast-browser version v0.2.0'\n")
 		fix := newReleaseServerFixture(t, "v0.2.0", newPayload, false)
 
@@ -473,4 +506,46 @@ func TestSyncRemoteBinaryMismatchNoAutoInstallAndReadOnlyPathFallback(t *testing
 			t.Fatal("remote sync unexpectedly invoked sudo")
 		}
 	})
+}
+
+func TestSyncRemoteBinaryIgnoresHostPathBinary(t *testing.T) {
+	hostBinDir := t.TempDir()
+	hostBin := filepath.Join(hostBinDir, "termcast-browser")
+	writeFakeRemoteBinary(t, hostBin, "v9.9.9")
+	t.Setenv("PATH", hostBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	remoteHome := t.TempDir()
+	shim := writeIsolatedSSHShim(t, remoteHome)
+
+	probe, err := ProbeRemote(t.Context(), SyncConfig{
+		Host:   "devbox",
+		SSHBin: shim,
+	})
+	if err != nil {
+		t.Fatalf("ProbeRemote() error = %v", err)
+	}
+	if probe.Exists {
+		t.Fatalf("ProbeRemote() leaked host PATH binary: %+v", probe)
+	}
+
+	payload := []byte("#!/bin/sh\necho 'termcast-browser version v0.2.0'\n")
+	fix := newReleaseServerFixture(t, "v0.2.0", payload, false)
+	res, err := SyncRemoteBinary(t.Context(), SyncConfig{
+		Host:           "devbox",
+		SSHBin:         shim,
+		LocalVersion:   "v0.2.0",
+		ReleaseBaseURL: fix.server.URL,
+	})
+	if err != nil {
+		t.Fatalf("SyncRemoteBinary() error = %v", err)
+	}
+	wantPath := filepath.Join(remoteHome, ".local", "bin", "termcast-browser")
+	if res.Action != SyncActionInstalled || res.RemoteBin != wantPath {
+		t.Fatalf("SyncResult = %+v, want installed %s", res, wantPath)
+	}
+
+	rawHost, err := os.ReadFile(hostBin)
+	if err != nil || !strings.Contains(string(rawHost), "v9.9.9") {
+		t.Fatalf("host PATH binary was modified: got %q, err=%v", rawHost, err)
+	}
 }
