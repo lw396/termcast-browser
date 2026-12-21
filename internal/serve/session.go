@@ -106,6 +106,7 @@ func (d *Daemon) prepareSessionStream(ctx context.Context, vs *ViewingSession, c
 
 	bitrateCtrl := newSessionBitrateController(enc, bitrateInit{width: width, height: height, quality: activeQuality})
 	adaptive := newSessionAdaptive(adaptiveSpec{codec: codec, feedbackEnabled: vs.ServerHello.NetworkFeedback})
+	attachFastLoop(adaptive, client)
 	metrics := newPipelineMetrics()
 	slowLoop := newSlowLoopController(slowLoopSpec{
 		enc: enc, bitrateCtrl: bitrateCtrl, adaptive: adaptive,

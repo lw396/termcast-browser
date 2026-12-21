@@ -1,6 +1,7 @@
 package serve
 
 import (
+	"slices"
 	"sync"
 	"time"
 
@@ -51,15 +52,16 @@ type sessionAdaptive struct {
 	now             func() time.Time
 	sessionStart    time.Time
 	feedbackEnabled bool
+	onSnapshot      func(media.BWESnapshot)
 
-	mu             sync.Mutex
-	onSnapshot     func(media.BWESnapshot)
-	onUpgrade      func()
-	hasSample      bool
-	lastSentTS     time.Duration
-	minValidEchoTS time.Duration
-	adaptiveTier   string
-	captureDiag    captureDiagnostics
+	mu                sync.Mutex
+	hasSample         bool
+	lastSentTS        time.Duration
+	minValidEchoTS    time.Duration
+	adaptiveTier      string
+	captureDiag       captureDiagnostics
+	snapshotListeners []func(media.BWESnapshot)
+	upgradeListeners  []func()
 }
 
 func newSessionAdaptive(spec adaptiveSpec) *sessionAdaptive {
@@ -146,16 +148,6 @@ func (a *sessionAdaptive) observeSend(obs media.SendObservation) media.BWESnapsh
 	return snap
 }
 
-func (a *sessionAdaptive) setHooks(onSnapshot func(media.BWESnapshot), onUpgrade func()) {
-	if a == nil {
-		return
-	}
-	a.mu.Lock()
-	a.onSnapshot = onSnapshot
-	a.onUpgrade = onUpgrade
-	a.mu.Unlock()
-}
-
 func (a *sessionAdaptive) onTransportUpgrade() {
 	if a == nil {
 		return
@@ -165,13 +157,31 @@ func (a *sessionAdaptive) onTransportUpgrade() {
 	if cutoff > a.minValidEchoTS {
 		a.minValidEchoTS = cutoff
 	}
-	onUpgrade := a.onUpgrade
+	listeners := slices.Clone(a.upgradeListeners)
 	a.mu.Unlock()
 
 	a.bwe.OnTransportUpgrade()
-	if onUpgrade != nil {
-		onUpgrade()
+	for _, fn := range listeners {
+		fn()
 	}
+}
+
+func (a *sessionAdaptive) addSnapshotListener(fn func(media.BWESnapshot)) {
+	if a == nil || fn == nil {
+		return
+	}
+	a.mu.Lock()
+	a.snapshotListeners = append(a.snapshotListeners, fn)
+	a.mu.Unlock()
+}
+
+func (a *sessionAdaptive) addUpgradeListener(fn func()) {
+	if a == nil || fn == nil {
+		return
+	}
+	a.mu.Lock()
+	a.upgradeListeners = append(a.upgradeListeners, fn)
+	a.mu.Unlock()
 }
 
 func (a *sessionAdaptive) snapshot() media.BWESnapshot {
@@ -195,7 +205,15 @@ func (a *sessionAdaptive) setCaptureDiagnostics(diag captureDiagnostics) {
 		return
 	}
 	a.mu.Lock()
-	a.captureDiag = diag
+	if diag.format != "" {
+		a.captureDiag.format = diag.format
+	}
+	if diag.targetFPS > 0 {
+		a.captureDiag.targetFPS = diag.targetFPS
+	}
+	if diag.motionScale > 0 {
+		a.captureDiag.motionScale = diag.motionScale
+	}
 	a.mu.Unlock()
 }
 
@@ -232,10 +250,13 @@ func (a *sessionAdaptive) applyDiagnostics(status *protocol.SessionStatus) {
 }
 
 func (a *sessionAdaptive) notifySnapshot(snap media.BWESnapshot) {
+	if a.onSnapshot != nil {
+		a.onSnapshot(snap)
+	}
 	a.mu.Lock()
-	fn := a.onSnapshot
+	listeners := slices.Clone(a.snapshotListeners)
 	a.mu.Unlock()
-	if fn != nil {
+	for _, fn := range listeners {
 		fn(snap)
 	}
 }

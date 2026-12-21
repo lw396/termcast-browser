@@ -64,7 +64,8 @@ func newSlowLoopController(spec slowLoopSpec) *slowLoopController {
 	}
 
 	spec.adaptive.setAdaptiveTier(string(initProfile.Tier))
-	spec.adaptive.setHooks(ctrl.onBWESnapshot, ctrl.onTransportUpgrade)
+	spec.adaptive.addSnapshotListener(ctrl.onBWESnapshot)
+	spec.adaptive.addUpgradeListener(ctrl.onTransportUpgrade)
 	return ctrl
 }
 

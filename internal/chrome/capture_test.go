@@ -38,6 +38,7 @@ type fakeCDPServer struct {
 	screenshotPNG []byte
 	extraPages    []map[string]any
 	onScreenshot  func(ctx context.Context, sessionID string) []byte
+	onCommand     func(fakeCDPMessage)
 }
 
 func newFakeCDPServer(t *testing.T, screenshotColor color.RGBA) *fakeCDPServer {
@@ -85,6 +86,12 @@ func (f *fakeCDPServer) handleWS(w http.ResponseWriter, r *http.Request) {
 }
 
 func (f *fakeCDPServer) respond(ctx context.Context, conn *websocket.Conn, req fakeCDPMessage) {
+	f.mu.Lock()
+	onCmd := f.onCommand
+	f.mu.Unlock()
+	if onCmd != nil {
+		onCmd(req)
+	}
 	var result map[string]any
 	switch req.Method {
 	case "Target.getTargets":
