@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 const (
@@ -48,6 +49,10 @@ type KeyFrameRequester interface {
 
 type ActiveEncoderProvider interface {
 	ActiveEncoder() string
+}
+
+type RestartCounter interface {
+	RestartCount() uint64
 }
 
 type ffmpegProc struct {
@@ -100,28 +105,29 @@ func (b *limitedBuffer) String() string {
 }
 
 type FFmpegEncoder struct {
-	mu            sync.Mutex
-	probeMu       sync.Mutex
-	closeCtx      context.Context
-	closeCancel   context.CancelFunc
-	cfg           EncoderConfig
-	spec          codecSpec
-	bin           string
-	hwProbed      bool
-	hwProbe       HWProbeResult
-	hwFailed      bool
-	swFailed      bool
-	videoEncoder  string
-	vaapiDevice   string
-	usingHW       bool
-	width         int
-	height        int
-	proc          *ffmpegProc
-	streamHeader  []byte
-	forceKeyFrame bool
-	bitrateDirty  bool
-	policyDirty   bool
-	closed        bool
+	mu                sync.Mutex
+	probeMu           sync.Mutex
+	closeCtx          context.Context
+	closeCancel       context.CancelFunc
+	cfg               EncoderConfig
+	spec              codecSpec
+	bin               string
+	hwProbed          bool
+	hwProbe           HWProbeResult
+	hwFailed          bool
+	swFailed          bool
+	videoEncoder      string
+	vaapiDevice       string
+	usingHW           bool
+	width             int
+	height            int
+	activeBitrateKbps int
+	proc              *ffmpegProc
+	streamHeader      []byte
+	forceKeyFrame     bool
+	policyDirty       bool
+	restarts          atomic.Uint64
+	closed            bool
 }
 
 func NewFFmpegEncoder(cfg EncoderConfig) (*FFmpegEncoder, error) {
@@ -189,6 +195,10 @@ func (e *FFmpegEncoder) ActiveEncoder() string {
 	return e.videoEncoder
 }
 
+func (e *FFmpegEncoder) RestartCount() uint64 {
+	return e.restarts.Load()
+}
+
 func (e *FFmpegEncoder) Encode(frame *Frame) (*EncodedPacket, error) {
 	if frame == nil {
 		return nil, errors.New("media: nil frame")
@@ -202,12 +212,13 @@ func (e *FFmpegEncoder) Encode(frame *Frame) (*EncodedPacket, error) {
 	}
 
 	wantW, wantH := e.targetDimsLocked(frame.Width, frame.Height)
-	if e.proc == nil || e.width != wantW || e.height != wantH || e.forceKeyFrame || e.bitrateDirty || e.policyDirty {
+	needsRestart := e.proc == nil || e.width != wantW || e.height != wantH ||
+		e.forceKeyFrame || e.cfg.BitrateKbps != e.activeBitrateKbps || e.policyDirty
+	if needsRestart {
 		if err := e.startWithFallbackLocked(wantW, wantH); err != nil {
 			return nil, err
 		}
 		e.forceKeyFrame = false
-		e.bitrateDirty = false
 		e.policyDirty = false
 	}
 
@@ -291,10 +302,7 @@ func (e *FFmpegEncoder) SetBitrate(kbps int) {
 		return
 	}
 	e.mu.Lock()
-	if e.cfg.BitrateKbps != kbps {
-		e.cfg.BitrateKbps = kbps
-		e.bitrateDirty = true
-	}
+	e.cfg.BitrateKbps = kbps
 	e.mu.Unlock()
 }
 
@@ -338,7 +346,9 @@ func (e *FFmpegEncoder) startLocked(width, height int) error {
 	e.proc = proc
 	e.width = width
 	e.height = height
+	e.activeBitrateKbps = e.cfg.BitrateKbps
 	e.streamHeader = nil
+	e.restarts.Add(1)
 	return nil
 }
 

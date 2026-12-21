@@ -149,6 +149,74 @@ func TestFFmpegEncoderRequestKeyFrame(t *testing.T) {
 	}
 }
 
+func TestFFmpegEncoderRestartCountAndRevertedBitrateNoRestart(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real ffmpeg restart count test in short mode")
+	}
+
+	size := image.Pt(128, 96)
+	enc, err := media.NewFFmpegEncoder(media.EncoderConfig{
+		Codec:       media.CodecH264,
+		Width:       size.X,
+		Height:      size.Y,
+		FPS:         30,
+		BitrateKbps: 2000,
+		HWAccel:     media.HWAccelOff,
+	})
+	if err != nil {
+		t.Fatalf("NewFFmpegEncoder() error = %v", err)
+	}
+	defer enc.Close()
+
+	var counter media.RestartCounter = enc
+	if got := counter.RestartCount(); got != 1 {
+		t.Fatalf("initial RestartCount() = %d, want 1", got)
+	}
+
+	red := color.RGBA{R: 220, G: 30, B: 40, A: 255}
+	if _, err := enc.Encode(makeSolidFrame(size, red, 0)); err != nil {
+		t.Fatalf("Encode(1) error = %v", err)
+	}
+	if _, err := enc.Encode(makeSolidFrame(size, red, 33*time.Millisecond)); err != nil {
+		t.Fatalf("Encode(2) error = %v", err)
+	}
+	if got := counter.RestartCount(); got != 1 {
+		t.Fatalf("RestartCount() after steady encode = %d, want 1", got)
+	}
+
+	// Changing bitrate and reverting back to active bitrate before Encode must not restart ffmpeg.
+	enc.SetBitrate(800)
+	enc.SetBitrate(2000)
+	pkt3, err := enc.Encode(makeSolidFrame(size, red, 66*time.Millisecond))
+	if err != nil {
+		t.Fatalf("Encode(3 after reverted bitrate) error = %v", err)
+	}
+	if pkt3.KeyFrame {
+		t.Fatal("reverted bitrate unexpectedly forced encoder restart/keyframe")
+	}
+	if got := counter.RestartCount(); got != 1 {
+		t.Fatalf("RestartCount() after reverted bitrate = %d, want 1", got)
+	}
+
+	// RequestKeyFrame increments RestartCount once.
+	enc.RequestKeyFrame()
+	if _, err := enc.Encode(makeSolidFrame(size, red, 99*time.Millisecond)); err != nil {
+		t.Fatalf("Encode(4 after PLI) error = %v", err)
+	}
+	if got := counter.RestartCount(); got != 2 {
+		t.Fatalf("RestartCount() after PLI = %d, want 2", got)
+	}
+
+	// Distinct SetBitrate increments RestartCount once.
+	enc.SetBitrate(1000)
+	if _, err := enc.Encode(makeSolidFrame(size, red, 132*time.Millisecond)); err != nil {
+		t.Fatalf("Encode(5 after SetBitrate) error = %v", err)
+	}
+	if got := counter.RestartCount(); got != 3 {
+		t.Fatalf("RestartCount() after SetBitrate = %d, want 3", got)
+	}
+}
+
 func newTestCodecPair(t *testing.T, codec media.Codec, size image.Point) (*media.FFmpegEncoder, *media.FFmpegDecoder) {
 	t.Helper()
 	enc, err := media.NewFFmpegEncoder(media.EncoderConfig{

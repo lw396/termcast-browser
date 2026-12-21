@@ -201,7 +201,6 @@ func (e *FFmpegEncoder) restartForFrameLocked(frame *Frame) ([]byte, error) {
 		return nil, err
 	}
 	e.forceKeyFrame = false
-	e.bitrateDirty = false
 	e.policyDirty = false
 	return packEvenRGBA(frame, w, h)
 }

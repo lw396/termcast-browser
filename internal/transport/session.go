@@ -178,9 +178,6 @@ func drainVideoQueue(target videoEnqueueTarget) {
 	for {
 		select {
 		case <-target.ch:
-			if target.dropCounter != nil {
-				target.dropCounter.Add(1)
-			}
 		default:
 			return
 		}

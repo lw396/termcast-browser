@@ -410,3 +410,192 @@ func TestBitrateControllerQualityPresetsSetQualityAndConcurrency(t *testing.T) {
 	})
 	wg.Wait()
 }
+
+func TestBitrateControllerIgnoresEncoderRestartSpikesAndGraceWindow(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	ctrl := media.NewBitrateController(media.BitrateConfig{
+		CongestionSamples:  2,
+		StepDownCooldown:   time.Second,
+		SlowSendThreshold:  60 * time.Millisecond,
+		RestartGracePeriod: time.Second,
+		Now:                func() time.Time { return now },
+	}, 1280, 720)
+
+	// Repeated encoder restart frames with severe send/queue spikes must never trigger step-downs.
+	for range 6 {
+		now = now.Add(200 * time.Millisecond)
+		if _, changed := ctrl.Observe(media.SendObservation{
+			Width:            1280,
+			Height:           720,
+			SendDuration:     250 * time.Millisecond,
+			QueuedFrames:     4,
+			QueueCapacity:    4,
+			DroppedFrames:    1,
+			EncoderRestarted: true,
+		}); changed {
+			t.Fatalf("encoder restart spike unexpectedly changed bitrate to %d", ctrl.TargetKbps())
+		}
+	}
+
+	// Spikes arriving inside the post-restart grace window must also be excluded from congestion.
+	for range 4 {
+		now = now.Add(150 * time.Millisecond)
+		if _, changed := ctrl.Observe(media.SendObservation{
+			Width:         1280,
+			Height:        720,
+			SendDuration:  180 * time.Millisecond,
+			QueuedFrames:  4,
+			QueueCapacity: 4,
+			DroppedFrames: 1,
+		}); changed {
+			t.Fatalf("post-restart grace window spike unexpectedly changed bitrate to %d", ctrl.TargetKbps())
+		}
+	}
+	if got := ctrl.TargetKbps(); got != 2500 {
+		t.Fatalf("TargetKbps() during restart spikes = %d, want 2500", got)
+	}
+
+	// Once the grace window expires, genuine sustained congestion steps down normally.
+	now = now.Add(2 * time.Second)
+	var changed bool
+	for range 2 {
+		now = now.Add(50 * time.Millisecond)
+		_, changed = ctrl.Observe(media.SendObservation{
+			Width:         1280,
+			Height:        720,
+			SendDuration:  120 * time.Millisecond,
+			QueuedFrames:  4,
+			QueueCapacity: 4,
+			DroppedFrames: 1,
+		})
+	}
+	if !changed || ctrl.TargetKbps() >= 2500 {
+		t.Fatalf("genuine congestion after grace window did not step down: changed=%v target=%d", changed, ctrl.TargetKbps())
+	}
+}
+
+func TestBitrateControllerDampensMinorJitterAndOscillation(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	ctrl := media.NewBitrateController(media.BitrateConfig{
+		Now: func() time.Time { return now },
+	}, 1280, 720)
+
+	// Minor send jitter (<100ms) or brief 3-sample bursts must not trigger encoder restarts.
+	for range 10 {
+		now = now.Add(500 * time.Millisecond)
+		if _, changed := ctrl.Observe(media.SendObservation{
+			Width: 1280, Height: 720, SendDuration: 80 * time.Millisecond, QueuedFrames: 1, QueueCapacity: 16,
+		}); changed {
+			t.Fatalf("minor send jitter unexpectedly changed bitrate to %d", ctrl.TargetKbps())
+		}
+	}
+	for range 3 {
+		now = now.Add(50 * time.Millisecond)
+		if _, changed := ctrl.Observe(media.SendObservation{
+			Width: 1280, Height: 720, SendDuration: 150 * time.Millisecond, DroppedFrames: 1,
+		}); changed {
+			t.Fatalf("short 3-sample congestion burst unexpectedly changed bitrate to %d", ctrl.TargetKbps())
+		}
+	}
+
+	// Genuine sustained congestion steps down with a meaningful delta.
+	now = now.Add(4 * time.Second)
+	changed := false
+	for range 6 {
+		now = now.Add(50 * time.Millisecond)
+		if _, c := ctrl.Observe(media.SendObservation{
+			Width: 1280, Height: 720, SendDuration: 150 * time.Millisecond, DroppedFrames: 1,
+		}); c {
+			changed = true
+			break
+		}
+	}
+	if !changed || ctrl.TargetKbps() >= 2500 {
+		t.Fatalf("sustained congestion did not step down under default config: changed=%v target=%d", changed, ctrl.TargetKbps())
+	}
+	steppedDown := ctrl.TargetKbps()
+
+	// Recover once after normal step-up cooldown.
+	now = now.Add(9 * time.Second)
+	recovered := false
+	for range 20 {
+		now = now.Add(50 * time.Millisecond)
+		if _, c := ctrl.Observe(media.SendObservation{
+			Width: 1280, Height: 720, SendDuration: 5 * time.Millisecond, QueuedFrames: 0, QueueCapacity: 16,
+		}); c {
+			recovered = true
+			break
+		}
+	}
+	if !recovered || ctrl.TargetKbps() <= steppedDown {
+		t.Fatalf("expected recovery step-up above %d, got %d", steppedDown, ctrl.TargetKbps())
+	}
+
+	// Immediate congestion right after step-up causes step-down and backs off next step-up cooldown.
+	now = now.Add(4 * time.Second)
+	restepped := false
+	for range 6 {
+		now = now.Add(50 * time.Millisecond)
+		if _, c := ctrl.Observe(media.SendObservation{
+			Width: 1280, Height: 720, SendDuration: 150 * time.Millisecond, DroppedFrames: 1,
+		}); c {
+			restepped = true
+			break
+		}
+	}
+	if !restepped {
+		t.Fatal("expected oscillation step-down on renewed congestion")
+	}
+
+	// After the base 8s cooldown, step-up must still be held back due to oscillation backoff.
+	now = now.Add(9 * time.Second)
+	for range 20 {
+		now = now.Add(50 * time.Millisecond)
+		if _, c := ctrl.Observe(media.SendObservation{
+			Width: 1280, Height: 720, SendDuration: 5 * time.Millisecond, QueuedFrames: 0, QueueCapacity: 16,
+		}); c {
+			t.Fatal("bitrate stepped up too quickly after oscillation; expected backed-off cooldown")
+		}
+	}
+
+	// Once the backed-off cooldown elapses, recovery resumes cleanly.
+	now = now.Add(10 * time.Second)
+	steppedBackUp := false
+	for range 20 {
+		now = now.Add(50 * time.Millisecond)
+		if _, c := ctrl.Observe(media.SendObservation{
+			Width: 1280, Height: 720, SendDuration: 5 * time.Millisecond, QueuedFrames: 0, QueueCapacity: 16,
+		}); c {
+			steppedBackUp = true
+			break
+		}
+	}
+	if !steppedBackUp {
+		t.Fatal("expected bitrate recovery after backed-off cooldown elapsed")
+	}
+}
+
+func TestBitrateControllerUpdateViewportArmsGraceWithoutFakeHealthySample(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	ctrl := media.NewBitrateController(media.BitrateConfig{
+		CongestionSamples:  2,
+		StepDownCooldown:   time.Second,
+		RestartGracePeriod: time.Second,
+		Now:                func() time.Time { return now },
+	}, 1280, 720)
+
+	target, changed := ctrl.UpdateViewport(640, 480)
+	if !changed || target != media.ViewportBaseBitrateKbps(640, 480) {
+		t.Fatalf("UpdateViewport(640, 480) = (%d, %v), want (%d, true)", target, changed, media.ViewportBaseBitrateKbps(640, 480))
+	}
+
+	// Congestion spikes immediately after viewport resize must be ignored during restart grace.
+	for range 3 {
+		now = now.Add(100 * time.Millisecond)
+		if _, c := ctrl.Observe(media.SendObservation{
+			Width: 640, Height: 480, SendDuration: 200 * time.Millisecond, DroppedFrames: 1,
+		}); c {
+			t.Fatal("post-resize restart grace failed to ignore immediate spike")
+		}
+	}
+}
