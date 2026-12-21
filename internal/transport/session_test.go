@@ -99,3 +99,44 @@ func TestSessionPNGPacketPreservesInterFrameGOPGate(t *testing.T) {
 		t.Fatalf("after PNG expected fresh H.264 keyframe k1, got codec=%q key=%v data=%q", got.Codec, got.KeyFrame, string(got.Data))
 	}
 }
+
+func TestStreamSessionKeyframeDrainDoesNotInflateDroppedFrames(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	c1, c2 := net.Pipe()
+	sender := transport.NewStreamSession(c1)
+	receiver := transport.NewStreamSession(c2)
+	t.Cleanup(func() {
+		_ = sender.Close()
+		_ = receiver.Close()
+	})
+
+	// Receiver is not reading yet, so frames queue in sender's videoOut without overflowing.
+	if err := sender.SendVideo(ctx, transport.VideoPacket{Codec: "h264", Data: []byte("k0"), KeyFrame: true}); err != nil {
+		t.Fatalf("SendVideo(k0) error = %v", err)
+	}
+	for i := range 3 {
+		if err := sender.SendVideo(ctx, transport.VideoPacket{Codec: "h264", Data: []byte{byte(i + 1)}}); err != nil {
+			t.Fatalf("SendVideo(p%d) error = %v", i+1, err)
+		}
+	}
+
+	// Sending a fresh keyframe supersedes queued stale frames without counting as a congestion drop.
+	if err := sender.SendVideo(ctx, transport.VideoPacket{Codec: "h264", Data: []byte("k1"), KeyFrame: true}); err != nil {
+		t.Fatalf("SendVideo(k1) error = %v", err)
+	}
+	if got := sender.VideoSendStats().DroppedFrames; got != 0 {
+		t.Fatalf("DroppedFrames after keyframe drain = %d, want 0", got)
+	}
+
+	// Overflowing the send queue with P-frames MUST still increment DroppedFrames.
+	for i := range 24 {
+		if err := sender.SendVideo(ctx, transport.VideoPacket{Codec: "h264", Data: []byte{byte(i + 10)}}); err != nil {
+			t.Fatalf("SendVideo(overflow %d) error = %v", i, err)
+		}
+	}
+	if got := sender.VideoSendStats().DroppedFrames; got == 0 {
+		t.Fatal("DroppedFrames after queue overflow = 0, want > 0")
+	}
+}

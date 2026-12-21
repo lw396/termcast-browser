@@ -10,18 +10,20 @@ import (
 )
 
 const (
-	DefaultMinBitrateKbps    = 400
-	DefaultMaxBitrateKbps    = 6000
-	defaultStepDownFactor    = 0.75
-	defaultStepUpFactor      = 1.15
-	defaultMinChangeRatio    = 0.10
-	defaultCongestionSamples = 3
-	defaultRecoverySamples   = 8
-	defaultStepDownCooldown  = 1500 * time.Millisecond
-	defaultStepUpCooldown    = 4 * time.Second
-	defaultSlowSendThreshold = 60 * time.Millisecond
-	minBitrateStepKbps       = 50
-	referenceViewportPixels  = 1280.0 * 720.0
+	DefaultMinBitrateKbps     = 400
+	DefaultMaxBitrateKbps     = 6000
+	defaultStepDownFactor     = 0.75
+	defaultStepUpFactor       = 1.25
+	defaultMinChangeRatio     = 0.20
+	defaultCongestionSamples  = 5
+	defaultRecoverySamples    = 15
+	defaultStepDownCooldown   = 3 * time.Second
+	defaultStepUpCooldown     = 8 * time.Second
+	defaultSlowSendThreshold  = 100 * time.Millisecond
+	defaultRestartGracePeriod = 1 * time.Second
+	maxStepUpBackoff          = 2
+	minBitrateStepKbps        = 50
+	referenceViewportPixels   = 1280.0 * 720.0
 )
 
 type BitrateSetter interface {
@@ -67,27 +69,29 @@ func profileForQuality(quality QualityPreset) qualityProfile {
 }
 
 type BitrateConfig struct {
-	Quality           QualityPreset
-	MinKbps           int
-	MaxKbps           int
-	StepDownFactor    float64
-	StepUpFactor      float64
-	MinChangeRatio    float64
-	CongestionSamples int
-	RecoverySamples   int
-	StepDownCooldown  time.Duration
-	StepUpCooldown    time.Duration
-	SlowSendThreshold time.Duration
-	Now               func() time.Time
+	Quality            QualityPreset
+	MinKbps            int
+	MaxKbps            int
+	StepDownFactor     float64
+	StepUpFactor       float64
+	MinChangeRatio     float64
+	CongestionSamples  int
+	RecoverySamples    int
+	StepDownCooldown   time.Duration
+	StepUpCooldown     time.Duration
+	SlowSendThreshold  time.Duration
+	RestartGracePeriod time.Duration
+	Now                func() time.Time
 }
 
 type SendObservation struct {
-	Width         int
-	Height        int
-	SendDuration  time.Duration
-	QueuedFrames  int
-	QueueCapacity int
-	DroppedFrames uint64
+	Width            int
+	Height           int
+	SendDuration     time.Duration
+	QueuedFrames     int
+	QueueCapacity    int
+	DroppedFrames    uint64
+	EncoderRestarted bool
 }
 
 func ViewportBaseBitrateKbps(width, height int) int {
@@ -113,18 +117,21 @@ func viewportBitrateInBounds(width, height int, bounds qualityProfile) int {
 }
 
 type BitrateController struct {
-	mu              sync.Mutex
-	cfg             BitrateConfig
-	quality         QualityPreset
-	refKbps         int
-	width           int
-	height          int
-	baseKbps        int
-	currentKbps     int
-	scale           float64
-	congestedStreak int
-	healthyStreak   int
-	lastChangeAt    time.Time
+	mu                sync.Mutex
+	cfg               BitrateConfig
+	quality           QualityPreset
+	refKbps           int
+	width             int
+	height            int
+	baseKbps          int
+	currentKbps       int
+	scale             float64
+	congestedStreak   int
+	healthyStreak     int
+	lastChangeAt      time.Time
+	lastStepUpAt      time.Time
+	restartGraceUntil time.Time
+	stepUpBackoff     int
 }
 
 func NewBitrateController(cfg BitrateConfig, width, height int) *BitrateController {
@@ -181,12 +188,22 @@ func (c *BitrateController) SetQuality(preset QualityPreset) (int, bool) {
 	c.scale = 1.0
 	c.congestedStreak = 0
 	c.healthyStreak = 0
+	c.stepUpBackoff = 0
+	c.lastStepUpAt = time.Time{}
 	if c.currentKbps == c.baseKbps {
 		return c.currentKbps, false
 	}
+	now := c.cfg.Now()
 	c.currentKbps = c.baseKbps
-	c.lastChangeAt = c.cfg.Now()
+	c.lastChangeAt = now
+	c.armRestartGrace(now)
 	return c.currentKbps, true
+}
+
+func (c *BitrateController) UpdateViewport(width, height int) (int, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.applyViewportChange(width, height, c.cfg.Now())
 }
 
 func (c *BitrateController) Observe(obs SendObservation) (int, bool) {
@@ -194,11 +211,20 @@ func (c *BitrateController) Observe(obs SendObservation) (int, bool) {
 	defer c.mu.Unlock()
 
 	now := c.cfg.Now()
-	target, vpChanged := c.applyViewportChange(obs, now)
-	congested, healthy := c.updateStreaks(obs)
+	target, vpChanged := c.applyViewportChange(obs.Width, obs.Height, now)
+	if obs.EncoderRestarted {
+		c.armRestartGrace(now)
+		c.congestedStreak = 0
+		return target, vpChanged
+	}
 	if vpChanged {
 		return target, true
 	}
+	if c.inRestartGrace(now) {
+		c.congestedStreak = 0
+		return c.currentKbps, false
+	}
+	congested, healthy := c.updateStreaks(obs)
 	if congested {
 		return c.tryStepDown(now)
 	}
@@ -208,17 +234,19 @@ func (c *BitrateController) Observe(obs SendObservation) (int, bool) {
 	return c.currentKbps, false
 }
 
-func (c *BitrateController) applyViewportChange(obs SendObservation, now time.Time) (int, bool) {
-	if obs.Width <= 0 || obs.Height <= 0 {
+func (c *BitrateController) applyViewportChange(width, height int, now time.Time) (int, bool) {
+	if width <= 0 || height <= 0 {
 		return c.currentKbps, false
 	}
-	if obs.Width == c.width && obs.Height == c.height {
+	if width == c.width && height == c.height {
 		return c.currentKbps, false
 	}
 
-	c.width = obs.Width
-	c.height = obs.Height
-	c.baseKbps = viewportBitrateInBounds(obs.Width, obs.Height, qualityProfile{
+	c.width = width
+	c.height = height
+	c.congestedStreak = 0
+	c.armRestartGrace(now)
+	c.baseKbps = viewportBitrateInBounds(width, height, qualityProfile{
 		refKbps: c.refKbps,
 		minKbps: c.cfg.MinKbps,
 		maxKbps: c.cfg.MaxKbps,
@@ -285,9 +313,13 @@ func (c *BitrateController) tryStepDown(now time.Time) (int, bool) {
 		return c.currentKbps, false
 	}
 
+	if !c.lastStepUpAt.IsZero() && now.Sub(c.lastStepUpAt) < 2*c.effectiveStepUpCooldown() {
+		c.stepUpBackoff = min(c.stepUpBackoff+1, maxStepUpBackoff)
+	}
 	c.currentKbps = desired
 	c.scale = min(1.0, float64(desired)/float64(c.baseKbps))
 	c.lastChangeAt = now
+	c.armRestartGrace(now)
 	c.congestedStreak = 0
 	return c.currentKbps, true
 }
@@ -296,9 +328,10 @@ func (c *BitrateController) tryStepUp(now time.Time) (int, bool) {
 	if c.currentKbps >= c.baseKbps {
 		c.scale = 1.0
 		c.healthyStreak = 0
+		c.stepUpBackoff = 0
 		return c.currentKbps, false
 	}
-	if c.healthyStreak < c.cfg.RecoverySamples || !c.cooldownElapsed(now, c.cfg.StepUpCooldown) {
+	if c.healthyStreak < c.cfg.RecoverySamples || !c.cooldownElapsed(now, c.effectiveStepUpCooldown()) {
 		return c.currentKbps, false
 	}
 
@@ -311,8 +344,31 @@ func (c *BitrateController) tryStepUp(now time.Time) (int, bool) {
 	c.currentKbps = desired
 	c.scale = min(1.0, float64(desired)/float64(c.baseKbps))
 	c.lastChangeAt = now
+	c.lastStepUpAt = now
+	c.armRestartGrace(now)
 	c.healthyStreak = 0
+	if c.currentKbps >= c.baseKbps {
+		c.stepUpBackoff = 0
+	}
 	return c.currentKbps, true
+}
+
+func (c *BitrateController) effectiveStepUpCooldown() time.Duration {
+	return c.cfg.StepUpCooldown << c.stepUpBackoff
+}
+
+func (c *BitrateController) armRestartGrace(now time.Time) {
+	if c.cfg.RestartGracePeriod <= 0 {
+		return
+	}
+	until := now.Add(c.cfg.RestartGracePeriod)
+	if until.After(c.restartGraceUntil) {
+		c.restartGraceUntil = until
+	}
+}
+
+func (c *BitrateController) inRestartGrace(now time.Time) bool {
+	return !c.restartGraceUntil.IsZero() && now.Before(c.restartGraceUntil)
 }
 
 func (c *BitrateController) cooldownElapsed(now time.Time, cooldown time.Duration) bool {
@@ -363,6 +419,9 @@ func normalizeBitrateConfig(cfg BitrateConfig) normalizedBitrate {
 	cfg.StepDownCooldown = cmp.Or(cfg.StepDownCooldown, defaultStepDownCooldown)
 	cfg.StepUpCooldown = cmp.Or(cfg.StepUpCooldown, defaultStepUpCooldown)
 	cfg.SlowSendThreshold = cmp.Or(cfg.SlowSendThreshold, defaultSlowSendThreshold)
+	if cfg.RestartGracePeriod == 0 {
+		cfg.RestartGracePeriod = defaultRestartGracePeriod
+	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}

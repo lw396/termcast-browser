@@ -414,8 +414,10 @@ func TestStreamSessionVideoSendStatsTracksBacklogAndDrops(t *testing.T) {
 	gate.WaitBlocked(ctx)
 
 	// Overflow videoOut queue while writer is blocked.
-	for seq := 2; seq <= 12; seq++ {
-		if err := serverSess.SendVideo(ctx, makeSeqPacket(seq)); err != nil {
+	for seq := 2; seq <= defaultVideoQueueSize+6; seq++ {
+		pkt := makeSeqPacket(seq)
+		pkt.KeyFrame = false
+		if err := serverSess.SendVideo(ctx, pkt); err != nil {
 			t.Fatalf("SendVideo(%d) error = %v", seq, err)
 		}
 	}
