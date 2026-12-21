@@ -369,3 +369,58 @@ exec %q "$@"
 	}
 	assertFrameColor(t, out3, frameExpectation{size: size, color: blue})
 }
+
+func TestFFmpegEncoderSoftwareH264UsesYUV444P(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real ffmpeg yuv444p test in short mode")
+	}
+	realFFmpeg, err := media.DiscoverFFmpeg()
+	if err != nil {
+		t.Skipf("real ffmpeg unavailable: %v", err)
+	}
+
+	logFile := filepath.Join(t.TempDir(), "calls.log")
+	wrapper := writeFakeFFmpeg(t, fmt.Sprintf(`#!/bin/sh
+echo "$@" >> %q
+exec %q "$@"
+`, logFile, realFFmpeg))
+
+	size := image.Pt(128, 96)
+	enc, err := media.NewFFmpegEncoder(media.EncoderConfig{
+		Codec:     media.CodecH264,
+		Width:     size.X,
+		Height:    size.Y,
+		FPS:       30,
+		FFmpegBin: wrapper,
+		HWAccel:   media.HWAccelOff,
+	})
+	if err != nil {
+		t.Fatalf("NewFFmpegEncoder() error = %v", err)
+	}
+	defer enc.Close()
+
+	dec, err := media.NewFFmpegDecoder(media.DecoderConfig{Codec: media.CodecH264, FFmpegBin: realFFmpeg})
+	if err != nil {
+		t.Fatalf("NewFFmpegDecoder() error = %v", err)
+	}
+	defer dec.Close()
+
+	blue := color.RGBA{R: 15, G: 120, B: 170, A: 255}
+	pkt, err := enc.Encode(makeSolidFrame(size, blue, 0))
+	if err != nil {
+		t.Fatalf("Encode() error = %v", err)
+	}
+	out, err := dec.Decode(pkt)
+	if err != nil {
+		t.Fatalf("Decode() error = %v", err)
+	}
+	assertFrameColor(t, out, frameExpectation{size: size, color: blue})
+
+	logBytes, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatalf("ReadFile(log) error = %v", err)
+	}
+	if !strings.Contains(string(logBytes), "-c:v libx264") || !strings.Contains(string(logBytes), "-pix_fmt yuv444p") {
+		t.Fatalf("expected libx264 with yuv444p, log:\n%s", logBytes)
+	}
+}

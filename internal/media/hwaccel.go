@@ -242,7 +242,8 @@ func buildCodecSpecificArgs(spec videoArgsSpec, bitrate string) []string {
 			"-g", gop,
 		}
 	default:
-		return slices.Concat([]string{"-c:v", swEncoderH264, "-preset", "ultrafast", "-tune", "zerolatency", "-pix_fmt", "yuv420p"}, h264RateArgs)
+		// Use full-chroma 4:4:4 for software H.264 so colored webpage text and thin UI borders stay crisp.
+		return slices.Concat([]string{"-c:v", swEncoderH264, "-preset", "ultrafast", "-tune", "zerolatency", "-pix_fmt", "yuv444p"}, h264RateArgs)
 	}
 }
 

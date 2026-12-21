@@ -669,6 +669,7 @@ func decodeAllKittyFrames(stream string) []decodedKittyImage {
 	var images []decodedKittyImage
 	rest := stream
 	var curW, curH int
+	var curFmt string
 	var b64 strings.Builder
 	inFrame := false
 
@@ -693,6 +694,7 @@ func decodeAllKittyFrames(stream string) []decodedKittyImage {
 		if params["a"] == "T" && params["t"] == "d" && params["o"] == "z" {
 			curW, _ = strconv.Atoi(params["s"])
 			curH, _ = strconv.Atoi(params["v"])
+			curFmt = params["f"]
 			b64.Reset()
 			inFrame = true
 		}
@@ -702,12 +704,34 @@ func decodeAllKittyFrames(stream string) []decodedKittyImage {
 		b64.WriteString(payload)
 		if params["m"] == "0" {
 			inFrame = false
-			if rgba, err := decompressKittyPayload(b64.String()); err == nil {
-				images = append(images, decodedKittyImage{width: curW, height: curH, rgba: rgba})
+			if raw, err := decompressKittyPayload(b64.String()); err == nil {
+				if rgba, ok := kittyPixelsToRGBA(curFmt, curW*curH, raw); ok {
+					images = append(images, decodedKittyImage{width: curW, height: curH, rgba: rgba})
+				}
 			}
 		}
 	}
 	return images
+}
+
+func kittyPixelsToRGBA(format string, pixels int, raw []byte) ([]byte, bool) {
+	if pixels <= 0 {
+		return nil, false
+	}
+	if format == "32" {
+		return raw, len(raw) == pixels*4
+	}
+	if format != "24" || len(raw) != pixels*3 {
+		return nil, false
+	}
+	rgba := make([]byte, pixels*4)
+	for i, j := 0, 0; i < len(raw); i, j = i+3, j+4 {
+		rgba[j] = raw[i]
+		rgba[j+1] = raw[i+1]
+		rgba[j+2] = raw[i+2]
+		rgba[j+3] = 255
+	}
+	return rgba, true
 }
 
 func decompressKittyPayload(b64 string) ([]byte, error) {

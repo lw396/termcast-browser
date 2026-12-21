@@ -58,7 +58,10 @@ type Renderer struct {
 	tempFiles     [defaultTempFileSlots]string
 	tempCursor    int
 	tempSeq       uint64
+	rgbBuf        []byte
 	zlibBuf       bytes.Buffer
+	zlibWriter    *zlib.Writer
+	b64Buf        []byte
 	frameBuf      bytes.Buffer
 	closed        bool
 }
@@ -304,26 +307,55 @@ func (r *Renderer) writeFileFrameLocked(frame frameSpec) error {
 }
 
 func (r *Renderer) writeInlineFrameLocked(frame frameSpec) error {
-	compressed, err := r.compressZlibLocked(frame.rgba)
+	rgb := r.packRGBLocked(frame.rgba)
+	compressed, err := r.compressZlibLocked(rgb)
 	if err != nil {
-		return fmt.Errorf("term: compress rgba frame: %w", err)
+		return fmt.Errorf("term: compress rgb frame: %w", err)
 	}
-	encoded := base64.StdEncoding.EncodeToString(compressed)
+	encodedLen := base64.StdEncoding.EncodedLen(len(compressed))
+	if cap(r.b64Buf) < encodedLen {
+		r.b64Buf = make([]byte, encodedLen)
+	}
+	encoded := r.b64Buf[:encodedLen]
+	base64.StdEncoding.Encode(encoded, compressed)
 	r.writeInlineChunksLocked(frame, encoded)
 	return nil
 }
 
+func (r *Renderer) packRGBLocked(rgba []byte) []byte {
+	rgbLen := (len(rgba) / 4) * 3
+	if cap(r.rgbBuf) < rgbLen {
+		r.rgbBuf = make([]byte, rgbLen)
+	}
+	rgb := r.rgbBuf[:rgbLen]
+	j := 0
+	for i := 0; i < len(rgba); i += 4 {
+		rgb[j] = rgba[i]
+		rgb[j+1] = rgba[i+1]
+		rgb[j+2] = rgba[i+2]
+		j += 3
+	}
+	return rgb
+}
+
 func (r *Renderer) compressZlibLocked(raw []byte) ([]byte, error) {
 	r.zlibBuf.Reset()
-	zw, err := zlib.NewWriterLevel(&r.zlibBuf, zlib.BestSpeed)
-	if err != nil {
+	if r.zlibWriter == nil {
+		zw, err := zlib.NewWriterLevel(&r.zlibBuf, zlib.BestSpeed)
+		if err != nil {
+			return nil, err
+		}
+		r.zlibWriter = zw
+	} else {
+		r.zlibWriter.Reset(&r.zlibBuf)
+	}
+	if _, err := r.zlibWriter.Write(raw); err != nil {
+		_ = r.zlibWriter.Close()
+		r.zlibWriter = nil
 		return nil, err
 	}
-	if _, err := zw.Write(raw); err != nil {
-		_ = zw.Close()
-		return nil, err
-	}
-	if err := zw.Close(); err != nil {
+	if err := r.zlibWriter.Close(); err != nil {
+		r.zlibWriter = nil
 		return nil, err
 	}
 	return r.zlibBuf.Bytes(), nil
@@ -333,7 +365,7 @@ func writeKittyDeleteID(buf *bytes.Buffer, id int) {
 	fmt.Fprintf(buf, "%sa=d,d=I,i=%d,q=2%s", kittyAPCPrefix, id, kittyAPCSuffix)
 }
 
-func (r *Renderer) writeInlineChunksLocked(frame frameSpec, encoded string) {
+func (r *Renderer) writeInlineChunksLocked(frame frameSpec, encoded []byte) {
 	total := len(encoded)
 	for offset := 0; offset < total; offset += kittyChunkLimit {
 		end := min(offset+kittyChunkLimit, total)
@@ -346,13 +378,13 @@ func (r *Renderer) writeInlineChunksLocked(frame frameSpec, encoded string) {
 		if offset == 0 {
 			fmt.Fprintf(
 				&r.frameBuf,
-				"a=T,f=32,s=%d,v=%d%s,t=d,o=z,i=%d,p=1,C=1,q=2,m=%d;",
+				"a=T,f=24,s=%d,v=%d%s,t=d,o=z,i=%d,p=1,C=1,q=2,m=%d;",
 				frame.width, frame.height, r.placementCellsParamLocked(), frame.imageID, more,
 			)
 		} else {
 			fmt.Fprintf(&r.frameBuf, "m=%d;", more)
 		}
-		r.frameBuf.WriteString(encoded[offset:end])
+		_, _ = r.frameBuf.Write(encoded[offset:end])
 		r.frameBuf.WriteString(kittyAPCSuffix)
 	}
 }

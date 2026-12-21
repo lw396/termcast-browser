@@ -23,7 +23,7 @@ const (
 	ScreencastFormatPNG  ScreencastFormat = "png"
 
 	defaultScreencastFormat   = ScreencastFormatJPEG
-	defaultScreencastQuality  = 85
+	defaultScreencastQuality  = 92
 	defaultEveryNthFrame      = 1
 	defaultFallbackDelay      = 150 * time.Millisecond
 	fallbackScreenshotTimeout = 2 * time.Second

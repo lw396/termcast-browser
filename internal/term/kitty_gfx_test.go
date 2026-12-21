@@ -38,15 +38,48 @@ func TestRendererInlineCompressedSingleChunkWithSyncOutput(t *testing.T) {
 	}
 
 	params, decoded := parseKittyGraphicsFrame(t, raw)
-	if params["a"] != "T" || params["f"] != "32" || params["t"] != "d" || params["o"] != "z" || params["q"] != "2" {
+	if params["a"] != "T" || params["f"] != "24" || params["t"] != "d" || params["o"] != "z" || params["q"] != "2" {
 		t.Fatalf("unexpected Kitty control params: %v", params)
 	}
 	if params["s"] != strconv.Itoa(width) || params["v"] != strconv.Itoa(height) {
 		t.Fatalf("Kitty dimensions = %sx%s, want %dx%d", params["s"], params["v"], width, height)
 	}
-	if !bytes.Equal(decoded, rgba) {
-		t.Fatalf("decoded RGBA mismatch: got %d bytes, want %d bytes", len(decoded), len(rgba))
+	wantRGB := stripAlpha(rgba)
+	if !bytes.Equal(decoded, wantRGB) {
+		t.Fatalf("decoded RGB mismatch: got %d bytes, want %d bytes", len(decoded), len(wantRGB))
 	}
+}
+
+func TestRendererInlineReusesCompressionBuffersAcrossResizes(t *testing.T) {
+	var out bytes.Buffer
+	r := term.NewRenderer(&out)
+	t.Cleanup(func() { _ = r.Close() })
+
+	dims := [][2]int{{4, 3}, {12, 8}, {3, 2}}
+	for i, d := range dims {
+		out.Reset()
+		rgba := makePatternRGBA(d[0], d[1], byte(30+i*17))
+		if err := r.RenderRGBA(d[0], d[1], rgba); err != nil {
+			t.Fatalf("frame %d RenderRGBA() error = %v", i, err)
+		}
+		params, decoded := parseKittyGraphicsFrame(t, out.String())
+		if params["f"] != "24" || params["s"] != strconv.Itoa(d[0]) || params["v"] != strconv.Itoa(d[1]) {
+			t.Fatalf("frame %d unexpected params: %v", i, params)
+		}
+		if !bytes.Equal(decoded, stripAlpha(rgba)) {
+			t.Fatalf("frame %d decoded RGB mismatch", i)
+		}
+	}
+}
+
+func stripAlpha(rgba []byte) []byte {
+	rgb := make([]byte, (len(rgba)/4)*3)
+	for i, j := 0, 0; i < len(rgba); i, j = i+4, j+3 {
+		rgb[j] = rgba[i]
+		rgb[j+1] = rgba[i+1]
+		rgb[j+2] = rgba[i+2]
+	}
+	return rgb
 }
 
 func TestRendererChunksLargePayloadAt4096Bytes(t *testing.T) {
@@ -90,8 +123,8 @@ func TestRendererChunksLargePayloadAt4096Bytes(t *testing.T) {
 	}
 
 	_, decoded := parseKittyGraphicsFrame(t, out.String())
-	if !bytes.Equal(decoded, rgba) {
-		t.Fatal("reconstructed multi-chunk RGBA pixels do not match input")
+	if !bytes.Equal(decoded, stripAlpha(rgba)) {
+		t.Fatal("reconstructed multi-chunk RGB pixels do not match input")
 	}
 }
 

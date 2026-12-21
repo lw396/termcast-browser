@@ -37,6 +37,7 @@ type VirtualKittyTerminal struct {
 	cursor        int
 	repliedQuery  map[string]bool
 	inlineActive  bool
+	inlineFormat  string
 	inlineWidth   int
 	inlineHeight  int
 	inlineCols    int
@@ -97,7 +98,7 @@ func (v *VirtualKittyTerminal) handleAPC(body string) error {
 	if params["a"] == "q" {
 		return v.handleQuery(params, payload)
 	}
-	if params["a"] == "T" && params["f"] == "32" {
+	if params["a"] == "T" && (params["f"] == "32" || params["f"] == "24") {
 		v.handleTransmitStart(params, payload)
 		return nil
 	}
@@ -163,6 +164,7 @@ func (v *VirtualKittyTerminal) handleTransmitStart(params map[string]string, pay
 			return
 		}
 		v.inlineActive = true
+		v.inlineFormat = params["f"]
 		v.inlineWidth = w
 		v.inlineHeight = h
 		v.inlineCols = cols
@@ -219,8 +221,9 @@ func (v *VirtualKittyTerminal) captureFileFrame(meta kittyTransmitMeta, payload 
 
 func (v *VirtualKittyTerminal) finishInlineFrame() {
 	v.inlineActive = false
-	rgba, err := inflateZlibBase64(v.inlinePayload.String())
-	if err != nil || len(rgba) != v.inlineWidth*v.inlineHeight*4 {
+	meta := kittyTransmitMeta{width: v.inlineWidth, height: v.inlineHeight}
+	rgba, ok := decodeInlineKittyPixels(v.inlineFormat, meta, v.inlinePayload.String())
+	if !ok {
 		return
 	}
 	v.Frames = append(v.Frames, CapturedKittyFrame{
@@ -266,6 +269,7 @@ func ExtractInlineKittyFrames(stream string) []CapturedKittyFrame {
 	var frames []CapturedKittyFrame
 	rest := stream
 	var w, h, cols, rows int
+	var format string
 	var b64 strings.Builder
 	inFrame := false
 
@@ -282,7 +286,8 @@ func ExtractInlineKittyFrames(stream string) []CapturedKittyFrame {
 
 		ctrl, payload, _ := strings.Cut(body, ";")
 		params := parseKittyParams(ctrl)
-		if params["a"] == "T" && params["f"] == "32" && params["t"] == "d" && params["o"] == "z" {
+		if params["a"] == "T" && (params["f"] == "32" || params["f"] == "24") && params["t"] == "d" && params["o"] == "z" {
+			format = params["f"]
 			w, _ = strconv.Atoi(params["s"])
 			h, _ = strconv.Atoi(params["v"])
 			cols, _ = strconv.Atoi(params["c"])
@@ -296,13 +301,39 @@ func ExtractInlineKittyFrames(stream string) []CapturedKittyFrame {
 		b64.WriteString(payload)
 		if params["m"] == "0" || params["m"] == "" {
 			inFrame = false
-			rgba, err := inflateZlibBase64(b64.String())
-			if err == nil && w > 0 && h > 0 && len(rgba) == w*h*4 {
+			if rgba, ok := decodeInlineKittyPixels(format, kittyTransmitMeta{width: w, height: h}, b64.String()); ok {
 				frames = append(frames, CapturedKittyFrame{Medium: "d", Width: w, Height: h, Cols: cols, Rows: rows, RGBA: rgba})
 			}
 		}
 	}
 	return frames
+}
+
+func decodeInlineKittyPixels(format string, meta kittyTransmitMeta, encoded string) ([]byte, bool) {
+	if meta.width <= 0 || meta.height <= 0 {
+		return nil, false
+	}
+	raw, err := inflateZlibBase64(encoded)
+	if err != nil {
+		return nil, false
+	}
+	if format == "32" {
+		if len(raw) != meta.width*meta.height*4 {
+			return nil, false
+		}
+		return raw, true
+	}
+	if format != "24" || len(raw) != meta.width*meta.height*3 {
+		return nil, false
+	}
+	rgba := make([]byte, meta.width*meta.height*4)
+	for i, j := 0, 0; i < len(raw); i, j = i+3, j+4 {
+		rgba[j] = raw[i]
+		rgba[j+1] = raw[i+1]
+		rgba[j+2] = raw[i+2]
+		rgba[j+3] = 255
+	}
+	return rgba, true
 }
 
 func verifyProbeSHM(payload string) bool {
