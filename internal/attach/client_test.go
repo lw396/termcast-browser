@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/lw396/termcast-browser/internal/attach"
+	"github.com/lw396/termcast-browser/internal/config"
 	"github.com/lw396/termcast-browser/internal/media"
 	"github.com/lw396/termcast-browser/internal/protocol"
 	"github.com/lw396/termcast-browser/internal/serve"
@@ -1161,4 +1162,109 @@ func waitForProbeOutput(t *testing.T, out *syncBuffer) {
 		time.Sleep(15 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for initial topbar render, output=%q", out.String())
+}
+
+func TestAttachConfiguredGraphicsModeOverridesProbedMode(t *testing.T) {
+	if _, err := os.Stat("/dev/shm"); err != nil {
+		t.Skip("/dev/shm unavailable on this platform")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	sockPath := filepath.Join(t.TempDir(), "gfx-override.sock")
+	startRawSolidBlueDaemon(t, ctx, sockPath)
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	t.Cleanup(func() { _ = inW.Close(); _ = inR.Close(); _ = outW.Close(); _ = outR.Close() })
+
+	prefs := config.Defaults()
+	prefs.GraphicsMode = config.GraphicsModeInline
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	client := attach.NewClient(attach.Config{
+		SocketPath:   sockPath,
+		ConfigPath:   filepath.Join(t.TempDir(), "config.json"),
+		Preferences:  prefs,
+		GraphicsMode: term.GraphicsModeInline,
+		Quality:      prefs.Quality,
+		Stdin:        inR,
+		Stdout:       outW,
+		DialLocal: func(dialCtx context.Context) (io.ReadWriteCloser, error) {
+			return serve.DialSocket(dialCtx, sockPath)
+		},
+	})
+	t.Cleanup(func() { _ = client.Close() })
+
+	runDone := make(chan error, 1)
+	go func() { runDone <- client.Run(runCtx) }()
+
+	captured := &syncBuffer{}
+	go func() {
+		var pending bytes.Buffer
+		tmp := make([]byte, 4096)
+		for {
+			n, err := outR.Read(tmp)
+			if n > 0 {
+				_, _ = captured.Write(tmp[:n])
+				pending.Write(tmp[:n])
+				replySHMProbeOK(&pending, inW)
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	waitForMatchingKittyBlueFrame(t, captured)
+	if hasKittyTransferMedium(captured.String(), "s") {
+		t.Fatalf("expected inline graphics mode override, but saw SHM transfer (t=s) in output")
+	}
+
+	runCancel()
+	if err := <-runDone; err != nil {
+		t.Fatalf("client.Run() shutdown error = %v", err)
+	}
+}
+
+func hasKittyTransferMedium(stream, medium string) bool {
+	rest := stream
+	for {
+		_, after, ok := strings.Cut(rest, "\x1b_G")
+		if !ok {
+			return false
+		}
+		body, tail, ok := strings.Cut(after, "\x1b\\")
+		if !ok {
+			return false
+		}
+		rest = tail
+		ctrl, _, _ := strings.Cut(body, ";")
+		params := parseKittyParams(ctrl)
+		if params["a"] == "T" && params["t"] == medium {
+			return true
+		}
+	}
+}
+
+func replySHMProbeOK(buf *bytes.Buffer, in io.Writer) {
+	for {
+		_, after, ok := strings.Cut(buf.String(), "\x1b_G")
+		if !ok {
+			return
+		}
+		body, tail, ok := strings.Cut(after, "\x1b\\")
+		if !ok {
+			return
+		}
+		buf.Reset()
+		buf.WriteString(tail)
+
+		ctrl, _, _ := strings.Cut(body, ";")
+		params := parseKittyParams(ctrl)
+		if params["a"] == "q" && params["t"] == "s" {
+			_, _ = io.WriteString(in, "\x1b_Gi="+params["i"]+";OK\x1b\\")
+		}
+	}
 }

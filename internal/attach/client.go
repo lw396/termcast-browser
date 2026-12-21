@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/lw396/termcast-browser/internal/config"
 	"github.com/lw396/termcast-browser/internal/media"
 	"github.com/lw396/termcast-browser/internal/protocol"
 	"github.com/lw396/termcast-browser/internal/ssh"
@@ -53,8 +54,12 @@ type Config struct {
 	SSHBin          string
 	RemoteBin       string
 	SocketPath      string
+	ConfigPath      string
+	Preferences     config.ViewerConfig
 	Codec           media.Codec
 	DPR             float64
+	GraphicsMode    term.GraphicsMode
+	Quality         string
 	Viewport        protocol.Viewport
 	FFmpegBin       string
 	NoAutoInstall   bool
@@ -350,7 +355,10 @@ func (c *Client) initRenderer(ctx context.Context, out io.Writer) (*term.Rendere
 	renderer := term.NewRenderer(out)
 	res, err := renderer.Probe(ctx, c.cfg.Stdin)
 	if err != nil {
-		return renderer, term.ProbeResult{Input: c.cfg.Stdin}
+		res = term.ProbeResult{Mode: renderer.Mode(), Input: c.cfg.Stdin}
+	}
+	if c.cfg.GraphicsMode != "" {
+		renderer.SetMode(c.cfg.GraphicsMode)
 	}
 	return renderer, res
 }

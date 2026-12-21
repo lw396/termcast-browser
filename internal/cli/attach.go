@@ -7,6 +7,7 @@ import (
 	"io"
 
 	"github.com/lw396/termcast-browser/internal/attach"
+	"github.com/lw396/termcast-browser/internal/config"
 	"github.com/lw396/termcast-browser/internal/media"
 	"github.com/lw396/termcast-browser/internal/paths"
 	"github.com/lw396/termcast-browser/internal/serve"
@@ -41,6 +42,11 @@ func localAttachFlags() []cli.Flag {
 			Name:  "dpr",
 			Usage: "Device pixel ratio for HiDPI rendering (auto or a positive number like 2)",
 			Value: "auto",
+		},
+		&cli.StringFlag{
+			Name:    "config",
+			Usage:   "Path to Viewer configuration JSON file",
+			EnvVars: []string{config.EnvConfigPath},
 		},
 		&cli.BoolFlag{
 			Name:  "no-auto-install",
@@ -89,14 +95,9 @@ func runAttach(c *cli.Context) error {
 	if host == "" {
 		return runLocalAttach(c)
 	}
-	dpr, err := term.ParseDPR(c.String("dpr"))
+	prefs, err := resolveAttachPrefs(c)
 	if err != nil {
 		return err
-	}
-
-	codec := media.Codec(c.String("codec"))
-	if err := media.ValidateCodec(codec); err != nil {
-		return fmt.Errorf("attach: %w", err)
 	}
 
 	noAutoInstall := c.Bool("no-auto-install")
@@ -124,14 +125,61 @@ func runAttach(c *cli.Context) error {
 		SSHBin:        c.String("ssh-bin"),
 		RemoteBin:     cmp.Or(syncRes.RemoteBin, c.String("remote-bin")),
 		SocketPath:    c.String("socket"),
-		Codec:         codec,
-		DPR:           dpr,
+		ConfigPath:    prefs.configPath,
+		Preferences:   prefs.preferences,
+		Codec:         prefs.codec,
+		DPR:           prefs.dpr,
+		GraphicsMode:  prefs.graphicsMode,
+		Quality:       prefs.quality,
+		DisableQUIC:   prefs.disableQUIC,
 		NoAutoInstall: noAutoInstall,
 		Stdin:         c.App.Reader,
 		Stdout:        c.App.Writer,
 		LiveStderr:    progressOut,
-		BeforeConnect: remoteBeforeConnect(codec, noAutoInstall, progressOut),
+		BeforeConnect: remoteBeforeConnect(prefs.codec, noAutoInstall, progressOut),
 	})
+}
+
+type resolvedAttachPrefs struct {
+	configPath   string
+	preferences  config.ViewerConfig
+	dpr          float64
+	codec        media.Codec
+	graphicsMode term.GraphicsMode
+	disableQUIC  bool
+	quality      string
+}
+
+func resolveAttachPrefs(c *cli.Context) (resolvedAttachPrefs, error) {
+	configPath := config.ResolvePath(c.String("config"))
+	loaded, warnings := config.Load(configPath)
+	for _, w := range warnings {
+		_, _ = fmt.Fprintf(c.App.ErrWriter, "warning: config %s: %s\n", configPath, w)
+	}
+
+	merged, err := loaded.MergeCLI(config.CLIOverrides{
+		DPRSet:   c.IsSet("dpr"),
+		DPR:      c.String("dpr"),
+		CodecSet: c.IsSet("codec"),
+		Codec:    c.String("codec"),
+	})
+	if err != nil {
+		return resolvedAttachPrefs{}, fmt.Errorf("attach: %w", err)
+	}
+	dpr, err := merged.ParseDPR()
+	if err != nil {
+		return resolvedAttachPrefs{}, err
+	}
+
+	return resolvedAttachPrefs{
+		configPath:   configPath,
+		preferences:  merged,
+		dpr:          dpr,
+		codec:        merged.EffectiveCodec(),
+		graphicsMode: merged.EffectiveGraphicsMode(),
+		disableQUIC:  !merged.QUIC,
+		quality:      merged.Quality,
+	}, nil
 }
 
 func remoteBeforeConnect(codec media.Codec, noAutoInstall bool, progressOut io.Writer) func(context.Context) error {
@@ -150,25 +198,26 @@ func remoteBeforeConnect(codec media.Codec, noAutoInstall bool, progressOut io.W
 }
 
 func runLocalAttach(c *cli.Context) error {
-	dpr, err := term.ParseDPR(c.String("dpr"))
+	prefs, err := resolveAttachPrefs(c)
 	if err != nil {
 		return err
-	}
-	codec := media.Codec(c.String("codec"))
-	if err := media.ValidateCodec(codec); err != nil {
-		return fmt.Errorf("attach: %w", err)
 	}
 	socketPath := cmp.Or(c.String("socket"), paths.SocketPath())
 	noAutoInstall := c.Bool("no-auto-install")
 	progressOut := c.App.ErrWriter
-	needFFmpeg := cmp.Or(codec, media.DefaultCodecForMode(true)).IsInterFrame()
+	needFFmpeg := cmp.Or(prefs.codec, media.DefaultCodecForMode(true)).IsInterFrame()
 
 	return attach.Run(c.Context, attach.Config{
-		SocketPath: socketPath,
-		Codec:      codec,
-		DPR:        dpr,
-		Stdin:      c.App.Reader,
-		Stdout:     c.App.Writer,
+		SocketPath:   socketPath,
+		ConfigPath:   prefs.configPath,
+		Preferences:  prefs.preferences,
+		Codec:        prefs.codec,
+		DPR:          prefs.dpr,
+		GraphicsMode: prefs.graphicsMode,
+		Quality:      prefs.quality,
+		DisableQUIC:  prefs.disableQUIC,
+		Stdin:        c.App.Reader,
+		Stdout:       c.App.Writer,
 		DialLocal: func(ctx context.Context) (io.ReadWriteCloser, error) {
 			return serve.DialOrStartDaemon(ctx, serve.ConnectConfig{
 				SocketPath:    socketPath,
