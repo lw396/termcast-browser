@@ -385,7 +385,7 @@ echo "$@" >> %q
 exec %q "$@"
 `, logFile, realFFmpeg))
 
-	size := image.Pt(128, 96)
+	size := image.Pt(141, 97)
 	enc, err := media.NewFFmpegEncoder(media.EncoderConfig{
 		Codec:     media.CodecH264,
 		Width:     size.X,

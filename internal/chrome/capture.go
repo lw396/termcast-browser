@@ -41,6 +41,7 @@ type CapturedFrame struct {
 type CaptureOptions struct {
 	FirstFrameFallback time.Duration
 	HiDPISettleDelay   time.Duration
+	HiDPIBurstWindow   time.Duration
 	Format             ScreencastFormat
 }
 
@@ -93,17 +94,26 @@ func (b *latestFrameBox) take() (rawScreencastFrame, bool) {
 }
 
 type captureRunner struct {
-	client      *Client
-	mu          sync.Mutex
-	session     string
-	gen         uint64
-	receivedGen uint64
-	frameSeq    uint64
-	opts        CaptureOptions
-	box         *latestFrameBox
-	settleCh    chan settleTarget
-	out         chan CapturedFrame
-	wg          sync.WaitGroup
+	client           *Client
+	mu               sync.Mutex
+	session          string
+	gen              uint64
+	receivedGen      uint64
+	frameSeq         uint64
+	settled          bool
+	settledSession   string
+	settledGen       uint64
+	burstPending     bool
+	lastFrameSession string
+	lastFrameGen     uint64
+	lastFrameW       int
+	lastFrameH       int
+	lastFrameData    []byte
+	opts             CaptureOptions
+	box              *latestFrameBox
+	settleCh         chan settleTarget
+	out              chan CapturedFrame
+	wg               sync.WaitGroup
 }
 
 func (r *captureRunner) currentSession() (string, uint64) {
@@ -117,6 +127,9 @@ func (r *captureRunner) swapSession(next string) string {
 	prev := r.session
 	r.session = next
 	r.gen++
+	r.settled = false
+	r.burstPending = false
+	r.lastFrameData = nil
 	r.mu.Unlock()
 	return prev
 }
@@ -124,6 +137,9 @@ func (r *captureRunner) swapSession(next string) string {
 func (r *captureRunner) bumpGeneration() {
 	r.mu.Lock()
 	r.gen++
+	r.settled = false
+	r.burstPending = false
+	r.lastFrameData = nil
 	r.mu.Unlock()
 }
 
@@ -303,6 +319,9 @@ func (r *captureRunner) decodeLoop(ctx context.Context) {
 			if err != nil || r.isStaleFrame(raw, frame) {
 				continue
 			}
+			if r.isDuplicateScreencast(raw.sessionID, raw.gen, frame) {
+				continue
+			}
 			seq, ok := r.markReceived(raw.sessionID, raw.gen)
 			if !ok {
 				continue
@@ -310,13 +329,10 @@ func (r *captureRunner) decodeLoop(ctx context.Context) {
 			if raw.meta.width > 0 && raw.meta.height > 0 {
 				r.client.updateSessionMetrics(raw.sessionID, raw.meta.width, raw.meta.height)
 			}
-			publishLatest(r.out, frame)
-			r.maybeScheduleHiDPISettle(settleTarget{
-				sessionID: raw.sessionID,
-				gen:       raw.gen,
-				seq:       seq,
-				prevWidth: frame.Width,
-			})
+			ref := screencastFrameRef{sessionID: raw.sessionID, gen: raw.gen, seq: seq}
+			if r.handleHiDPIScreencast(ref, frame) {
+				publishLatest(r.out, frame)
+			}
 		}
 	}
 }
@@ -401,7 +417,7 @@ func (r *captureRunner) focusAndFallbackLoop(ctx context.Context, sig captureSig
 			r.bumpGeneration()
 			timer.Reset(r.opts.FirstFrameFallback)
 		case target := <-r.settleCh:
-			settle.schedule(target, r.opts.HiDPISettleDelay)
+			settle.schedule(target)
 		case <-settle.timer.C:
 			if !settle.active {
 				continue
@@ -465,6 +481,7 @@ func (c *Client) stopScreencastBestEffort(sessionID string) {
 func normalizeCaptureOptions(opts CaptureOptions) CaptureOptions {
 	opts.FirstFrameFallback = cmp.Or(opts.FirstFrameFallback, defaultFallbackDelay)
 	opts.HiDPISettleDelay = cmp.Or(opts.HiDPISettleDelay, defaultHiDPISettleDelay)
+	opts.HiDPIBurstWindow = cmp.Or(opts.HiDPIBurstWindow, defaultHiDPIBurstWindow)
 	opts.Format = cmp.Or(opts.Format, defaultScreencastFormat)
 	return opts
 }

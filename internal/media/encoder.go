@@ -158,12 +158,19 @@ func NewFFmpegEncoder(cfg EncoderConfig) (*FFmpegEncoder, error) {
 		usingHW:      usingHW,
 	}
 	if cfg.Width > 0 && cfg.Height > 0 {
-		w, h := normalizeEvenDims(cfg.Width, cfg.Height)
+		w, h := enc.targetDimsLocked(cfg.Width, cfg.Height)
 		if err := enc.startWithFallbackLocked(w, h); err != nil {
 			return nil, err
 		}
 	}
 	return enc, nil
+}
+
+func (e *FFmpegEncoder) targetDimsLocked(width, height int) (int, int) {
+	if e.videoEncoder == swEncoderH264 {
+		return max(width, 2), max(height, 2)
+	}
+	return normalizeEvenDims(width, height)
 }
 
 func (e *FFmpegEncoder) ActiveEncoder() string {
@@ -184,7 +191,7 @@ func (e *FFmpegEncoder) Encode(frame *Frame) (*EncodedPacket, error) {
 		return nil, errEncoderClosed
 	}
 
-	wantW, wantH := normalizeEvenDims(frame.Width, frame.Height)
+	wantW, wantH := e.targetDimsLocked(frame.Width, frame.Height)
 	if e.proc == nil || e.width != wantW || e.height != wantH || e.forceKeyFrame || e.bitrateDirty {
 		if err := e.startWithFallbackLocked(wantW, wantH); err != nil {
 			return nil, err
