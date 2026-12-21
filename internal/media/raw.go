@@ -77,6 +77,10 @@ func (e *RawEncoder) ActiveEncoder() string {
 	return string(CodecRaw)
 }
 
+func (e *RawEncoder) ActiveChroma() ChromaSubsampling {
+	return ChromaNone
+}
+
 func (e *RawEncoder) Close() error {
 	e.closed.Store(true)
 	return nil

@@ -422,3 +422,73 @@ func findTextCell(rows map[int]string, needle string) (int, int) {
 	}
 	return 0, 0
 }
+
+func TestSettingsModalDisplaysChromaClarityMode(t *testing.T) {
+	tests := []struct {
+		name   string
+		status term.SettingsStatus
+		wants  []string
+		forbid []string
+	}{
+		{
+			name: "H264SoftwareFullChroma444",
+			status: term.SettingsStatus{
+				Transport: "SSH", Target: "devbox", Codec: "h264", Encoder: "libx264", Chroma: "4:4:4", BitrateKbps: 4000,
+			},
+			wants: []string{"h264 4:4:4 (libx264)", "4000 kbps"},
+		},
+		{
+			name: "H264VAAPI420",
+			status: term.SettingsStatus{
+				Transport: "QUIC", Target: "devbox", Codec: "h264", Encoder: "h264_vaapi", Chroma: "4:2:0", BitrateKbps: 2500,
+			},
+			wants: []string{"h264 4:2:0 (h264_vaapi)", "2500 kbps"},
+		},
+		{
+			name: "H264VideoToolboxPreservesChromaAt80Cols",
+			status: term.SettingsStatus{
+				Transport: "QUIC", Target: "mac", Codec: "h264", Encoder: "h264_videotoolbox", Chroma: "4:2:0", BitrateKbps: 2500,
+			},
+			wants: []string{"h264 4:2:0 (h264_vid"},
+		},
+		{
+			name: "VP8420",
+			status: term.SettingsStatus{
+				Transport: "SSH", Target: "devbox", Codec: "vp8", Encoder: "libvpx", Chroma: "4:2:0", BitrateKbps: 1250,
+			},
+			wants: []string{"vp8 4:2:0 (libvpx)"},
+		},
+		{
+			name: "RawOmitsChroma",
+			status: term.SettingsStatus{
+				Transport: "LOCAL", Target: "local", Codec: "raw", Encoder: "raw",
+			},
+			wants:  []string{"raw", "uncompressed"},
+			forbid: []string{"4:4:4", "4:2:0"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			m := term.NewSettingsModal(&out)
+			m.SetTheme(term.DefaultTheme())
+			m.SetWinSize(term.WinSize{Cols: 80, Rows: 24})
+			m.SetStatus(tc.status)
+			if err := m.Render(); err != nil {
+				t.Fatalf("Render() error = %v", err)
+			}
+			plain := stripANSI(out.String())
+			for _, want := range tc.wants {
+				if !strings.Contains(plain, want) {
+					t.Fatalf("rendered modal missing %q:\n%s", want, plain)
+				}
+			}
+			for _, bad := range tc.forbid {
+				if strings.Contains(plain, bad) {
+					t.Fatalf("rendered modal unexpectedly contains %q:\n%s", bad, plain)
+				}
+			}
+		})
+	}
+}

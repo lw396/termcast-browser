@@ -243,7 +243,8 @@ func TestSessionStatusAndStreamSettingsRoundTripAndCompatibility(t *testing.T) {
 		Type: MessageTypeSessionStatus,
 		SessionStatus: &SessionStatus{
 			Codec:        "h264",
-			Encoder:      "h264_vaapi",
+			Encoder:      "libx264",
+			Chroma:       "4:4:4",
 			BitrateKbps:  4000,
 			Quality:      "high",
 			CDPProxyAddr: "127.0.0.1:9222",
@@ -258,7 +259,8 @@ func TestSessionStatusAndStreamSettingsRoundTripAndCompatibility(t *testing.T) {
 	for _, want := range []string{
 		`"type":"session_status"`,
 		`"codec":"h264"`,
-		`"encoder":"h264_vaapi"`,
+		`"encoder":"libx264"`,
+		`"chroma":"4:4:4"`,
 		`"bitrate_kbps":4000`,
 		`"quality":"high"`,
 		`"cdp_proxy_addr":"127.0.0.1:9222"`,
@@ -290,6 +292,9 @@ func TestSessionStatusAndStreamSettingsRoundTripAndCompatibility(t *testing.T) {
 	}
 	if strings.Contains(string(rawOnlyBytes), `"bitrate_kbps"`) {
 		t.Fatalf("expected zero bitrate_kbps to be omitted in %s", rawOnlyBytes)
+	}
+	if strings.Contains(string(rawOnlyBytes), `"chroma"`) {
+		t.Fatalf("expected empty chroma to be omitted in %s", rawOnlyBytes)
 	}
 
 	settingsMsg := ControlMessage{
