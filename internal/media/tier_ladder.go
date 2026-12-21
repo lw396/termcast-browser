@@ -346,7 +346,10 @@ func (l *TierLadder) selectDesiredTierLocked(snap BWESnapshot) AdaptiveTier {
 		if snap.EstimatedKbps < l.dropThreshold(tierBoundaryBalancedKbps) {
 			return l.clampTierForPolicyLocked(TierLow)
 		}
-		return l.clampTierForPolicyLocked(TierBalanced)
+		if snap.EstimatedKbps < l.dropThreshold(tierBoundaryHighKbps) {
+			return l.clampTierForPolicyLocked(TierBalanced)
+		}
+		return l.clampTierForPolicyLocked(TierHigh)
 	}
 
 	rank := tierRank(l.current.Tier)
@@ -424,8 +427,12 @@ func (l *TierLadder) holdForDirection(up bool) time.Duration {
 	}
 	return l.cfg.DownHold
 }
-func (l *TierLadder) enterThreshold(base int) int { return int(math.Round(float64(base) * (1.0 + l.cfg.HysteresisMargin))) }
-func (l *TierLadder) dropThreshold(base int) int  { return int(math.Round(float64(base) * (1.0 - l.cfg.HysteresisMargin))) }
+func (l *TierLadder) enterThreshold(base int) int {
+	return int(math.Round(float64(base) * (1.0 + l.cfg.HysteresisMargin)))
+}
+func (l *TierLadder) dropThreshold(base int) int {
+	return int(math.Round(float64(base) * (1.0 - l.cfg.HysteresisMargin)))
+}
 func (l *TierLadder) cooldownElapsedLocked(now time.Time) bool {
 	return l.lastChangeAt.IsZero() || now.Sub(l.lastChangeAt) >= l.cfg.Cooldown
 }
@@ -491,7 +498,6 @@ func quantizeBitrateKbps(kbps int) int {
 	}
 	return int(math.Round(float64(kbps)/step)) * int(step)
 }
-
 func significantBitrateShift(cur, next int) bool {
 	if cur <= 0 {
 		return next > 0

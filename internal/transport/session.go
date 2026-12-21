@@ -12,10 +12,11 @@ import (
 )
 
 type VideoPacket struct {
-	Codec     string
-	Data      []byte
-	Timestamp time.Duration
-	KeyFrame  bool
+	Codec      string
+	Data       []byte
+	Timestamp  time.Duration
+	KeyFrame   bool
+	ReceivedAt time.Time
 }
 
 type Session interface {
@@ -88,10 +89,11 @@ func cloneValidatedVideoPacket(pkt VideoPacket) (VideoPacket, error) {
 		return VideoPacket{}, fmt.Errorf("video codec name too long: %d", len(pkt.Codec))
 	}
 	return VideoPacket{
-		Codec:     pkt.Codec,
-		Data:      bytes.Clone(pkt.Data),
-		Timestamp: pkt.Timestamp,
-		KeyFrame:  pkt.KeyFrame,
+		Codec:      pkt.Codec,
+		Data:       bytes.Clone(pkt.Data),
+		Timestamp:  pkt.Timestamp,
+		KeyFrame:   pkt.KeyFrame,
+		ReceivedAt: pkt.ReceivedAt,
 	}, nil
 }
 

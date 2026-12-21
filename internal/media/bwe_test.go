@@ -626,3 +626,51 @@ func TestBWEWiFiLANLowFPSBrowsingDoesNotCollapseToAckedThroughput(t *testing.T) 
 		t.Fatalf("transient Wi-Fi spike collapsed LAN BWE to app-limited acked rate: %+v, want >= 10000 kbps", snap)
 	}
 }
+
+func TestBWELANViewerRenderBacklogSignalsOveruseWithoutCrushingBitrate(t *testing.T) {
+	clk := newVirtualClock()
+	bwe := media.NewBandwidthEstimator(media.BWEConfig{
+		Width:  3552,
+		Height: 1762,
+		Now:    clk.Now,
+	})
+	window := 150 * time.Millisecond
+
+	// Fast LAN baseline (3ms RTT -> 16 Mbps).
+	base := bwe.ObserveFeedback(media.NetworkFeedbackObservation{
+		RTT:            3 * time.Millisecond,
+		BytesReceived:  bytesForKbps(2500, window),
+		FramesReceived: 3,
+		Window:         window,
+	})
+	if base.EstimatedKbps < 12000 || base.LinkState != media.LinkStateFast {
+		t.Fatalf("baseline = %+v, want fast >= 12000 kbps", base)
+	}
+
+	// Sustained viewer decode/render backlog (RenderBacklog=5, even with local videoIn drop)
+	// while true wire RTT stays 3ms (zero network congestion):
+	// fast-loop must see Overusing=true (to lower FPS), while bitrate must NOT crash to ~1800 kbps!
+	var snap media.BWESnapshot
+	for i := range 8 {
+		clk.Advance(window)
+		drops := uint32(0)
+		if i == 3 {
+			drops = 1
+		}
+		snap = bwe.ObserveFeedback(media.NetworkFeedbackObservation{
+			RTT:             4 * time.Millisecond,
+			BytesReceived:   bytesForKbps(2200, window),
+			FramesReceived:  3,
+			Window:          window,
+			QueueDelayDelta: 1 * time.Millisecond,
+			RenderBacklog:   5,
+			FramesDropped:   drops,
+		})
+	}
+	if !snap.Overusing {
+		t.Fatalf("expected Overusing=true so fast-loop lowers FPS during viewer backlog, got %+v", snap)
+	}
+	if snap.EstimatedKbps < 8000 {
+		t.Fatalf("viewer render backlog on 3ms LAN crushed EstimatedKbps to %d (want >= 8000)", snap.EstimatedKbps)
+	}
+}

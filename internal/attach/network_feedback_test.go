@@ -336,3 +336,61 @@ func TestViewerRuntimeMapsNetworkDiagnosticsIntoSettingsModal(t *testing.T) {
 		}
 	}
 }
+
+func TestNetworkFeedbackUsesWireArrivalTimeWhenViewerRenderIsSlow(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	clientConn, serverConn := net.Pipe()
+	clientSess := transport.NewStreamSession(clientConn)
+	serverSess := transport.NewStreamSession(serverConn)
+	defer func() {
+		_ = clientSess.Close()
+		_ = serverSess.Close()
+	}()
+
+	start := time.Now().Add(-time.Millisecond)
+	tracker := newNetworkFeedbackTracker(true, time.Now)
+
+	// Host bursts 5 frames every 15ms over a 0ms local LAN pipe.
+	go func() {
+		for i := range 5 {
+			ts := time.Since(start)
+			_ = serverSess.SendVideo(ctx, transport.VideoPacket{
+				Codec:     "h264",
+				Data:      make([]byte, 8192),
+				Timestamp: ts,
+				KeyFrame:  i == 0,
+			})
+			time.Sleep(15 * time.Millisecond)
+		}
+	}()
+
+	// Viewer pops frame 0 immediately, then takes 90ms to decode+render (simulating 3552x1762 on macOS),
+	// so frames 1..4 sit in StreamSession.videoIn for ~75-90ms before RecvVideo pops them.
+	for i := range 5 {
+		pkt, err := clientSess.RecvVideo(ctx)
+		if err != nil {
+			t.Fatalf("RecvVideo(%d) error = %v", i, err)
+		}
+		if i == 0 {
+			tracker.recordPacket(pkt, clientSess.PendingVideoFrames())
+			_, _ = tracker.snapshotAndReset()
+			time.Sleep(90 * time.Millisecond)
+			continue
+		}
+		tracker.recordPacket(pkt, clientSess.PendingVideoFrames())
+	}
+
+	fb, ok := tracker.snapshotAndReset()
+	if !ok {
+		t.Fatal("expected feedback snapshot after slow-viewer burst")
+	}
+	// Host computes RTT = (now - start) - EchoTimestampNs - HoldTimeMs.
+	// True wire RTT on net.Pipe is < 5ms; if recordPacket ignored wire arrival time,
+	// measured RTT would be inflated by ~40-80ms of videoIn wait!
+	hostRTT := time.Since(start) - time.Duration(fb.EchoTimestampNs) - time.Duration(fb.HoldTimeMs*float64(time.Millisecond))
+	if hostRTT > 25*time.Millisecond {
+		t.Fatalf("host RTT poisoned by slow viewer videoIn wait: got %v (hold=%.1fms), want <= 25ms", hostRTT, fb.HoldTimeMs)
+	}
+}

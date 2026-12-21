@@ -289,10 +289,10 @@ func softwareH264ScaleFilter(spec videoArgsSpec) string {
 		return ""
 	}
 	kbpsPerMP := float64(spec.bitrateKbps) / (float64(pixels) / 1e6)
-	if kbpsPerMP >= 600.0 {
+	if kbpsPerMP >= 750.0 {
 		return ""
 	}
-	scale := min(max(math.Sqrt(kbpsPerMP/650.0), 0.5), 1.0)
+	scale := min(max(math.Sqrt(kbpsPerMP/900.0), 0.5), 1.0)
 	outW := max(2, int(math.Round(float64(spec.width)*scale))&^1)
 	outH := max(2, int(math.Round(float64(spec.height)*scale))&^1)
 	if outW >= spec.width && outH >= spec.height {

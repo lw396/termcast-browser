@@ -9,6 +9,7 @@ import (
 	"io"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/lw396/termcast-browser/internal/protocol"
 	"github.com/quic-go/quic-go"
@@ -340,6 +341,7 @@ func (s *QUICSession) readVideoUniStream(stream *quic.ReceiveStream) {
 		s.notifyVideoDrop()
 		return
 	}
+	pkt.ReceivedAt = time.Now()
 
 	s.deliverInboundVideo(seq, pkt)
 }

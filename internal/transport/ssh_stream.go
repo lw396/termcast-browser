@@ -215,6 +215,7 @@ func (s *StreamSession) dispatchInbound(frame rawFrame) error {
 		if err != nil {
 			return err
 		}
+		pkt.ReceivedAt = time.Now()
 		_ = s.recvGate.enqueue(context.Background(), videoEnqueueTarget{
 			ch:     s.videoIn,
 			done:   s.done,

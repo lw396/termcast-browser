@@ -75,15 +75,19 @@ func (t *networkFeedbackTracker) recordPacket(pkt transport.VideoPacket, pending
 		return
 	}
 	now := t.now()
-	t.accumulateDeltasLocked(pkt.Timestamp, now)
+	arrivedAt := pkt.ReceivedAt
+	if arrivedAt.IsZero() {
+		arrivedAt = now
+	}
+	t.accumulateDeltasLocked(pkt.Timestamp, arrivedAt)
 	t.bytesReceived += uint64(len(pkt.Data))
 	t.framesReceived++
 	if t.firstArrivedAt.IsZero() {
-		t.firstArrivedAt = now
+		t.firstArrivedAt = arrivedAt
 	}
 	if pkt.Timestamp > 0 {
 		t.lastEchoTS = pkt.Timestamp
-		t.lastEchoAt = now
+		t.lastEchoAt = arrivedAt
 	}
 	if pendingFrames > t.renderBacklog {
 		t.renderBacklog = pendingFrames

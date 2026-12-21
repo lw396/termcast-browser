@@ -200,7 +200,11 @@ func (e *BandwidthEstimator) ObserveFeedback(obs NetworkFeedbackObservation) BWE
 	}
 
 	if obs.FramesDropped > 0 {
-		e.applyLossDropLocked(now, sampleKbps)
+		if e.isViewerBacklogDropLocked(obs) {
+			e.overusing, e.lastOveruseAt = true, now
+		} else {
+			e.applyLossDropLocked(now, sampleKbps)
+		}
 	}
 	if !coldStarted {
 		e.updateDelayTrackLocked(now, obs, dt)
@@ -228,9 +232,10 @@ func (e *BandwidthEstimator) ObserveSend(obs SendObservation) BWESnapshot {
 		e.applyLossDropLocked(now, 0)
 	}
 
-	if !e.hasFeedback {
-		e.updateSenderOnlyLocked(now, obs, highQueue)
+	if e.hasFeedback {
+		return e.snapshotLocked(now)
 	}
+	e.updateSenderOnlyLocked(now, obs, highQueue)
 	return e.snapshotLocked(now)
 }
 
@@ -238,21 +243,12 @@ func (e *BandwidthEstimator) OnTransportUpgrade() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	e.coldStartPending = true
-	e.hasRTT = false
-	e.smoothedRTT = 0
-	e.minRTT = 0
+	e.coldStartPending, e.hasRTT, e.overusing, e.queueCongested = true, false, false, false
+	e.smoothedRTT, e.minRTT, e.delayTrendMs = 0, 0, 0
 	e.rttWindow = e.rttWindow[:0]
-	e.delayTrendMs = 0
 	e.overuseThreshMs = bweDefaultOveruseThresh
-	e.overuseStreak = 0
-	e.overusing = false
-	e.queueCongested = false
-	e.sendCongestCnt = 0
-	e.lastDropAt = time.Time{}
-	e.lastOveruseAt = time.Time{}
-	e.lastQueueCongestedAt = time.Time{}
-	e.lastFeedbackAt = time.Time{}
+	e.overuseStreak, e.sendCongestCnt = 0, 0
+	e.lastDropAt, e.lastOveruseAt, e.lastQueueCongestedAt, e.lastFeedbackAt = time.Time{}, time.Time{}, time.Time{}, time.Time{}
 }
 
 func (e *BandwidthEstimator) Snapshot() BWESnapshot {
@@ -260,29 +256,22 @@ func (e *BandwidthEstimator) Snapshot() BWESnapshot {
 	defer e.mu.Unlock()
 	return e.snapshotLocked(e.cfg.Now())
 }
-
 func (e *BandwidthEstimator) observeRTTLocked(now time.Time, rtt time.Duration) bool {
 	if !e.hasRTT {
-		e.hasRTT = true
-		e.smoothedRTT = rtt
-		e.minRTT = rtt
+		e.hasRTT, e.smoothedRTT, e.minRTT = true, rtt, rtt
 		e.rttWindow = append(e.rttWindow[:0], rttSample{at: now, rtt: rtt})
-		if e.coldStartPending {
-			e.coldStartPending = false
-			start := e.coldStartKbpsLocked(rtt)
-			e.delayTargetKbps = start
-			e.lossTargetKbps = start
-			return true
+		if !e.coldStartPending {
+			return false
 		}
-		return false
+		e.coldStartPending = false
+		start := e.coldStartKbpsLocked(rtt)
+		e.delayTargetKbps, e.lossTargetKbps = start, start
+		return true
 	}
-
-	smoothedNs := bweRTTAlpha*float64(rtt) + (1-bweRTTAlpha)*float64(e.smoothedRTT)
-	e.smoothedRTT = time.Duration(math.Round(smoothedNs))
+	e.smoothedRTT = time.Duration(math.Round(bweRTTAlpha*float64(rtt) + (1-bweRTTAlpha)*float64(e.smoothedRTT)))
 	e.updateMinRTTWindowLocked(now, rtt)
 	return false
 }
-
 func (e *BandwidthEstimator) coldStartKbpsLocked(rtt time.Duration) int {
 	switch {
 	case rtt < e.cfg.FastRTTThreshold:
@@ -342,6 +331,10 @@ func (e *BandwidthEstimator) updateDelayTrackLocked(now time.Time, obs NetworkFe
 		if e.overuseStreak >= 2 || severeInflation {
 			e.overusing = true
 			e.lastOveruseAt = now
+			if backlogPressure && !delaySignal && !severeInflation {
+				e.reduceForViewerBacklogLocked()
+				return
+			}
 			e.reduceDelayTargetLocked(severeInflation || e.queueCongested || e.overuseStreak >= 3)
 			return
 		}
@@ -365,7 +358,23 @@ func (e *BandwidthEstimator) adaptOveruseThresholdLocked(absTrendMs float64) {
 	}
 	e.overuseThreshMs = min(bweMaxOveruseThresh, e.overuseThreshMs+0.5)
 }
+func (e *BandwidthEstimator) fastFloorKbpsLocked() int {
+	return min(bweFastMinKbps, int(math.Round(float64(e.cfg.MaxKbps)*0.75)))
+}
 
+func (e *BandwidthEstimator) isViewerBacklogDropLocked(obs NetworkFeedbackObservation) bool {
+	return obs.RenderBacklog >= bweBacklogThreshold && e.hasRTT &&
+		e.minRTT < e.cfg.FastRTTThreshold && obs.RTT > 0 && obs.RTT <= e.minRTT+25*time.Millisecond
+}
+
+func (e *BandwidthEstimator) reduceForViewerBacklogLocked() {
+	floor := e.cfg.MinKbps
+	if e.hasRTT && e.minRTT < e.cfg.FastRTTThreshold {
+		floor = e.fastFloorKbpsLocked()
+	}
+	next := int(math.Round(float64(e.delayTargetKbps) * 0.90))
+	e.delayTargetKbps = clampInt(max(next, floor), e.cfg.MinKbps, e.cfg.MaxKbps)
+}
 func (e *BandwidthEstimator) reduceDelayTargetLocked(severe bool) {
 	next := int(math.Round(float64(e.delayTargetKbps) * 0.85))
 	if severe && e.ackedKbps > 0 {
@@ -383,7 +392,6 @@ func (e *BandwidthEstimator) increaseDelayTargetLocked(dt time.Duration) {
 	next := int(math.Round(float64(e.delayTargetKbps)*math.Pow(growthRate, dtSec) + 400.0*dtSec))
 	e.delayTargetKbps = clampInt(next, e.cfg.MinKbps, e.cfg.MaxKbps)
 }
-
 func (e *BandwidthEstimator) applyLossDropLocked(now time.Time, sampleKbps float64) {
 	e.lastDropAt = now
 	next := int(math.Round(float64(e.lossTargetKbps) * 0.75))
@@ -396,7 +404,6 @@ func (e *BandwidthEstimator) applyLossDropLocked(now time.Time, sampleKbps float
 	}
 	e.lossTargetKbps = clampInt(next, e.cfg.MinKbps, e.cfg.MaxKbps)
 }
-
 func (e *BandwidthEstimator) recoverLossTrackLocked(now time.Time, dt time.Duration) {
 	if dt <= 0 || e.queueCongested {
 		return
@@ -478,8 +485,7 @@ func (e *BandwidthEstimator) classifyLinkStateLocked(now time.Time, estKbps int)
 
 	recentOveruse := !e.lastOveruseAt.IsZero() && now.Sub(e.lastOveruseAt) < bweRecentOveruseHold
 	lowRTT := e.hasRTT && e.minRTT < e.cfg.FastRTTThreshold && e.smoothedRTT <= e.cfg.FastRTTThreshold+10*time.Millisecond
-	fastMinKbps := min(bweFastMinKbps, int(math.Round(float64(e.cfg.MaxKbps)*0.75)))
-	if e.hasFeedback && lowRTT && !recentOveruse && estKbps >= fastMinKbps {
+	if e.hasFeedback && lowRTT && !recentOveruse && estKbps >= e.fastFloorKbpsLocked() {
 		return LinkStateFast
 	}
 	return LinkStateNormal
@@ -489,10 +495,8 @@ func roundDurationMs(d time.Duration) float64 {
 	if d <= 0 {
 		return 0
 	}
-	ms := float64(d) / float64(time.Millisecond)
-	rounded := math.Round(ms*100) / 100
-	if rounded == 0 {
-		return 0.01
+	if rounded := math.Round(float64(d)/float64(time.Millisecond)*100) / 100; rounded > 0 {
+		return rounded
 	}
-	return rounded
+	return 0.01
 }
