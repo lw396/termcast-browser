@@ -185,6 +185,11 @@ func NewFFmpegEncoder(cfg EncoderConfig) (*FFmpegEncoder, error) {
 		spec:        resolved.spec,
 		bin:         resolved.bin,
 	}
+	if resolved.cfg.Quality == QualityAuto {
+		enc.chromaPref = ChromaPref420
+		enc.profileCRF = 24
+		enc.vbvBufMultiplier = 1.0
+	}
 	if ShouldProbeHardware(resolved.cfg.Codec, resolved.cfg.HWAccel, resolved.cfg.Quality) {
 		enc.hwProbe = ProbeHardwareEncoder(closeCtx, HWProbeOptions{FFmpegBin: resolved.bin, Codec: resolved.cfg.Codec})
 		enc.hwProbed = true
@@ -203,7 +208,7 @@ func NewFFmpegEncoder(cfg EncoderConfig) (*FFmpegEncoder, error) {
 }
 
 func (e *FFmpegEncoder) targetDimsLocked(width, height int) (int, int) {
-	if e.videoEncoder == swEncoderH264 {
+	if e.videoEncoder == swEncoderH264 && !e.useSoftware420Locked() {
 		return max(width, 2), max(height, 2)
 	}
 	return normalizeEvenDims(width, height)
@@ -395,6 +400,7 @@ func (e *FFmpegEncoder) startLocked(width, height int) error {
 		bitrateKbps:      e.cfg.BitrateKbps,
 		crf:              e.profileCRF,
 		vbvBufMultiplier: e.vbvBufMultiplier,
+		prefer420:        e.useSoftware420Locked(),
 		container:        e.spec.container,
 	})
 	proc, err := startFFmpegProc("encoder", e.bin, args)

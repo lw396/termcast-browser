@@ -19,6 +19,9 @@ const (
 	fastLoopOveruseInterval   = 50 * time.Millisecond
 	fastLoopCongestedInterval = 67 * time.Millisecond
 
+	fastLoopNormalSettleDelay    = 900 * time.Millisecond
+	fastLoopCongestedSettleDelay = 1500 * time.Millisecond
+
 	fastLoopFullScale  = 1.0
 	fastLoopMidScale   = 0.75
 	fastLoopFloorScale = 0.5
@@ -53,21 +56,23 @@ type fastLoopConfig struct {
 }
 
 type fastLoopDecision struct {
-	targetFPS   int
-	allowBoost  bool
-	motionScale float64
+	targetFPS       int
+	allowBoost      bool
+	motionScale     float64
+	idleSettleDelay time.Duration
 }
 
 type fastLoopController struct {
 	cfg fastLoopConfig
 
-	mu             sync.Mutex
-	targetFPS      int
-	allowBoost     bool
-	motionScale    float64
-	congestedSince time.Time
-	severeSince    time.Time
-	healthySince   time.Time
+	mu              sync.Mutex
+	targetFPS       int
+	allowBoost      bool
+	motionScale     float64
+	idleSettleDelay time.Duration
+	congestedSince  time.Time
+	severeSince     time.Time
+	healthySince    time.Time
 }
 
 func attachFastLoop(adaptive *sessionAdaptive, pacer capturePacer) {
@@ -138,9 +143,10 @@ func (c *fastLoopController) onTransportUpgrade() {
 	c.severeSince = time.Time{}
 	c.healthySince = time.Time{}
 	dec := fastLoopDecision{
-		targetFPS:   fastLoopHealthyFPS,
-		allowBoost:  true,
-		motionScale: fastLoopFullScale,
+		targetFPS:       fastLoopHealthyFPS,
+		allowBoost:      true,
+		motionScale:     fastLoopFullScale,
+		idleSettleDelay: 0,
 	}
 	changed := c.commitDecisionLocked(dec)
 	c.mu.Unlock()
@@ -177,9 +183,10 @@ func (c *fastLoopController) evaluateCongestedLocked(now time.Time, snap media.B
 	}
 
 	dec := fastLoopDecision{
-		targetFPS:   nextFPS,
-		allowBoost:  false,
-		motionScale: nextScale,
+		targetFPS:       nextFPS,
+		allowBoost:      false,
+		motionScale:     nextScale,
+		idleSettleDelay: fastLoopCongestedSettleDelay,
 	}
 	return dec, c.commitDecisionLocked(dec)
 }
@@ -193,9 +200,11 @@ func (c *fastLoopController) evaluateHealthyLocked(now time.Time, snap media.BWE
 
 	nextFPS := c.targetFPS
 	nextScale := c.motionScale
+	settleDelay := fastLoopNormalSettleDelay
 	if snap.LinkState == media.LinkStateFast {
 		nextFPS = fastLoopHealthyFPS
 		nextScale = fastLoopFullScale
+		settleDelay = 0
 	} else {
 		healthyDur := now.Sub(c.healthySince)
 		if healthyDur >= c.cfg.fpsRecoverHold {
@@ -207,9 +216,10 @@ func (c *fastLoopController) evaluateHealthyLocked(now time.Time, snap media.BWE
 	}
 
 	dec := fastLoopDecision{
-		targetFPS:   nextFPS,
-		allowBoost:  nextFPS >= fastLoopHealthyFPS,
-		motionScale: nextScale,
+		targetFPS:       nextFPS,
+		allowBoost:      nextFPS >= fastLoopHealthyFPS,
+		motionScale:     nextScale,
+		idleSettleDelay: settleDelay,
 	}
 	return dec, c.commitDecisionLocked(dec)
 }
@@ -248,6 +258,7 @@ func (c *fastLoopController) stepMotionScaleLocked(now time.Time) float64 {
 func (c *fastLoopController) commitDecisionLocked(dec fastLoopDecision) bool {
 	changed := dec.targetFPS != c.targetFPS ||
 		dec.allowBoost != c.allowBoost ||
+		dec.idleSettleDelay != c.idleSettleDelay ||
 		math.Abs(dec.motionScale-c.motionScale) > fastLoopScaleEpsilon
 	if !changed {
 		return false
@@ -255,6 +266,7 @@ func (c *fastLoopController) commitDecisionLocked(dec fastLoopDecision) bool {
 	c.targetFPS = dec.targetFPS
 	c.allowBoost = dec.allowBoost
 	c.motionScale = dec.motionScale
+	c.idleSettleDelay = dec.idleSettleDelay
 	return true
 }
 
@@ -264,6 +276,7 @@ func (c *fastLoopController) applyDecision(dec fastLoopDecision) {
 			MinFrameInterval:   intervalForTargetFPS(dec.targetFPS),
 			AllowInteractBoost: dec.allowBoost,
 			MotionScale:        dec.motionScale,
+			IdleSettleDelay:    dec.idleSettleDelay,
 		})
 	}
 	if c.cfg.adaptive != nil {

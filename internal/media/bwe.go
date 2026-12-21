@@ -24,8 +24,8 @@ const (
 	bweRefViewportMaxKbps    = 14000
 	defaultBWEInitialKbps    = 6000
 	bweColdStartFastKbps     = 16000
-	bweColdStartNormalKbps   = 5000
-	bweColdStartSlowKbps     = 2000
+	bweColdStartNormalKbps   = 3600
+	bweColdStartSlowKbps     = 1500
 	defaultBWEFastRTT        = 20 * time.Millisecond
 	defaultBWESlowRTT        = 80 * time.Millisecond
 	defaultBWEMinRTTWindow   = 10 * time.Second

@@ -1,15 +1,31 @@
 package serve
 
 import (
+	"bytes"
 	"context"
+	"image"
+	"image/draw"
+	"image/png"
 	"math"
+	"time"
 	"unsafe"
 
 	"github.com/lw396/termcast-browser/internal/chrome"
 	"github.com/lw396/termcast-browser/internal/media"
 )
 
-const motionScaleMatchTolerancePx = 2
+const (
+	motionScaleMatchTolerancePx = 2
+	idlePNGNoFeedbackMaxBytes   = 180 * 1024
+	idlePNGFastMaxWireMs        = 1500.0
+	idlePNGConstrainedMaxWireMs = 450.0
+	idlePNGMinEstimateKbps      = 300
+
+	wirePacerTargetBacklog     = 150 * time.Millisecond
+	wirePacerMaxWait           = 320 * time.Millisecond
+	wirePacerMaxTrackedBacklog = 1200 * time.Millisecond
+	wirePacerNoFeedbackKbps    = 1800
+)
 
 type rgbaFrame struct {
 	width  int
@@ -191,4 +207,153 @@ func (s *videoPumpState) prepareMotionFrame(captured chrome.CapturedFrame) (medi
 		Data:      captured.Data,
 		Timestamp: captured.Timestamp,
 	}, false
+}
+
+func pngFitsWireBudget(pngBytes int, adaptive *sessionAdaptive) bool {
+	if adaptive == nil || pngBytes <= 0 {
+		return true
+	}
+	snap := adaptive.snapshot()
+	if !snap.HasFeedback {
+		return pngBytes <= idlePNGNoFeedbackMaxBytes
+	}
+	estKbps := max(snap.EstimatedKbps, idlePNGMinEstimateKbps)
+	wireMs := float64(pngBytes*8) / float64(estKbps)
+	if snap.LinkState == media.LinkStateFast {
+		return wireMs <= idlePNGFastMaxWireMs
+	}
+	return wireMs <= idlePNGConstrainedMaxWireMs
+}
+
+func canRequestTileAnchor(adaptive *sessionAdaptive) bool {
+	if adaptive == nil {
+		return true
+	}
+	return adaptive.snapshot().LinkState == media.LinkStateFast
+}
+
+func (s *videoPumpState) handleDirectPNGFrame(ctx context.Context, captured chrome.CapturedFrame) (frameSendOutcome, error) {
+	if s.lastFrame != nil && len(s.lastFrame.PNG) > 0 && bytes.Equal(s.lastFrame.PNG, captured.PNG) {
+		return frameSendOutcome{}, nil
+	}
+	if !pngFitsWireBudget(len(captured.PNG), s.pump.adaptive) {
+		return s.refineOversizedPNGViaVideo(ctx, captured)
+	}
+	frameCopy := captured
+	s.lastFrame = &frameCopy
+	outcome, err := sendDirectPNGFrame(ctx, s.pump.sess, captured, s.pump.adaptive.stampTimestamp(captured.Timestamp))
+	if err != nil {
+		return frameSendOutcome{}, err
+	}
+	s.tile.onPNGAnchor(captured.PNG)
+	s.syncCaptureSource()
+	if s.tile != nil && s.keyPrewarmer != nil {
+		s.keyPrewarmer.PrewarmKeyFrame()
+	}
+	return outcome, nil
+}
+
+func (s *videoPumpState) refineOversizedPNGViaVideo(ctx context.Context, captured chrome.CapturedFrame) (frameSendOutcome, error) {
+	// On slow/congested links where a full-viewport lossless PNG would stall the wire for seconds,
+	// skip sending the raw PNG. If the previous motion frame was downscaled, encode one full-res
+	// inter-frame refinement so static text still snaps back to native clarity without head-of-line blocking.
+	if s.lastFrame == nil || !s.lastFrame.MotionScaled {
+		return frameSendOutcome{}, nil
+	}
+	rgba, w, h, err := decodePNGToRGBA(captured.PNG)
+	if err != nil {
+		return frameSendOutcome{}, nil
+	}
+	refined := chrome.CapturedFrame{
+		Width:        w,
+		Height:       h,
+		Data:         rgba,
+		SourceFormat: captured.SourceFormat,
+		Timestamp:    captured.Timestamp,
+		CapturedAt:   captured.CapturedAt,
+	}
+	s.lastFrame = &refined
+	return s.encodePreparedMotionFrame(ctx, refined)
+}
+
+func decodePNGToRGBA(raw []byte) ([]byte, int, int, error) {
+	img, err := png.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	bounds := img.Bounds()
+	w, h := bounds.Dx(), bounds.Dy()
+	dst := image.NewRGBA(image.Rect(0, 0, w, h))
+	draw.Draw(dst, dst.Bounds(), img, bounds.Min, draw.Src)
+	return dst.Pix, w, h, nil
+}
+
+type wireDrainPacer struct {
+	drainUntil time.Time
+	now        func() time.Time
+}
+
+func (p *wireDrainPacer) nowTime() time.Time {
+	if p.now != nil {
+		return p.now()
+	}
+	return time.Now()
+}
+
+func (p *wireDrainPacer) reset() {
+	p.drainUntil = time.Time{}
+}
+
+func (p *wireDrainPacer) recordSent(packetBytes int, adaptive *sessionAdaptive) {
+	if adaptive == nil || packetBytes <= 0 {
+		return
+	}
+	snap := adaptive.snapshot()
+	if snap.LinkState == media.LinkStateFast {
+		p.drainUntil = time.Time{}
+		return
+	}
+	estKbps := max(snap.EstimatedKbps, idlePNGMinEstimateKbps)
+	if !snap.HasFeedback {
+		estKbps = min(estKbps, wirePacerNoFeedbackKbps)
+	}
+	now := p.nowTime()
+	txDur := time.Duration(float64(packetBytes*8) / float64(estKbps) * float64(time.Millisecond))
+	start := now
+	if p.drainUntil.After(start) {
+		start = p.drainUntil
+	}
+	next := start.Add(txDur)
+	if maxUntil := now.Add(wirePacerMaxTrackedBacklog); next.After(maxUntil) {
+		next = maxUntil
+	}
+	p.drainUntil = next
+}
+
+func (p *wireDrainPacer) waitAndCoalesce(ctx context.Context, frames <-chan chrome.CapturedFrame, captured chrome.CapturedFrame, adaptive *sessionAdaptive) (chrome.CapturedFrame, bool) {
+	if adaptive == nil || frames == nil || adaptive.snapshot().LinkState == media.LinkStateFast {
+		return captured, true
+	}
+	backlog := p.drainUntil.Sub(p.nowTime())
+	if backlog <= wirePacerTargetBacklog {
+		return captured, true
+	}
+	waitDur := min(backlog-wirePacerTargetBacklog, wirePacerMaxWait)
+	timer := time.NewTimer(waitDur)
+	defer timer.Stop()
+
+	latest := captured
+	for {
+		select {
+		case <-ctx.Done():
+			return chrome.CapturedFrame{}, false
+		case <-timer.C:
+			return latest, true
+		case newer, ok := <-frames:
+			if !ok {
+				return latest, true
+			}
+			latest = newer
+		}
+	}
 }

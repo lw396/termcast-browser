@@ -143,6 +143,7 @@ func sendTilePacket(ctx context.Context, sess transport.Session, decision tilePu
 	}
 	return frameSendOutcome{
 		codec:     string(decision.packet.Codec),
+		bytes:     len(decision.packet.Data),
 		encodeDur: decision.encodeDur,
 		hasEncode: true,
 		sendDur:   sendDur,

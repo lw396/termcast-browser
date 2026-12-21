@@ -358,3 +358,62 @@ func countSHMFrames(vt *VirtualKittyTerminal) int {
 	}
 	return n
 }
+
+const hotspotLatencyPageHTML = `<!doctype html>
+<html>
+<head>
+<title>Hotspot Latency E2E</title>
+<style>
+  html, body { margin: 0; padding: 0; width: 100vw; height: 100vh; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="c" width="1600" height="1000"></canvas>
+<script>
+  const c = document.getElementById('c');
+  const ctx = c.getContext('2d');
+  const palettes = [['#d92626', '#202020'], ['#1fa84a', '#181818'], ['#2668e6', '#101010']];
+  let step = 0, scrollTick = 0;
+  function draw(seed) {
+    const [bg, fg] = palettes[step % palettes.length];
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, c.width, c.height);
+    ctx.fillStyle = fg;
+    ctx.font = 'bold 18px monospace';
+    for (let y = 24; y < c.height; y += 22) {
+      let line = '';
+      for (let x = 0; x < 90; x++) {
+        line += String.fromCharCode(33 + ((x * 13 + y * 7 + seed * 31 + step * 17) % 90));
+      }
+      ctx.fillText(line, 12, y);
+    }
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, 120, 120);
+  }
+  draw(0);
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'n' || e.key === 'N') {
+      step++;
+      draw(scrollTick);
+      fetch('/step?step=' + step).catch(() => {});
+    }
+  });
+  window.addEventListener('wheel', () => { scrollTick++; draw(scrollTick); }, { passive: true });
+</script>
+</body>
+</html>`
+
+func matchSolidCornerColor(want color.RGBA) func(CapturedKittyFrame) bool {
+	return func(f CapturedKittyFrame) bool {
+		px := f.SamplePixel(image.Pt(40, 40))
+		return channelClose(px.R, want.R, 45) && channelClose(px.G, want.G, 45) && channelClose(px.B, want.B, 45)
+	}
+}
+
+func channelClose(a, b, tol uint8) bool {
+	if a > b {
+		return a-b <= tol
+	}
+	return b-a <= tol
+}

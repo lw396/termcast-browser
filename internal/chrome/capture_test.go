@@ -959,6 +959,20 @@ func TestSetCapturePacingScalesScreencastBoundsAcceptsScaledFramesAndRestoresIdl
 			settled.Width, settled.Height, len(settled.PNG), settled.MotionScaled)
 	}
 
+	// A subsequent congestion-scaled motion frame after idle settle must NOT be swallowed by holdIfSettled.
+	fake.sendSizedScreencastFrame(t, ctx, fakeScreencastSpec{
+		seq:       3,
+		imgSize:   image.Pt(120, 75),
+		metaSize:  image.Pt(80, 50),
+		fillColor: color.RGBA{R: 200, G: 80, B: 20, A: 255},
+	})
+	<-fake.ackCh
+	postSettleMotion := waitCaptureFrame(t, frames)
+	if postSettleMotion.Width != 120 || postSettleMotion.Height != 75 || len(postSettleMotion.PNG) != 0 || !postSettleMotion.MotionScaled {
+		t.Fatalf("post-settle scaled motion frame = %dx%d png=%d motionScaled=%v, want immediate 120x75 RGBA MotionScaled=true",
+			postSettleMotion.Width, postSettleMotion.Height, len(postSettleMotion.PNG), postSettleMotion.MotionScaled)
+	}
+
 	// Step 2: 0.50 scale -> 80x50 physical bounds, then restore to 1.0 -> 160x100.
 	client.SetCapturePacing(chrome.CapturePacing{
 		MinFrameInterval:   67 * time.Millisecond,

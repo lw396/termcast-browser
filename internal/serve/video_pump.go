@@ -44,6 +44,7 @@ type bitrateInit struct {
 
 type frameSendOutcome struct {
 	codec       string
+	bytes       int
 	encodedW    int
 	encodedH    int
 	captureWait time.Duration
@@ -96,6 +97,7 @@ type videoPumpState struct {
 	recovery       *videoRecoveryState
 	lastFrame      *chrome.CapturedFrame
 	scaleBuf       []byte
+	wirePacer      wireDrainPacer
 	lastEncodedW   int
 	lastEncodedH   int
 	prevDropped    uint64
@@ -147,6 +149,7 @@ func pumpCapturedFrames(ctx context.Context, p framePump) error {
 		case <-ctx.Done():
 			return nil
 		case <-p.transportUpgrades:
+			st.wirePacer.reset()
 			st.pump.adaptive.onTransportUpgrade()
 		case <-p.keyFrameRequests:
 			st.drainTransportUpgrade()
@@ -195,6 +198,11 @@ func (s *videoPumpState) isIdleLossless() bool {
 }
 
 func (s *videoPumpState) handleCapturedFrame(ctx context.Context, captured chrome.CapturedFrame) error {
+	var ok bool
+	captured, ok = s.wirePacer.waitAndCoalesce(ctx, s.pump.frames, captured, s.pump.adaptive)
+	if !ok {
+		return nil
+	}
 	var captureWait time.Duration
 	hasCapture := !captured.CapturedAt.IsZero()
 	if hasCapture {
@@ -205,6 +213,7 @@ func (s *videoPumpState) handleCapturedFrame(ctx context.Context, captured chrom
 	if err != nil || !outcome.sent {
 		return err
 	}
+	s.wirePacer.recordSent(outcome.bytes, s.pump.adaptive)
 	outcome.captureWait = captureWait
 	outcome.hasCapture = hasCapture
 	s.recordFrameOutcome(captured, outcome)
@@ -216,18 +225,7 @@ func (s *videoPumpState) handleCapturedFrame(ctx context.Context, captured chrom
 
 func (s *videoPumpState) sendCapturedFrame(ctx context.Context, captured chrome.CapturedFrame) (frameSendOutcome, error) {
 	if len(captured.PNG) > 0 {
-		frameCopy := captured
-		s.lastFrame = &frameCopy
-		outcome, err := sendDirectPNGFrame(ctx, s.pump.sess, captured, s.pump.adaptive.stampTimestamp(captured.Timestamp))
-		if err != nil {
-			return frameSendOutcome{}, err
-		}
-		s.tile.onPNGAnchor(captured.PNG)
-		s.syncCaptureSource()
-		if s.tile != nil && s.keyPrewarmer != nil {
-			s.keyPrewarmer.PrewarmKeyFrame()
-		}
-		return outcome, nil
+		return s.handleDirectPNGFrame(ctx, captured)
 	}
 
 	decision := s.tile.tryEncodeFrame(captured)
@@ -245,7 +243,7 @@ func (s *videoPumpState) sendCapturedFrame(ctx context.Context, captured chrome.
 	s.syncCaptureSource()
 	frameCopy := captured
 	s.lastFrame = &frameCopy
-	if s.pump.anchorRequests != nil && s.tile.shouldRequestAnchor(captured) {
+	if s.pump.anchorRequests != nil && canRequestTileAnchor(s.pump.adaptive) && s.tile.shouldRequestAnchor(captured) {
 		signalNonBlocking(s.pump.anchorRequests)
 	}
 	if decision.needVideoKey && s.keyRequester != nil {
@@ -443,6 +441,7 @@ func sendDirectPNGFrame(ctx context.Context, sess transport.Session, captured ch
 	})
 	return frameSendOutcome{
 		codec:    string(media.CodecPNG),
+		bytes:    len(captured.PNG),
 		sendDur:  time.Since(sendStart),
 		lossless: true,
 		sent:     true,
@@ -481,6 +480,7 @@ func (s *videoPumpState) encodeAndSendFrame(ctx context.Context, encFrame media.
 	}
 	return frameSendOutcome{
 		codec:     string(pkt.Codec),
+		bytes:     len(pkt.Data),
 		encodedW:  encFrame.Width,
 		encodedH:  encFrame.Height,
 		encodeDur: encodeDur,

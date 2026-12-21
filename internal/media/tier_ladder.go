@@ -80,9 +80,9 @@ type tierSpec struct {
 }
 
 var tierSpecs = [...]tierSpec{
-	{tier: TierLow, boundaryKbps: 0, refKbps: 1250, minKbps: 300, maxKbps: 2500, crf: 26, vbvMult: 2.0, fullChroma: false},
-	{tier: TierBalanced, boundaryKbps: tierBoundaryBalancedKbps, refKbps: 2500, minKbps: 400, maxKbps: 6000, crf: 22, vbvMult: 2.0, fullChroma: false},
-	{tier: TierHigh, boundaryKbps: tierBoundaryHighKbps, refKbps: 4000, minKbps: 800, maxKbps: 12000, crf: 18, vbvMult: 2.5, fullChroma: true},
+	{tier: TierLow, boundaryKbps: 0, refKbps: 1250, minKbps: 300, maxKbps: 2500, crf: 28, vbvMult: 0.75, fullChroma: false},
+	{tier: TierBalanced, boundaryKbps: tierBoundaryBalancedKbps, refKbps: 2500, minKbps: 400, maxKbps: 6000, crf: 24, vbvMult: 1.0, fullChroma: false},
+	{tier: TierHigh, boundaryKbps: tierBoundaryHighKbps, refKbps: 4000, minKbps: 800, maxKbps: 12000, crf: 18, vbvMult: 2.0, fullChroma: true},
 	{tier: TierUltra, boundaryKbps: tierBoundaryUltraKbps, refKbps: 5500, minKbps: 1600, maxKbps: 20000, crf: 16, vbvMult: 3.0, fullChroma: true},
 }
 
@@ -230,7 +230,13 @@ func (l *TierLadder) Evaluate(in TierInput) (EncoderProfile, bool) {
 		return l.snapToTierLocked(now, desired, in.BWE)
 	}
 	if desired != l.current.Tier {
-		return l.evaluateTierTransitionLocked(now, desired, in.BWE)
+		if profile, changed := l.evaluateTierTransitionLocked(now, desired, in.BWE); changed {
+			return profile, true
+		}
+		if vpChanged {
+			return l.evaluateIntraTierLocked(now, in.BWE, true)
+		}
+		return l.current, false
 	}
 
 	l.tierHold = directionHold{}
@@ -410,22 +416,12 @@ func (l *TierLadder) holdForDirection(up bool) time.Duration {
 	}
 	return l.cfg.DownHold
 }
-
-func (l *TierLadder) enterThreshold(base int) int {
-	return int(math.Round(float64(base) * (1.0 + l.cfg.HysteresisMargin)))
-}
-
-func (l *TierLadder) dropThreshold(base int) int {
-	return int(math.Round(float64(base) * (1.0 - l.cfg.HysteresisMargin)))
-}
-
+func (l *TierLadder) enterThreshold(base int) int { return int(math.Round(float64(base) * (1.0 + l.cfg.HysteresisMargin))) }
+func (l *TierLadder) dropThreshold(base int) int  { return int(math.Round(float64(base) * (1.0 - l.cfg.HysteresisMargin))) }
 func (l *TierLadder) cooldownElapsedLocked(now time.Time) bool {
 	return l.lastChangeAt.IsZero() || now.Sub(l.lastChangeAt) >= l.cfg.Cooldown
 }
-
-func (l *TierLadder) resetPendingLocked() {
-	l.tierHold, l.brHold = directionHold{}, directionHold{}
-}
+func (l *TierLadder) resetPendingLocked() { l.tierHold, l.brHold = directionHold{}, directionHold{} }
 
 func (l *TierLadder) resetCPUStateLocked() {
 	l.cpuConstrained, l.severeCPUConstrained, l.cpuTripCount = false, false, 0
@@ -455,7 +451,7 @@ func initialTierForQuality(quality QualityPreset) AdaptiveTier {
 	switch quality {
 	case QualityLow:
 		return TierLow
-	case QualityHigh, QualityAuto:
+	case QualityHigh:
 		return TierHigh
 	default:
 		return TierBalanced

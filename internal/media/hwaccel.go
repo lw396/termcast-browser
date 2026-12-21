@@ -154,6 +154,7 @@ type videoArgsSpec struct {
 	bitrateKbps      int
 	crf              int
 	vbvBufMultiplier float64
+	prefer420        bool
 	container        string
 	maxFrames        int
 }
@@ -249,21 +250,25 @@ func buildCodecSpecificArgs(spec videoArgsSpec, bitrate string) []string {
 			"-g", gop,
 		}
 	default:
-		// Software H.264 uses superfast (deblocking + CABAC), full-chroma 4:4:4, VBV-constrained CRF
-		// with generous burst headroom, and a 4s GOP (PLI handles loss recovery) to keep text crisp
-		// and avoid 16x16 macroblocks during rapid scrolling.
+		// Software H.264 uses superfast (deblocking + CABAC), VBV-constrained CRF, and a 4s GOP
+		// (PLI handles loss recovery). Upper tiers use full-chroma 4:4:4; lower tiers use 4:2:0
+		// with tighter VBV burst caps to keep interactive frames compact on slower WAN links.
 		swGOP := strconv.Itoa(max(spec.fps*4, 30))
 		bufMult := spec.vbvBufMultiplier
-		if bufMult < 1.0 {
+		if bufMult <= 0 {
 			bufMult = 2.0
 		}
-		bufsize := fmt.Sprintf("%dk", max(int(math.Round(float64(spec.bitrateKbps)*bufMult)), defaultBitrateKbps))
+		bufsize := fmt.Sprintf("%dk", max(int(math.Round(float64(spec.bitrateKbps)*bufMult)), 300))
 		crf := strconv.Itoa(cmp.Or(spec.crf, softwareH264CRF(spec.bitrateKbps)))
+		pixFmt := "yuv444p"
+		if spec.prefer420 {
+			pixFmt = "yuv420p"
+		}
 		return []string{
 			"-c:v", swEncoderH264,
 			"-preset", "superfast",
 			"-tune", "zerolatency",
-			"-pix_fmt", "yuv444p",
+			"-pix_fmt", pixFmt,
 			"-crf", crf,
 			"-maxrate", bitrate,
 			"-bufsize", bufsize,

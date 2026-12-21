@@ -125,6 +125,7 @@ func TestFastLoopSustainedSevereCongestionScalesMotionBoundsAndRecoversOnNormalA
 		MinFrameInterval:   67 * time.Millisecond,
 		AllowInteractBoost: false,
 		MotionScale:        1.0,
+		IdleSettleDelay:    fastLoopCongestedSettleDelay,
 	})
 
 	// T=1.0s: still below step1 hold (1.5s) -> no scale change yet.
@@ -141,6 +142,7 @@ func TestFastLoopSustainedSevereCongestionScalesMotionBoundsAndRecoversOnNormalA
 		MinFrameInterval:   67 * time.Millisecond,
 		AllowInteractBoost: false,
 		MotionScale:        0.75,
+		IdleSettleDelay:    fastLoopCongestedSettleDelay,
 	})
 	assertAdaptiveCaptureDiag(t, adaptive, "", 15, 0.75)
 
@@ -151,6 +153,7 @@ func TestFastLoopSustainedSevereCongestionScalesMotionBoundsAndRecoversOnNormalA
 		MinFrameInterval:   67 * time.Millisecond,
 		AllowInteractBoost: false,
 		MotionScale:        0.5,
+		IdleSettleDelay:    fastLoopCongestedSettleDelay,
 	})
 	assertAdaptiveCaptureDiag(t, adaptive, "", 15, 0.5)
 
@@ -168,6 +171,7 @@ func TestFastLoopSustainedSevereCongestionScalesMotionBoundsAndRecoversOnNormalA
 		MinFrameInterval:   33 * time.Millisecond,
 		AllowInteractBoost: true,
 		MotionScale:        0.5,
+		IdleSettleDelay:    fastLoopNormalSettleDelay,
 	})
 
 	now = now.Add(700 * time.Millisecond)
@@ -176,6 +180,7 @@ func TestFastLoopSustainedSevereCongestionScalesMotionBoundsAndRecoversOnNormalA
 		MinFrameInterval:   33 * time.Millisecond,
 		AllowInteractBoost: true,
 		MotionScale:        1.0,
+		IdleSettleDelay:    fastLoopNormalSettleDelay,
 	})
 	assertAdaptiveCaptureDiag(t, adaptive, "", 30, 1.0)
 
@@ -434,10 +439,15 @@ func TestFastLoopImpairedTransportThrottlingZeroEncoderRestarts(t *testing.T) {
 	if gotRestarts := enc.RestartCount(); gotRestarts != 0 {
 		t.Fatalf("encoder restarts after fast-loop recovery = %d, want 0", gotRestarts)
 	}
+	wantSettle := fastLoopNormalSettleDelay
+	if recovered.LinkState == string(media.LinkStateFast) {
+		wantSettle = 0
+	}
 	assertLastPacing(t, spy, chrome.CapturePacing{
 		MinFrameInterval:   33 * time.Millisecond,
 		AllowInteractBoost: true,
 		MotionScale:        1.0,
+		IdleSettleDelay:    wantSettle,
 	})
 
 	stopFrames()

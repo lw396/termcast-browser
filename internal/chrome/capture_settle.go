@@ -102,6 +102,7 @@ type screencastFrameRef struct {
 func (r *captureRunner) handleScreencastSettle(ref screencastFrameRef, frame CapturedFrame) bool {
 	exp := r.client.expectedUserViewport(ref.sessionID)
 	isDownscaled := exp.phys.width > 0 && frame.Width < exp.phys.width-viewportMatchTolerancePx
+	idleDelay := r.client.resolveIdleSettleDelay(r.opts.IdleLosslessDelay)
 	if !isDownscaled {
 		r.clearSettled()
 		if r.opts.IdleLossless {
@@ -110,7 +111,7 @@ func (r *captureRunner) handleScreencastSettle(ref screencastFrameRef, frame Cap
 				gen:         ref.gen,
 				seq:         ref.seq,
 				prevWidth:   frame.Width,
-				delay:       r.opts.IdleLosslessDelay,
+				delay:       idleDelay,
 				losslessPNG: true,
 			})
 			return true
@@ -119,13 +120,15 @@ func (r *captureRunner) handleScreencastSettle(ref screencastFrameRef, frame Cap
 		return true
 	}
 
-	if r.holdIfSettled(ref, frame) {
+	if frame.MotionScaled {
+		r.clearSettled()
+	} else if r.holdIfSettled(ref, frame) {
 		return false
 	}
 
 	delay := r.opts.HiDPISettleDelay
 	if r.opts.IdleLossless {
-		delay = r.opts.IdleLosslessDelay
+		delay = idleDelay
 	}
 	r.sendSettleTarget(settleTarget{
 		sessionID:      ref.sessionID,
@@ -135,7 +138,7 @@ func (r *captureRunner) handleScreencastSettle(ref screencastFrameRef, frame Cap
 		delay:          delay,
 		losslessPNG:    r.opts.IdleLossless,
 		requireUpscale: !r.opts.IdleLossless,
-		trackSettled:   true,
+		trackSettled:   !frame.MotionScaled,
 	})
 	return true
 }

@@ -104,9 +104,16 @@ func softwareEncoderForCodec(codec Codec) string {
 	return spec.softwareEncoder
 }
 
+func (e *FFmpegEncoder) useSoftware420Locked() bool {
+	return e.videoEncoder == swEncoderH264 && e.chromaPref == ChromaPref420
+}
+
 func (e *FFmpegEncoder) ActiveChroma() ChromaSubsampling {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.useSoftware420Locked() {
+		return Chroma420
+	}
 	return ChromaForEncoder(e.videoEncoder)
 }
 
@@ -117,7 +124,7 @@ func (e *FFmpegEncoder) SetQuality(preset QualityPreset) {
 	}
 	e.updatePolicyAndProbe(func() bool {
 		e.cfg.Quality = parsed
-		if e.profileCRF != 0 || e.vbvBufMultiplier != 0 {
+		if e.profileCRF != 0 || e.vbvBufMultiplier != 0 || e.chromaPref != ChromaPrefDefault {
 			e.profileCRF = 0
 			e.vbvBufMultiplier = 0
 			e.policyDirty = true
@@ -136,7 +143,7 @@ func (e *FFmpegEncoder) ApplyEncoderProfile(profile EncoderProfile) {
 		if profile.BitrateKbps > 0 {
 			e.cfg.BitrateKbps = profile.BitrateKbps
 		}
-		if e.profileCRF != profile.CRF || e.vbvBufMultiplier != profile.VBVBufMultiplier {
+		if e.profileCRF != profile.CRF || e.vbvBufMultiplier != profile.VBVBufMultiplier || e.chromaPref != wantPref {
 			e.profileCRF = profile.CRF
 			e.vbvBufMultiplier = profile.VBVBufMultiplier
 			e.policyDirty = true

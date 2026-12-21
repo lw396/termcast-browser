@@ -40,6 +40,7 @@ type QUICSession struct {
 	activeVideoMu       sync.Mutex
 	activeVideo         *quic.SendStream
 	activeVideoKeyFrame bool
+	activeVideoPNG      bool
 
 	nextVideoSeq    atomic.Uint64
 	recvSeqMu       sync.Mutex
@@ -98,6 +99,8 @@ func (s *QUICSession) SendVideo(ctx context.Context, pkt VideoPacket) error {
 	isInterKey := cloned.KeyFrame && isVideoInterFrameCodec(cloned.Codec)
 	if isInterKey {
 		s.cancelActiveVideo(false)
+	} else if isVideoInterFrameCodec(cloned.Codec) {
+		s.cancelActivePNG()
 	}
 
 	return s.sendGate.enqueue(ctx, videoEnqueueTarget{
@@ -187,10 +190,27 @@ func (s *QUICSession) cancelActiveVideo(cancelKeyFrame bool) {
 	}
 }
 
-func (s *QUICSession) setActiveVideo(stream *quic.SendStream, keyFrame bool) {
+func (s *QUICSession) cancelActivePNG() {
+	s.activeVideoMu.Lock()
+	stream := s.activeVideo
+	if stream != nil && s.activeVideoPNG {
+		s.activeVideo = nil
+		s.activeVideoPNG = false
+	} else {
+		stream = nil
+	}
+	s.activeVideoMu.Unlock()
+
+	if stream != nil {
+		stream.CancelWrite(quicErrVideoSuperseded)
+	}
+}
+
+func (s *QUICSession) setActiveVideo(stream *quic.SendStream, keyFrame, isPNG bool) {
 	s.activeVideoMu.Lock()
 	s.activeVideo = stream
 	s.activeVideoKeyFrame = keyFrame
+	s.activeVideoPNG = isPNG
 	s.activeVideoMu.Unlock()
 }
 
@@ -199,6 +219,7 @@ func (s *QUICSession) clearActiveVideo(stream *quic.SendStream) {
 	if s.activeVideo == stream {
 		s.activeVideo = nil
 		s.activeVideoKeyFrame = false
+		s.activeVideoPNG = false
 	}
 	s.activeVideoMu.Unlock()
 }
@@ -267,7 +288,7 @@ func (s *QUICSession) writeVideoUniStream(pkt VideoPacket) bool {
 		return false
 	}
 
-	s.setActiveVideo(stream, pkt.KeyFrame && isVideoInterFrameCodec(pkt.Codec))
+	s.setActiveVideo(stream, pkt.KeyFrame && isVideoInterFrameCodec(pkt.Codec), pkt.Codec == "png")
 	defer s.clearActiveVideo(stream)
 
 	seq := s.nextVideoSeq.Add(1)

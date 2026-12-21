@@ -6,6 +6,8 @@ import (
 	"context"
 	"image"
 	"image/color"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -301,5 +303,86 @@ func verifyLivePresetSwitchingAutoLowBalancedHigh(t *testing.T, s adaptiveE2ESes
 	})
 	if gotPID := s.harness.DaemonPID(); gotPID != s.daemonPID {
 		t.Fatalf("Host Daemon PID changed across adaptive quality session: got %d, want %d", gotPID, s.daemonPID)
+	}
+}
+
+func TestE2EAdaptiveQualityHotspotActionLatencyOverPTY(t *testing.T) {
+	if _, err := os.Stat("/dev/shm"); err != nil {
+		t.Skip("/dev/shm unavailable on this platform")
+	}
+	if _, err := media.DiscoverFFmpeg(); err != nil {
+		t.Skipf("real ffmpeg unavailable: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/step" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(hotspotLatencyPageHTML))
+	}))
+	defer srv.Close()
+
+	h := NewHarness(t, testBinaryPath)
+	h.StartServeReady(t, ctx, "--quic-addr", "off", "--codec", "h264", "--initial-url", srv.URL)
+	shim := NewImpairedSSHShim(t, h.TempDir)
+	shim.Set(t, SSHImpairment{BandwidthKbps: 1500, OneWayDelayMs: 40, BurstBytes: 8192})
+
+	cfgPath := filepath.Join(h.TempDir, "hotspot-config.json")
+	if err := config.Save(cfgPath, config.Defaults()); err != nil {
+		t.Fatalf("config.Save(defaults) error = %v", err)
+	}
+
+	viewer, err := h.StartAttachWithSSHBin(t, AttachSSHOptions{
+		SSHBin:    shim.BinPath,
+		Size:      pty.Winsize{Cols: 120, Rows: 36, X: 1600, Y: 1000},
+		ExtraArgs: []string{"--config", cfgPath, "--codec", "h264"},
+	})
+	if err != nil {
+		t.Fatalf("StartAttachWithSSHBin() error = %v", err)
+	}
+	defer viewer.Close()
+
+	waitForRawMode(t, viewer)
+	vt := NewVirtualKittyTerminal(viewer, VirtualKittyConfig{SupportSHM: true, SupportFile: true})
+	waitForQualitySHMFrameAfter(t, vt, qualitySHMExpect{
+		label: "initial HiDPI hotspot red frame",
+		match: matchSolidCornerColor(color.RGBA{R: 0xd9, G: 0x26, B: 0x26, A: 255}),
+	})
+
+	time.Sleep(1500 * time.Millisecond)
+	for range 6 {
+		writePTYBytes(t, viewer, "\x1b[<65;40;15M")
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	t1 := time.Now()
+	minF1 := len(vt.Frames)
+	writePTYBytes(t, viewer, "n")
+	waitForQualitySHMFrameAfter(t, vt, qualitySHMExpect{
+		label:     "post-scroll green frame on hotspot",
+		minFrames: minF1,
+		match:     matchSolidCornerColor(color.RGBA{R: 0x1f, G: 0xa8, B: 0x4a, A: 255}),
+	})
+	dur1 := time.Since(t1)
+
+	time.Sleep(1200 * time.Millisecond)
+	t2 := time.Now()
+	minF2 := len(vt.Frames)
+	writePTYBytes(t, viewer, "n")
+	waitForQualitySHMFrameAfter(t, vt, qualitySHMExpect{
+		label:     "post-idle blue frame on hotspot",
+		minFrames: minF2,
+		match:     matchSolidCornerColor(color.RGBA{R: 0x26, G: 0x68, B: 0xe6, A: 255}),
+	})
+	dur2 := time.Since(t2)
+
+	t.Logf("hotspot (1.5Mbps, 80ms RTT, 1600x1000) latency: after-scroll=%v, after-idle=%v", dur1, dur2)
+	if dur1 > 2*time.Second || dur2 > 1500*time.Millisecond {
+		t.Fatalf("hotspot action latency regressed: after-scroll=%v (want <=2s), after-idle=%v (want <=1.5s)", dur1, dur2)
 	}
 }

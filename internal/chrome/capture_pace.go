@@ -20,6 +20,7 @@ type CapturePacing struct {
 	MinFrameInterval   time.Duration
 	AllowInteractBoost bool
 	MotionScale        float64
+	IdleSettleDelay    time.Duration
 }
 
 type capturePacingState struct {
@@ -29,6 +30,7 @@ type capturePacingState struct {
 	allowInteractBoost bool
 	motionScale        float64
 	prevMotionScale    float64
+	idleSettleDelay    time.Duration
 
 	paceWatchers  watcherHub[struct{}]
 	scaleWatchers watcherHub[struct{}]
@@ -49,6 +51,7 @@ func (c *Client) SetCapturePacing(policy CapturePacing) {
 	c.capturePacing.active = true
 	c.capturePacing.minFrameInterval = policy.MinFrameInterval
 	c.capturePacing.allowInteractBoost = policy.AllowInteractBoost
+	c.capturePacing.idleSettleDelay = policy.IdleSettleDelay
 
 	scaleChanged := math.Abs(nextScale-prevScale) > motionScaleEpsilon
 	if scaleChanged {
@@ -92,6 +95,19 @@ func (c *Client) currentMotionScales() (float64, float64) {
 func (c *Client) currentMotionScale() float64 {
 	cur, _ := c.currentMotionScales()
 	return cur
+}
+
+func (c *Client) resolveIdleSettleDelay(base time.Duration) time.Duration {
+	if c == nil {
+		return base
+	}
+	c.capturePacing.mu.Lock()
+	delay := c.capturePacing.idleSettleDelay
+	c.capturePacing.mu.Unlock()
+	if delay > 0 {
+		return delay
+	}
+	return base
 }
 
 func (c *Client) resolveFrameInterval(base time.Duration, now time.Time) time.Duration {

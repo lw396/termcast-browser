@@ -497,8 +497,8 @@ func TestFFmpegEncoderApplyEncoderProfileVBVAndLazyHWFallback(t *testing.T) {
 	}
 	defer enc.Close()
 
-	if enc.ActiveEncoder() != "libx264" || enc.ActiveChroma() != media.Chroma444 {
-		t.Fatalf("initial auto encoder = (%q, %q), want (libx264, 4:4:4)", enc.ActiveEncoder(), enc.ActiveChroma())
+	if enc.ActiveEncoder() != "libx264" || enc.ActiveChroma() != media.Chroma420 {
+		t.Fatalf("initial auto encoder = (%q, %q), want (libx264, 4:2:0) before first feedback", enc.ActiveEncoder(), enc.ActiveChroma())
 	}
 
 	var setter media.EncoderProfileSetter = enc

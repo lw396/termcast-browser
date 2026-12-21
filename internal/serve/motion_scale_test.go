@@ -228,3 +228,68 @@ func TestMotionScalingStepsAvoidFFmpegRestartsAndSlowLoopHysteresisBypass(t *tes
 		t.Fatalf("post-resize BWE EstimatedKbps = %d, want <= %d (800x600 bound)", snap.EstimatedKbps, wantMax)
 	}
 }
+
+func TestPNGWireBudgetAndWireDrainPacerOnConstrainedLinks(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	adaptive := newSessionAdaptive(adaptiveSpec{
+		codec:  media.CodecH264,
+		width:  1600,
+		height: 944,
+		now:    func() time.Time { return now },
+	})
+
+	// Before first feedback, large HiDPI PNGs are gated while small PNGs pass.
+	if !pngFitsWireBudget(64*1024, adaptive) {
+		t.Fatal("small 64KB PNG before feedback should fit wire budget")
+	}
+	if pngFitsWireBudget(600*1024, adaptive) {
+		t.Fatal("oversized 600KB PNG before feedback should be gated")
+	}
+
+	// Slow hotspot (~1500 kbps): 750KB PNG (~4000ms) is gated; 40KB PNG (~213ms) fits.
+	ts := adaptive.nextPacketTimestamp()
+	now = now.Add(100 * time.Millisecond)
+	adaptive.observeFeedback(protocol.NetworkFeedback{
+		EchoTimestampNs: int64(ts),
+		BytesReceived:   18750,
+		FramesReceived:  1,
+		WindowMs:        100,
+	})
+	if pngFitsWireBudget(750*1024, adaptive) {
+		t.Fatal("750KB PNG on 1500kbps hotspot must not fit wire budget")
+	}
+	if !pngFitsWireBudget(40*1024, adaptive) {
+		t.Fatal("40KB PNG on 1500kbps hotspot should still fit wire budget")
+	}
+	if canRequestTileAnchor(adaptive) {
+		t.Fatal("canRequestTileAnchor should be false on non-fast link")
+	}
+
+	// Wire drain pacer coalesces stale queued frames while backlog drains on non-fast link.
+	pacer := wireDrainPacer{now: func() time.Time { return now }}
+	pacer.recordSent(60*1024, adaptive) // ~320ms > 150ms target backlog
+	ch := make(chan chrome.CapturedFrame, 4)
+	ch <- chrome.CapturedFrame{Width: 1600, Height: 944, Timestamp: 20 * time.Millisecond}
+	ch <- chrome.CapturedFrame{Width: 1600, Height: 944, Timestamp: 30 * time.Millisecond}
+	got, ok := pacer.waitAndCoalesce(t.Context(), ch, chrome.CapturedFrame{Width: 1600, Height: 944, Timestamp: 10 * time.Millisecond}, adaptive)
+	if !ok || got.Timestamp != 30*time.Millisecond {
+		t.Fatalf("waitAndCoalesce() = (%v, %v), want latest timestamp 30ms", got.Timestamp, ok)
+	}
+
+	// Fast LAN link (~16 Mbps): large 750KB PNG fits budget (~375ms) and tile anchors are allowed.
+	adaptive.onTransportUpgrade()
+	ts2 := adaptive.nextPacketTimestamp()
+	now = now.Add(3 * time.Millisecond)
+	adaptive.observeFeedback(protocol.NetworkFeedback{
+		EchoTimestampNs: int64(ts2),
+		BytesReceived:   200000,
+		FramesReceived:  1,
+		WindowMs:        100,
+	})
+	if !pngFitsWireBudget(750*1024, adaptive) {
+		t.Fatal("750KB PNG on fast LAN link should fit wire budget")
+	}
+	if !canRequestTileAnchor(adaptive) {
+		t.Fatal("canRequestTileAnchor should be true on fast LAN link")
+	}
+}

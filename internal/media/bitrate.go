@@ -62,8 +62,6 @@ func ParseQualityPreset(raw string) (QualityPreset, error) {
 
 func profileForQuality(quality QualityPreset) qualityProfile {
 	switch quality {
-	case QualityAuto:
-		return qualityProfile{refKbps: 4000, minKbps: 800, maxKbps: 12000}
 	case QualityLow:
 		return qualityProfile{refKbps: 1250, minKbps: 300, maxKbps: 2500}
 	case QualityHigh:
