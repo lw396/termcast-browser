@@ -64,6 +64,7 @@ const (
 	SettingsActionNext
 	SettingsActionActivate
 	SettingsActionSelect
+	SettingsActionReset
 )
 
 type SettingsAction struct {
@@ -204,6 +205,10 @@ func (m *SettingsModal) handleItemKeyLocked(evt protocol.KeyEvent) SettingsActio
 			return SettingsAction{Kind: SettingsActionNext, ItemID: item.ID}
 		}
 		return SettingsAction{Kind: SettingsActionActivate, ItemID: item.ID}
+	case "0", "Backspace":
+		if item.Kind == SettingsItemStepper {
+			return SettingsAction{Kind: SettingsActionReset, ItemID: item.ID}
+		}
 	}
 	return SettingsAction{}
 }
@@ -287,21 +292,23 @@ func computeModalCardWidth(availCols int) int {
 	return min(modalMaxWidth, availCols-4)
 }
 
-func formatItemControl(item SettingsItem) string {
+func formatItemControlBase(item SettingsItem) string {
 	val := cmp.Or(item.Value, modalEmptyValue)
-	var base string
 	switch item.Kind {
 	case SettingsItemStepper:
 		if item.Disabled {
-			base = val
-		} else {
-			base = "‹ " + val + " ›"
+			return val
 		}
+		return "‹ " + val + " ›"
 	case SettingsItemToggle:
-		base = "[ " + val + " ]"
+		return "[ " + val + " ]"
 	default:
-		base = val
+		return val
 	}
+}
+
+func formatItemControl(item SettingsItem) string {
+	base := formatItemControlBase(item)
 	if item.Note != "" {
 		return base + " (" + item.Note + ")"
 	}

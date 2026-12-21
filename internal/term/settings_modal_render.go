@@ -50,7 +50,7 @@ type itemHitSpec struct {
 	contentStart int
 	innerW       int
 	ctrlCol      int
-	ctrlW        int
+	baseCtrlW    int
 	idx          int
 	item         SettingsItem
 }
@@ -371,12 +371,13 @@ func (m *SettingsModal) renderControlItemBodyLocked(buf *bytes.Buffer, spec item
 	}
 
 	contentStart := m.bounds.left + 1
+	shownW := displayWidth(shownCtrl)
 	m.registerItemHitsLocked(itemHitSpec{
 		termRow:      spec.termRow,
 		contentStart: contentStart,
 		innerW:       spec.innerW,
 		ctrlCol:      contentStart + 1 + used + gap,
-		ctrlW:        displayWidth(shownCtrl),
+		baseCtrlW:    min(displayWidth(formatItemControlBase(item)), shownW),
 		idx:          spec.idx,
 		item:         item,
 	})
@@ -393,21 +394,31 @@ func (m *SettingsModal) registerItemHitsLocked(s itemHitSpec) {
 	if !s.item.Disabled {
 		switch s.item.Kind {
 		case SettingsItemStepper:
-			if s.ctrlW >= 3 {
+			if s.baseCtrlW >= 3 {
+				nextEnd := s.ctrlCol + s.baseCtrlW - 1
+				nextStart := max(s.ctrlCol+2, nextEnd-1)
 				m.addHitLocked(modalHit{
 					row: s.termRow, startCol: s.ctrlCol, endCol: s.ctrlCol + 1,
 					itemIdx: s.idx, action: SettingsAction{Kind: SettingsActionPrev, ItemID: s.item.ID},
 				})
 				m.addHitLocked(modalHit{
-					row: s.termRow, startCol: s.ctrlCol + s.ctrlW - 2, endCol: s.ctrlCol + s.ctrlW - 1,
+					row: s.termRow, startCol: nextStart, endCol: nextEnd,
 					itemIdx: s.idx, action: SettingsAction{Kind: SettingsActionNext, ItemID: s.item.ID},
 				})
+				if valStart, valEnd := s.ctrlCol+2, nextStart-1; valEnd >= valStart {
+					m.addHitLocked(modalHit{
+						row: s.termRow, startCol: valStart, endCol: valEnd,
+						itemIdx: s.idx, action: SettingsAction{Kind: SettingsActionActivate, ItemID: s.item.ID},
+					})
+				}
 			}
 		case SettingsItemToggle:
-			m.addHitLocked(modalHit{
-				row: s.termRow, startCol: s.ctrlCol, endCol: s.ctrlCol + max(0, s.ctrlW-1),
-				itemIdx: s.idx, action: SettingsAction{Kind: SettingsActionActivate, ItemID: s.item.ID},
-			})
+			if s.baseCtrlW > 0 {
+				m.addHitLocked(modalHit{
+					row: s.termRow, startCol: s.ctrlCol, endCol: s.ctrlCol + s.baseCtrlW - 1,
+					itemIdx: s.idx, action: SettingsAction{Kind: SettingsActionActivate, ItemID: s.item.ID},
+				})
+			}
 		}
 	}
 	m.addHitLocked(modalHit{
@@ -431,7 +442,7 @@ func (m *SettingsModal) renderFooterRowLocked(buf *bytes.Buffer, innerW int) {
 
 	hint := "Esc / Ctrl+, Close"
 	if len(m.items) > 0 {
-		hint = "↑/↓ Select  ←/→ Change  Enter Apply  Esc Close"
+		hint = "↑/↓ Select  ←/→ Change  0 Reset  Esc Close"
 	}
 	textStyle := m.theme.FillStyle(m.theme.Muted, m.theme.FieldBG, false)
 	text := hint

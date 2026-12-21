@@ -269,6 +269,72 @@ func TestSettingsModalInteractiveItemsKeyboardAndMouse(t *testing.T) {
 	}
 }
 
+func TestSettingsModalStepperResetKeyAndValueHitWithNote(t *testing.T) {
+	var out bytes.Buffer
+	m := term.NewSettingsModal(&out)
+	m.SetWinSize(term.WinSize{Cols: 80, Rows: 24})
+	m.SetStatus(term.SettingsStatus{Transport: "LOCAL", Target: "local", Codec: "raw"})
+	m.SetItems([]term.SettingsItem{
+		{ID: "zoom", Label: "Page Zoom", Value: "125%", Note: "0: reset", Kind: term.SettingsItemStepper},
+		{ID: "graphics_mode", Label: "Kitty Graphics", Value: "auto", Note: "shm", Kind: term.SettingsItemStepper},
+	})
+	if err := m.Render(); err != nil {
+		t.Fatalf("Render() error = %v", err)
+	}
+
+	if act := m.HandleKey(protocol.KeyEvent{Action: protocol.KeyDown, Key: "0"}); act != (term.SettingsAction{Kind: term.SettingsActionReset, ItemID: "zoom"}) {
+		t.Fatalf("0 on zoom = %+v, want Reset zoom", act)
+	}
+	if act := m.HandleKey(protocol.KeyEvent{Action: protocol.KeyDown, Key: "Backspace"}); act != (term.SettingsAction{Kind: term.SettingsActionReset, ItemID: "zoom"}) {
+		t.Fatalf("Backspace on zoom = %+v, want Reset zoom", act)
+	}
+	if act := m.HandleKey(protocol.KeyEvent{Action: protocol.KeyDown, Key: "Enter"}); act != (term.SettingsAction{Kind: term.SettingsActionNext, ItemID: "zoom"}) {
+		t.Fatalf("Enter on zoom = %+v, want Next zoom", act)
+	}
+
+	rows := parseCursorRows(out.String())
+	zoomRow, zoomStart := findTextCell(rows, "‹ 125% ›")
+	if zoomRow == 0 {
+		t.Fatalf("could not find zoom stepper in rows: %+v", rows)
+	}
+	if act := m.HandleMouse(term.MouseCellEvent{
+		Col: zoomStart, Row: zoomRow, Action: protocol.MouseDown, Button: protocol.MouseButtonLeft,
+	}); act != (term.SettingsAction{Kind: term.SettingsActionPrev, ItemID: "zoom"}) {
+		t.Fatalf("click ‹ on zoom with note = %+v, want Prev zoom", act)
+	}
+	if act := m.HandleMouse(term.MouseCellEvent{
+		Col: zoomStart + 3, Row: zoomRow, Action: protocol.MouseDown, Button: protocol.MouseButtonLeft,
+	}); act != (term.SettingsAction{Kind: term.SettingsActionActivate, ItemID: "zoom"}) {
+		t.Fatalf("click value 125%% = %+v, want Activate zoom", act)
+	}
+	if act := m.HandleMouse(term.MouseCellEvent{
+		Col: zoomStart + 7, Row: zoomRow, Action: protocol.MouseDown, Button: protocol.MouseButtonLeft,
+	}); act != (term.SettingsAction{Kind: term.SettingsActionNext, ItemID: "zoom"}) {
+		t.Fatalf("click › on zoom with note = %+v, want Next zoom", act)
+	}
+	_, noteCol := findTextCell(rows, "(0: reset)")
+	if act := m.HandleMouse(term.MouseCellEvent{
+		Col: noteCol + 2, Row: zoomRow, Action: protocol.MouseDown, Button: protocol.MouseButtonLeft,
+	}); act != (term.SettingsAction{Kind: term.SettingsActionSelect, ItemID: "zoom"}) {
+		t.Fatalf("click note on zoom = %+v, want Select zoom", act)
+	}
+
+	gfxRow, gfxStart := findTextCell(rows, "‹ auto ›")
+	if gfxRow == 0 {
+		t.Fatalf("could not find graphics stepper in rows: %+v", rows)
+	}
+	if act := m.HandleMouse(term.MouseCellEvent{
+		Col: gfxStart + 7, Row: gfxRow, Action: protocol.MouseDown, Button: protocol.MouseButtonLeft,
+	}); act != (term.SettingsAction{Kind: term.SettingsActionNext, ItemID: "graphics_mode"}) {
+		t.Fatalf("click › on graphics_mode with note = %+v, want Next graphics_mode", act)
+	}
+	if act := m.HandleMouse(term.MouseCellEvent{
+		Col: gfxStart + 3, Row: gfxRow, Action: protocol.MouseDown, Button: protocol.MouseButtonLeft,
+	}); act != (term.SettingsAction{Kind: term.SettingsActionActivate, ItemID: "graphics_mode"}) {
+		t.Fatalf("click value auto = %+v, want Activate graphics_mode", act)
+	}
+}
+
 func TestClearCanvasPaintsRowsBelowTopBarOnly(t *testing.T) {
 	var out bytes.Buffer
 	if err := term.ClearCanvas(&out, term.DefaultTheme(), term.WinSize{Cols: 40, Rows: 8}); err != nil {

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/lw396/termcast-browser/internal/protocol"
 	"github.com/lw396/termcast-browser/internal/term"
@@ -41,6 +42,7 @@ func (v *viewerRuntime) openSettingsModal() {
 	}
 	v.settingsOpen = true
 	status := v.settingsStatusLocked()
+	items := v.settingsItemsLocked()
 	ws := v.effectiveWinSizeLocked()
 	v.stateMu.Unlock()
 
@@ -51,6 +53,7 @@ func (v *viewerRuntime) openSettingsModal() {
 
 	v.settingsModal.SetWinSize(ws)
 	v.settingsModal.SetStatus(status)
+	v.settingsModal.SetItems(items)
 	_ = v.settingsModal.Render()
 }
 
@@ -63,6 +66,7 @@ func (v *viewerRuntime) closeSettingsModal(ctx context.Context) {
 		return
 	}
 	v.settingsOpen = false
+	v.cancelSettingsFeedbackLocked()
 	ws := v.effectiveWinSizeLocked()
 	frame := v.lastFrame
 	isAgent := v.focusedPage.Kind == protocol.WorkspaceAgent
@@ -72,6 +76,7 @@ func (v *viewerRuntime) closeSettingsModal(ctx context.Context) {
 	}
 	v.stateMu.Unlock()
 
+	v.settingsModal.ClearFeedback()
 	v.parser.SetModalMode(false)
 	v.topBar.SetFocus(term.FocusCanvas)
 	_ = v.topBar.Render()
@@ -96,9 +101,11 @@ func (v *viewerRuntime) closeSettingsModalForDisconnect() {
 		return
 	}
 	v.settingsOpen = false
+	v.cancelSettingsFeedbackLocked()
 	ws := v.effectiveWinSizeLocked()
 	v.stateMu.Unlock()
 
+	v.settingsModal.ClearFeedback()
 	v.parser.SetModalMode(false)
 	v.topBar.SetFocus(term.FocusCanvas)
 	_ = v.topBar.Render()
@@ -113,6 +120,7 @@ func (v *viewerRuntime) onQUICUpgraded() {
 	v.transportMode = transportModeQUIC
 	open := v.settingsOpen
 	status := v.settingsStatusLocked()
+	items := v.settingsItemsLocked()
 	ws := v.effectiveWinSizeLocked()
 	v.stateMu.Unlock()
 
@@ -121,6 +129,7 @@ func (v *viewerRuntime) onQUICUpgraded() {
 	}
 	v.settingsModal.SetWinSize(ws)
 	v.settingsModal.SetStatus(status)
+	v.settingsModal.SetItems(items)
 	_ = v.settingsModal.Render()
 }
 
@@ -138,11 +147,13 @@ func (v *viewerRuntime) refreshSettingsModalLocked() {
 		return
 	}
 	status := v.settingsStatusLocked()
+	items := v.settingsItemsLocked()
 	ws := v.effectiveWinSizeLocked()
 	v.stateMu.Unlock()
 
 	v.settingsModal.SetWinSize(ws)
 	v.settingsModal.SetStatus(status)
+	v.settingsModal.SetItems(items)
 	_ = v.settingsModal.Render()
 }
 
@@ -164,13 +175,53 @@ func (v *viewerRuntime) handleSettingsInputEvent(ctx context.Context, ev term.In
 	}
 }
 
-func (v *viewerRuntime) applySettingsAction(ctx context.Context, act term.SettingsAction) {
-	switch act.Kind {
-	case term.SettingsActionClose:
-		v.closeSettingsModal(ctx)
-	case term.SettingsActionSelect:
-		v.refreshSettingsModal()
+func (v *viewerRuntime) setSettingsFeedback(text string, isError bool) {
+	v.settingsModal.SetFeedback(text, isError)
+
+	v.stateMu.Lock()
+	defer v.stateMu.Unlock()
+	v.cancelSettingsFeedbackLocked()
+	if isError || v.feedbackStopped {
+		return
 	}
+	seq := v.feedbackSeq
+	v.feedbackTimer = time.AfterFunc(defaultToastDuration, func() {
+		v.clearSettingsFeedbackIfCurrent(seq)
+	})
+}
+
+func (v *viewerRuntime) clearSettingsFeedbackIfCurrent(seq uint64) {
+	v.renderMu.Lock()
+	defer v.renderMu.Unlock()
+
+	v.stateMu.Lock()
+	if v.feedbackStopped || v.feedbackSeq != seq {
+		v.stateMu.Unlock()
+		return
+	}
+	open := v.settingsOpen
+	v.feedbackTimer = nil
+	v.stateMu.Unlock()
+
+	v.settingsModal.ClearFeedback()
+	if open {
+		v.refreshSettingsModalLocked()
+	}
+}
+
+func (v *viewerRuntime) cancelSettingsFeedbackLocked() {
+	v.feedbackSeq++
+	if v.feedbackTimer != nil {
+		v.feedbackTimer.Stop()
+		v.feedbackTimer = nil
+	}
+}
+
+func (v *viewerRuntime) stopSettingsFeedback() {
+	v.stateMu.Lock()
+	v.feedbackStopped = true
+	v.cancelSettingsFeedbackLocked()
+	v.stateMu.Unlock()
 }
 
 func (v *viewerRuntime) shouldSwallowModalMouseUp(msg protocol.ControlMessage) bool {

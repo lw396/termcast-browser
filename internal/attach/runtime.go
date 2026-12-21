@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/lw396/termcast-browser/internal/config"
 	"github.com/lw396/termcast-browser/internal/media"
 	"github.com/lw396/termcast-browser/internal/protocol"
 	"github.com/lw396/termcast-browser/internal/term"
@@ -155,6 +156,9 @@ type viewerRuntime struct {
 	out                  io.Writer
 	baseTransport        string
 	targetHost           string
+	configPath           string
+	probedGraphicsMode   term.GraphicsMode
+	onDPRChanged         func(float64, protocol.Viewport)
 	quicUpgrade          func(context.Context)
 	sessCancel           context.CancelFunc
 	reconnect            reconnectFunc
@@ -170,7 +174,11 @@ type viewerRuntime struct {
 	stateMu              sync.Mutex
 	winSize              term.WinSize
 	dprOverride          float64
+	prefs                config.ViewerConfig
 	settingsOpen         bool
+	feedbackTimer        *time.Timer
+	feedbackSeq          uint64
+	feedbackStopped      bool
 	transportMode        string
 	negotiatedCodec      string
 	canvasW              int
@@ -187,6 +195,7 @@ type viewerRuntime struct {
 }
 
 func (v *viewerRuntime) run(ctx context.Context) error {
+	defer v.stopSettingsFeedback()
 	defer v.toast.stop()
 	defer v.closeSessionCancel()
 	defer v.closeDecoder()
@@ -305,7 +314,7 @@ func (v *viewerRuntime) applyWorkspaceState(state protocol.WorkspaceState) {
 	v.renderMu.Lock()
 	v.stateMu.Lock()
 	samePage := v.focusedPage.PageID == nextFocused.PageID && nextFocused.PageID != ""
-	if v.focusedPage.PageID != nextFocused.PageID {
+	if v.focusedPage.PageID != "" && v.focusedPage.PageID != nextFocused.PageID {
 		v.lastFrame = nil
 	}
 	zoomToast := v.updateZoomToastLocked(nextFocused, samePage)
