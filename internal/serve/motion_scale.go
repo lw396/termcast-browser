@@ -24,7 +24,7 @@ const (
 	wirePacerTargetBacklog     = 150 * time.Millisecond
 	wirePacerMaxWait           = 320 * time.Millisecond
 	wirePacerMaxTrackedBacklog = 1200 * time.Millisecond
-	wirePacerMaxActiveKbps     = 3500
+	wirePacerNoFeedbackKbps    = 1800
 )
 
 type rgbaFrame struct {
@@ -304,30 +304,19 @@ func (p *wireDrainPacer) reset() {
 	p.drainUntil = time.Time{}
 }
 
-func shouldPaceWire(adaptive *sessionAdaptive) (media.BWESnapshot, bool) {
-	if adaptive == nil {
-		return media.BWESnapshot{}, false
-	}
-	snap := adaptive.snapshot()
-	if snap.LinkState == media.LinkStateFast || !snap.HasFeedback {
-		return snap, false
-	}
-	if snap.LinkState == media.LinkStateCongested || snap.EstimatedKbps < wirePacerMaxActiveKbps {
-		return snap, true
-	}
-	return snap, false
-}
-
 func (p *wireDrainPacer) recordSent(packetBytes int, adaptive *sessionAdaptive) {
-	if packetBytes <= 0 {
+	if adaptive == nil || packetBytes <= 0 {
 		return
 	}
-	snap, active := shouldPaceWire(adaptive)
-	if !active {
+	snap := adaptive.snapshot()
+	if snap.LinkState == media.LinkStateFast {
 		p.drainUntil = time.Time{}
 		return
 	}
 	estKbps := max(snap.EstimatedKbps, idlePNGMinEstimateKbps)
+	if !snap.HasFeedback {
+		estKbps = min(estKbps, wirePacerNoFeedbackKbps)
+	}
 	now := p.nowTime()
 	txDur := time.Duration(float64(packetBytes*8) / float64(estKbps) * float64(time.Millisecond))
 	start := now
@@ -342,10 +331,7 @@ func (p *wireDrainPacer) recordSent(packetBytes int, adaptive *sessionAdaptive) 
 }
 
 func (p *wireDrainPacer) waitAndCoalesce(ctx context.Context, frames <-chan chrome.CapturedFrame, captured chrome.CapturedFrame, adaptive *sessionAdaptive) (chrome.CapturedFrame, bool) {
-	if frames == nil {
-		return captured, true
-	}
-	if _, active := shouldPaceWire(adaptive); !active {
+	if adaptive == nil || frames == nil || adaptive.snapshot().LinkState == media.LinkStateFast {
 		return captured, true
 	}
 	backlog := p.drainUntil.Sub(p.nowTime())
