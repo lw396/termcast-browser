@@ -1282,3 +1282,64 @@ func TestDaemonNegotiateIdleLosslessCompatibility(t *testing.T) {
 		})
 	}
 }
+
+func TestDaemonNegotiateTileDiffCompatibility(t *testing.T) {
+	daemon, err := NewDaemon(DaemonConfig{
+		SocketPath: filepath.Join(t.TempDir(), "neg-tile.sock"),
+		Codec:      media.CodecH264,
+		OnSession:  func(context.Context, *ViewingSession) error { return nil },
+	})
+	if err != nil {
+		t.Fatalf("NewDaemon() error = %v", err)
+	}
+
+	cases := []struct {
+		name         string
+		client       protocol.ClientHello
+		wantCodec    string
+		wantIdle     bool
+		wantTileDiff bool
+	}{
+		{
+			name:         "older peer without TileDiff stays off",
+			client:       protocol.ClientHello{Version: protocol.Version, Codecs: []string{"h264"}, IdleLossless: true},
+			wantCodec:    "h264",
+			wantIdle:     true,
+			wantTileDiff: false,
+		},
+		{
+			name:         "TileDiff without IdleLossless stays off",
+			client:       protocol.ClientHello{Version: protocol.Version, Codecs: []string{"h264"}, TileDiff: true},
+			wantCodec:    "h264",
+			wantIdle:     false,
+			wantTileDiff: false,
+		},
+		{
+			name:         "remote h264 with IdleLossless and TileDiff enables both",
+			client:       protocol.ClientHello{Version: protocol.Version, Codecs: []string{"h264", "vp8"}, IdleLossless: true, TileDiff: true},
+			wantCodec:    "h264",
+			wantIdle:     true,
+			wantTileDiff: true,
+		},
+		{
+			name:         "local raw session never enables TileDiff",
+			client:       protocol.ClientHello{Version: protocol.Version, Codecs: []string{"raw", "h264"}, IdleLossless: true, TileDiff: true},
+			wantCodec:    "raw",
+			wantIdle:     false,
+			wantTileDiff: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := daemon.negotiateHello(tc.client, &activeSession{})
+			if got.Error != "" {
+				t.Fatalf("negotiateHello() error = %q", got.Error)
+			}
+			if got.Codec != tc.wantCodec || got.IdleLossless != tc.wantIdle || got.TileDiff != tc.wantTileDiff {
+				t.Fatalf("negotiateHello() = {Codec:%q IdleLossless:%v TileDiff:%v}, want {Codec:%q IdleLossless:%v TileDiff:%v}",
+					got.Codec, got.IdleLossless, got.TileDiff, tc.wantCodec, tc.wantIdle, tc.wantTileDiff)
+			}
+		})
+	}
+}

@@ -25,6 +25,7 @@ type ClientHello struct {
 	SSHConnection string   `json:"ssh_connection,omitempty"`
 	Quality       string   `json:"quality,omitempty"`
 	IdleLossless  bool     `json:"idle_lossless,omitzero"`
+	TileDiff      bool     `json:"tile_diff,omitzero"`
 }
 
 type ServerHello struct {
@@ -33,6 +34,7 @@ type ServerHello struct {
 	Error        string         `json:"error,omitempty"`
 	QUIC         *QUICBootstrap `json:"quic,omitzero"`
 	IdleLossless bool           `json:"idle_lossless,omitzero"`
+	TileDiff     bool           `json:"tile_diff,omitzero"`
 }
 
 func (h ClientHello) Marshal() ([]byte, error) {

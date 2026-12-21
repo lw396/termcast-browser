@@ -7,6 +7,9 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"net"
 	"net/http"
@@ -1290,5 +1293,208 @@ func replySHMProbeOK(buf *bytes.Buffer, in io.Writer) {
 		if params["a"] == "q" && params["t"] == "s" {
 			_, _ = io.WriteString(in, "\x1b_Gi="+params["i"]+";OK\x1b\\")
 		}
+	}
+}
+
+func TestAttachTileDiffHandshakeDecodeAndPLIRecovery(t *testing.T) {
+	if _, err := media.DiscoverFFmpeg(); err != nil {
+		t.Skipf("ffmpeg unavailable: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	bg := color.RGBA{R: 20, G: 40, B: 200, A: 255}
+	spot := color.RGBA{R: 230, G: 25, B: 75, A: 255}
+	pngImg := image.NewRGBA(image.Rect(0, 0, 128, 128))
+	for y := range 128 {
+		for x := range 128 {
+			pngImg.SetRGBA(x, y, bg)
+		}
+	}
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, pngImg); err != nil {
+		t.Fatalf("png.Encode() error = %v", err)
+	}
+	pngBytes := pngBuf.Bytes()
+
+	tileEnc := media.NewTileDiffEncoder(media.TileDiffConfig{TileSize: 64, MotionThreshold: 0.5})
+	if err := tileEnc.SetAnchorPNG(pngBytes); err != nil {
+		t.Fatalf("SetAnchorPNG() error = %v", err)
+	}
+	updatedData := bytes.Clone(pngImg.Pix)
+	for y := 8; y < 40; y++ {
+		for x := 8; x < 40; x++ {
+			off := (y*128 + x) * 4
+			updatedData[off], updatedData[off+1], updatedData[off+2], updatedData[off+3] = spot.R, spot.G, spot.B, spot.A
+		}
+	}
+	tileRes, err := tileEnc.Encode(&media.Frame{
+		Width: 128, Height: 128, Stride: 128 * 4, Format: media.PixelFormatRGBA, Data: updatedData, Timestamp: 20 * time.Millisecond,
+	})
+	if err != nil || tileRes.Outcome != media.TileDiffEncoded {
+		t.Fatalf("tileEnc.Encode() = (%+v, %v)", tileRes, err)
+	}
+
+	gotClientHello := make(chan protocol.ClientHello, 1)
+	gotPLI := make(chan protocol.KeyFrameRequest, 4)
+	sockPath := filepath.Join(t.TempDir(), "tilediff.sock")
+	daemon, err := serve.NewDaemon(serve.DaemonConfig{
+		SocketPath: sockPath,
+		Codec:      media.CodecH264,
+		OnSession: func(sessCtx context.Context, vs *serve.ViewingSession) error {
+			gotClientHello <- vs.ClientHello
+			if !vs.ServerHello.TileDiff {
+				return errors.New("expected ServerHello.TileDiff=true")
+			}
+			// Send PNG anchor -> valid tile diff -> corrupt tile packet (should trigger PLI, not crash viewer).
+			if err := vs.Session.SendVideo(sessCtx, transport.VideoPacket{
+				Codec: string(media.CodecPNG), Data: pngBytes, Timestamp: 10 * time.Millisecond, KeyFrame: true,
+			}); err != nil {
+				return err
+			}
+			if err := vs.Session.SendVideo(sessCtx, transport.VideoPacket{
+				Codec: string(media.CodecTile), Data: tileRes.Packet.Data, Timestamp: 20 * time.Millisecond, KeyFrame: false,
+			}); err != nil {
+				return err
+			}
+			if err := vs.Session.SendVideo(sessCtx, transport.VideoPacket{
+				Codec: string(media.CodecTile), Data: []byte("corrupt-tile"), Timestamp: 30 * time.Millisecond, KeyFrame: false,
+			}); err != nil {
+				return err
+			}
+			for {
+				msg, err := vs.Session.RecvControl(sessCtx)
+				if err != nil {
+					return err
+				}
+				if msg.Type == protocol.MessageTypeRequestKeyFrame && msg.RequestKeyFrame != nil {
+					gotPLI <- *msg.RequestKeyFrame
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewDaemon() error = %v", err)
+	}
+	dCtx, dCancel := context.WithCancel(ctx)
+	dDone := make(chan error, 1)
+	go func() { dDone <- daemon.Run(dCtx) }()
+	t.Cleanup(func() { dCancel(); <-dDone })
+	<-daemon.Ready()
+
+	out := &syncBuffer{}
+	runCtx, runCancel := context.WithCancel(ctx)
+	client := attach.NewClient(attach.Config{
+		SocketPath:   sockPath,
+		Codec:        media.CodecH264,
+		GraphicsMode: term.GraphicsModeInline,
+		Stdout:       out,
+		DialLocal: func(dialCtx context.Context) (io.ReadWriteCloser, error) {
+			return serve.DialSocket(dialCtx, sockPath)
+		},
+	})
+	t.Cleanup(func() { _ = client.Close() })
+
+	runDone := make(chan error, 1)
+	go func() { runDone <- client.Run(runCtx) }()
+
+	select {
+	case ch := <-gotClientHello:
+		if !ch.IdleLossless || !ch.TileDiff {
+			t.Fatalf("ClientHello = {IdleLossless:%v TileDiff:%v}, want both true", ch.IdleLossless, ch.TileDiff)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for ClientHello")
+	}
+
+	// Wait until the composited tile frame renders with exact spot red at (20,20) and exact bg blue at (100,100).
+	deadline := time.Now().Add(5 * time.Second)
+	matched := false
+	for time.Now().Before(deadline) {
+		for _, f := range decodeAllKittyFrames(out.String()) {
+			if f.width != 128 || f.height != 128 || len(f.rgba) != 128*128*4 {
+				continue
+			}
+			spotOff := (20*128 + 20) * 4
+			bgOff := (100*128 + 100) * 4
+			gotSpot := color.RGBA{R: f.rgba[spotOff], G: f.rgba[spotOff+1], B: f.rgba[spotOff+2], A: f.rgba[spotOff+3]}
+			gotBG := color.RGBA{R: f.rgba[bgOff], G: f.rgba[bgOff+1], B: f.rgba[bgOff+2], A: f.rgba[bgOff+3]}
+			if gotSpot == spot && gotBG == bg {
+				matched = true
+				break
+			}
+		}
+		if matched {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !matched {
+		t.Fatal("timed out waiting for exact composited tile-diff RGBA frame")
+	}
+
+	// Corrupt tile packet should trigger PLI instead of fatally terminating the viewer.
+	select {
+	case <-gotPLI:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for PLI after corrupt CodecTile packet")
+	}
+
+	runCancel()
+	if err := <-runDone; err != nil {
+		t.Fatalf("client.Run() error = %v", err)
+	}
+}
+
+func TestAttachTileDiffBackwardCompatWithLegacyPeer(t *testing.T) {
+	if _, err := media.DiscoverFFmpeg(); err != nil {
+		t.Skipf("ffmpeg unavailable: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	// Simulate an older v1 peer that ignores TileDiff and replies with TileDiff=false.
+	c1, c2 := net.Pipe()
+	t.Cleanup(func() { _ = c1.Close(); _ = c2.Close() })
+
+	serverDone := make(chan error, 1)
+	go func() {
+		res, err := transport.ServerHandshake(ctx, c2, func(ch protocol.ClientHello) protocol.ServerHello {
+			return protocol.ServerHello{Version: protocol.Version, Codec: "h264", IdleLossless: false, TileDiff: false}
+		})
+		if err != nil {
+			serverDone <- err
+			return
+		}
+		if !res.Client.TileDiff {
+			serverDone <- errors.New("expected client to advertise TileDiff=true")
+			return
+		}
+		sess := transport.NewStreamSession(c2)
+		defer sess.Close()
+		<-ctx.Done()
+		serverDone <- nil
+	}()
+
+	client := attach.NewClient(attach.Config{
+		Codec: media.CodecH264,
+		DialLocal: func(context.Context) (io.ReadWriteCloser, error) {
+			return c1, nil
+		},
+	})
+	t.Cleanup(func() { _ = client.Close() })
+
+	hello, err := client.Connect(ctx)
+	if err != nil {
+		t.Fatalf("client.Connect() against legacy peer error = %v", err)
+	}
+	if hello.Codec != "h264" || hello.TileDiff {
+		t.Fatalf("ServerHello = %+v, want Codec=h264 TileDiff=false", hello)
+	}
+	cancel()
+	if err := <-serverDone; err != nil {
+		t.Fatalf("legacy peer error = %v", err)
 	}
 }

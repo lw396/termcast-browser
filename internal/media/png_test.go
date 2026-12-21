@@ -2,6 +2,7 @@ package media_test
 
 import (
 	"bytes"
+	"errors"
 	"image"
 	"image/color"
 	"image/png"
@@ -159,5 +160,76 @@ func TestMixedDecoderRoutesByPacketCodec(t *testing.T) {
 	}
 	if _, err := mixed.Decode(&media.EncodedPacket{Codec: media.CodecPNG, Data: pngBytes}); err == nil {
 		t.Fatal("MixedDecoder.Decode(closed) error = nil, want error")
+	}
+}
+
+func TestMixedDecoderTileDiffAnchorCompositeAndVideoInvalidation(t *testing.T) {
+	primary := &stubPrimaryDecoder{}
+	mixed := media.NewMixedDecoderWithTileDiff(primary)
+	t.Cleanup(func() { _ = mixed.Close() })
+
+	bg := color.RGBA{R: 15, G: 30, B: 45, A: 255}
+	spot := color.RGBA{R: 245, G: 130, B: 49, A: 255}
+	pngBytes := encodeTestPNG(t, makeTwoTonePNGImage(image.Pt(128, 128), bg, bg))
+
+	tileEnc := media.NewTileDiffEncoder(media.TileDiffConfig{TileSize: 64, MotionThreshold: 0.5})
+	if err := tileEnc.SetAnchorPNG(pngBytes); err != nil {
+		t.Fatalf("tileEnc.SetAnchorPNG() error = %v", err)
+	}
+	updated := makeSolidRGBAFrame(128, 128, bg, 25*time.Millisecond)
+	fillFrameRect(updated, image.Rect(10, 10, 30, 30), spot)
+	res, err := tileEnc.Encode(updated)
+	if err != nil || res.Outcome != media.TileDiffEncoded {
+		t.Fatalf("tileEnc.Encode() = (%+v, %v)", res, err)
+	}
+
+	// Tile packet before any PNG anchor returns ErrAwaitingKeyFrame.
+	if _, err := mixed.Decode(res.Packet); !errors.Is(err, media.ErrAwaitingKeyFrame) {
+		t.Fatalf("Decode(tile before PNG) error = %v, want ErrAwaitingKeyFrame", err)
+	}
+
+	// PNG packet establishes lossless anchor.
+	if _, err := mixed.Decode(&media.EncodedPacket{
+		Codec:     media.CodecPNG,
+		Data:      pngBytes,
+		Timestamp: 10 * time.Millisecond,
+		KeyFrame:  true,
+	}); err != nil {
+		t.Fatalf("Decode(png) error = %v", err)
+	}
+
+	// Tile packet composites cleanly onto PNG anchor without invoking primary decoder.
+	gotTile, err := mixed.Decode(res.Packet)
+	if err != nil {
+		t.Fatalf("Decode(tile after PNG) error = %v", err)
+	}
+	if primary.calls != 0 {
+		t.Fatalf("tile packet invoked primary decoder (%d calls)", primary.calls)
+	}
+	if !bytes.Equal(gotTile.Data, updated.Data) {
+		t.Fatal("composited tile frame did not match exact expected RGBA")
+	}
+
+	// Primary video frame invalidates tile anchor so stale tile packet returns ErrAwaitingKeyFrame.
+	if _, err := mixed.Decode(&media.EncodedPacket{
+		Codec:     media.CodecH264,
+		Data:      []byte{0x01, 0x02},
+		Timestamp: 35 * time.Millisecond,
+		KeyFrame:  true,
+	}); err != nil {
+		t.Fatalf("Decode(h264) error = %v", err)
+	}
+	if primary.calls != 1 {
+		t.Fatalf("primary calls = %d, want 1", primary.calls)
+	}
+	if _, err := mixed.Decode(res.Packet); !errors.Is(err, media.ErrAwaitingKeyFrame) {
+		t.Fatalf("Decode(stale tile after video) error = %v, want ErrAwaitingKeyFrame", err)
+	}
+
+	// Plain MixedDecoder without tile diff rejects CodecTile cleanly.
+	plain := media.NewMixedDecoder(&stubPrimaryDecoder{})
+	t.Cleanup(func() { _ = plain.Close() })
+	if _, err := plain.Decode(res.Packet); err == nil {
+		t.Fatal("plain MixedDecoder.Decode(tile) error = nil, want error")
 	}
 }

@@ -352,3 +352,58 @@ func TestGOPVideoGatePNGEvictionBreaksInterFrameGOP(t *testing.T) {
 		t.Fatal("dependent p2 leaked through after PNG evicted k1")
 	}
 }
+
+func TestQUICSessionPNGAnchorEnablesSubsequentTilesAndGapBlocksTiles(t *testing.T) {
+	s := &QUICSession{
+		videoIn:    make(chan VideoPacket, 8),
+		videoDrops: make(chan struct{}, 1),
+		done:       make(chan struct{}),
+	}
+
+	// Gap before PNG (seq 2 missing): PNG still anchors subsequent tile seq=4, while H.264 P-frame stays blocked.
+	s.deliverInboundVideo(1, VideoPacket{Codec: "h264", Data: []byte("k1"), KeyFrame: true})
+	<-s.videoIn
+	s.deliverInboundVideo(3, VideoPacket{Codec: "png", Data: []byte("png3"), KeyFrame: true})
+	if got := <-s.videoIn; string(got.Data) != "png3" {
+		t.Fatalf("expected png3, got %q", string(got.Data))
+	}
+	<-s.videoDrops
+
+	s.deliverInboundVideo(4, VideoPacket{Codec: "tile", Data: []byte("tile4"), KeyFrame: false})
+	if len(s.videoIn) != 1 {
+		t.Fatal("tile4 following png3 anchor should have been delivered")
+	}
+	if got := <-s.videoIn; string(got.Data) != "tile4" {
+		t.Fatalf("expected tile4, got %q", string(got.Data))
+	}
+
+	// Gap in tile stream (seq 5 missing): tile seq=6 must be dropped and trigger videoDrops.
+	s.deliverInboundVideo(6, VideoPacket{Codec: "tile", Data: []byte("tile6"), KeyFrame: false})
+	if len(s.videoIn) != 0 {
+		t.Fatal("tile6 with missing tile5 should have been dropped")
+	}
+	select {
+	case <-s.videoDrops:
+	default:
+		t.Fatal("expected videoDrops notification for missing tile5")
+	}
+
+	// Next tile seq=7 remains blocked until a new PNG anchor arrives.
+	s.deliverInboundVideo(7, VideoPacket{Codec: "tile", Data: []byte("tile7"), KeyFrame: false})
+	if len(s.videoIn) != 0 {
+		t.Fatal("tile7 should remain blocked until fresh PNG anchor")
+	}
+
+	// Fresh PNG seq=8 re-anchors tile stream so tile seq=9 delivers cleanly.
+	s.deliverInboundVideo(8, VideoPacket{Codec: "png", Data: []byte("png8"), KeyFrame: true})
+	if got := <-s.videoIn; string(got.Data) != "png8" {
+		t.Fatalf("expected png8, got %q", string(got.Data))
+	}
+	s.deliverInboundVideo(9, VideoPacket{Codec: "tile", Data: []byte("tile9"), KeyFrame: false})
+	if len(s.videoIn) != 1 {
+		t.Fatal("tile9 after fresh png8 anchor should have been delivered")
+	}
+	if got := <-s.videoIn; string(got.Data) != "tile9" {
+		t.Fatalf("expected tile9, got %q", string(got.Data))
+	}
+}

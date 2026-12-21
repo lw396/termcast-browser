@@ -91,7 +91,7 @@ func (s *QUICSession) SendVideo(ctx context.Context, pkt VideoPacket) error {
 		return err
 	}
 
-	isInterKey := cloned.KeyFrame && isInterFrameCodec(cloned.Codec)
+	isInterKey := cloned.KeyFrame && isVideoInterFrameCodec(cloned.Codec)
 	if isInterKey {
 		s.cancelActiveVideo(false)
 	}
@@ -263,7 +263,7 @@ func (s *QUICSession) writeVideoUniStream(pkt VideoPacket) bool {
 		return false
 	}
 
-	s.setActiveVideo(stream, pkt.KeyFrame && isInterFrameCodec(pkt.Codec))
+	s.setActiveVideo(stream, pkt.KeyFrame && isVideoInterFrameCodec(pkt.Codec))
 	defer s.clearActiveVideo(stream)
 
 	seq := s.nextVideoSeq.Add(1)

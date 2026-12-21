@@ -392,7 +392,7 @@ func (v *viewerRuntime) renderVideoStream(ctx context.Context) error {
 		}
 		if err != nil {
 			codec := media.Codec(pkt.Codec)
-			if (codec.IsInterFrame() || codec == media.CodecPNG) && ctx.Err() == nil {
+			if (codec.IsInterFrame() || codec == media.CodecPNG || codec == media.CodecTile) && ctx.Err() == nil {
 				v.maybeSendPLI(ctx, "decode_error")
 				continue
 			}
