@@ -189,7 +189,7 @@ func (v *viewerRuntime) settingsItemsLocked() []term.SettingsItem {
 	return []term.SettingsItem{
 		zoomSettingsItem(v.focusedPage),
 		dprSettingsItem(v.settings.prefs, dpr),
-		qualitySettingsItem(v.settings.prefs, codec),
+		qualitySettingsItem(v.settings.prefs, codec, v.settings.daemonStatus.Chroma),
 		graphicsModeSettingsItem(v.settings.prefs, v.renderer.Mode()),
 		codecSettingsItem(v.settings.prefs, v.isLocalSession()),
 		quicSettingsItem(v.settings.prefs, v.isLocalSession()),
@@ -237,11 +237,13 @@ func dprSettingsItem(prefs config.ViewerConfig, effectiveDPR float64) term.Setti
 	}
 }
 
-func qualitySettingsItem(prefs config.ViewerConfig, activeCodec string) term.SettingsItem {
+func qualitySettingsItem(prefs config.ViewerConfig, activeCodec, activeChroma string) term.SettingsItem {
 	val := cmp.Or(prefs.Quality, config.QualityBalanced)
 	note := ""
 	if activeCodec == string(media.CodecRaw) {
 		note = "raw: uncompressed"
+	} else if activeChroma != "" {
+		note = activeChroma
 	}
 	return term.SettingsItem{
 		ID:    settingsItemQuality,

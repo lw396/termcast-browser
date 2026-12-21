@@ -33,6 +33,7 @@ type sessionStatusTracker struct {
 	enc              media.Encoder
 	bitrateCtrl      *media.BitrateController
 	bitrateSetter    media.BitrateSetter
+	qualitySetter    media.QualitySetter
 	onQualityChanged func(media.QualityPreset)
 	cdpProxyAddr     string
 	profileDir       string
@@ -55,6 +56,7 @@ func newSessionStatusTracker(spec sessionStatusSpec) *sessionStatusTracker {
 		quality = media.QualityBalanced
 	}
 	setter, _ := spec.enc.(media.BitrateSetter)
+	qSetter, _ := spec.enc.(media.QualitySetter)
 	nowFn := spec.now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -65,6 +67,7 @@ func newSessionStatusTracker(spec sessionStatusSpec) *sessionStatusTracker {
 		enc:              spec.enc,
 		bitrateCtrl:      spec.bitrateCtrl,
 		bitrateSetter:    setter,
+		qualitySetter:    qSetter,
 		onQualityChanged: spec.onQualityChanged,
 		cdpProxyAddr:     spec.cdpProxyAddr,
 		profileDir:       spec.profileDir,
@@ -84,6 +87,10 @@ func (t *sessionStatusTracker) snapshot() protocol.SessionStatus {
 	if provider, ok := t.enc.(media.ActiveEncoderProvider); ok {
 		encoder = cmp.Or(provider.ActiveEncoder(), encoder)
 	}
+	chroma := string(media.ChromaForEncoder(encoder))
+	if provider, ok := t.enc.(media.ActiveChromaProvider); ok {
+		chroma = string(provider.ActiveChroma())
+	}
 	var bitrateKbps int
 	if t.bitrateCtrl != nil {
 		bitrateKbps = t.bitrateCtrl.TargetKbps()
@@ -92,6 +99,7 @@ func (t *sessionStatusTracker) snapshot() protocol.SessionStatus {
 	return protocol.SessionStatus{
 		Codec:        string(t.codec),
 		Encoder:      encoder,
+		Chroma:       chroma,
 		BitrateKbps:  bitrateKbps,
 		Quality:      string(quality),
 		CDPProxyAddr: t.cdpProxyAddr,
@@ -148,25 +156,29 @@ func (t *sessionStatusTracker) shouldEmitLocked(status protocol.SessionStatus, n
 	return now.Sub(t.lastSentAt) >= t.metricsInterval
 }
 
-func (t *sessionStatusTracker) applyStreamSettings(ctx context.Context, settings protocol.StreamSettings) error {
+func (t *sessionStatusTracker) applyStreamSettings(ctx context.Context, settings protocol.StreamSettings) (bool, error) {
 	preset, err := media.ParseQualityPreset(settings.Quality)
 	if err != nil {
-		return nil
+		return false, nil
 	}
 
 	t.mu.Lock()
+	changed := t.quality != preset
 	t.quality = preset
 	t.mu.Unlock()
 	if t.onQualityChanged != nil {
 		t.onQualityChanged(preset)
 	}
+	if t.qualitySetter != nil {
+		t.qualitySetter.SetQuality(preset)
+	}
 
 	if t.bitrateCtrl != nil {
-		if target, changed := t.bitrateCtrl.SetQuality(preset); changed && t.bitrateSetter != nil {
+		if target, brChanged := t.bitrateCtrl.SetQuality(preset); brChanged && t.bitrateSetter != nil {
 			t.bitrateSetter.SetBitrate(target)
 		}
 	}
-	return t.emitIfChanged(ctx)
+	return changed, t.emitIfChanged(ctx)
 }
 
 func (t *sessionStatusTracker) sendLocked(ctx context.Context, status protocol.SessionStatus) error {

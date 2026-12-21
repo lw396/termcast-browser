@@ -320,6 +320,7 @@ func (v *viewerRuntime) settingsStatusLocked() term.SettingsStatus {
 		Target:         v.settings.targetHost,
 		Codec:          codec,
 		Encoder:        v.settings.daemonStatus.Encoder,
+		Chroma:         v.settings.daemonStatus.Chroma,
 		BitrateKbps:    v.settings.daemonStatus.BitrateKbps,
 		CanvasWidth:    v.canvasW,
 		CanvasHeight:   v.canvasH,
