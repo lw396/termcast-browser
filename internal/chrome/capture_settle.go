@@ -101,7 +101,7 @@ type screencastFrameRef struct {
 
 func (r *captureRunner) handleScreencastSettle(ref screencastFrameRef, frame CapturedFrame) bool {
 	exp := r.client.expectedUserViewport(ref.sessionID)
-	isDownscaled := exp.phys.width > exp.css.width && frame.Width < exp.phys.width-viewportMatchTolerancePx
+	isDownscaled := exp.phys.width > 0 && frame.Width < exp.phys.width-viewportMatchTolerancePx
 	if !isDownscaled {
 		r.clearSettled()
 		if r.opts.IdleLossless {
