@@ -25,6 +25,10 @@ import (
 var testBinaryPath string
 
 func TestMain(m *testing.M) {
+	if os.Getenv(sshImpairProxyEnv) == "1" {
+		os.Exit(runImpairedSSHProxy(os.Args[1:]))
+	}
+
 	dir, err := os.MkdirTemp("", "tb-e2e-bin-*")
 	if err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "e2e: create bin dir: %v\n", err)

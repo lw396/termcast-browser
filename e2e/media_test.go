@@ -7,11 +7,13 @@ import (
 	"errors"
 	"net"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/creack/pty"
+	"github.com/lw396/termcast-browser/internal/config"
 	"github.com/lw396/termcast-browser/internal/media"
 	"github.com/lw396/termcast-browser/internal/protocol"
 	"github.com/lw396/termcast-browser/internal/transport"
@@ -37,7 +39,19 @@ func TestE2EMediaHWAccelAutoFallbackAndOffOverPTY(t *testing.T) {
 			args: []string{"--hwaccel", "auto", "--quic-addr", "off", "--codec", "h264", "--initial-url", page.URL},
 		})
 
-		viewer, err := h.StartAttach(ctx, pty.Winsize{Cols: 80, Rows: 24, X: 640, Y: 480}, "--codec", "h264")
+		cfgPath := filepath.Join(h.TempDir, "hwaccel-fallback-config.json")
+		prefs := config.Defaults()
+		prefs.Quality = config.QualityBalanced
+		if err := config.Save(cfgPath, prefs); err != nil {
+			t.Fatalf("config.Save(balanced) error = %v", err)
+		}
+
+		viewer, err := h.StartAttach(
+			ctx,
+			pty.Winsize{Cols: 80, Rows: 24, X: 640, Y: 480},
+			"--config", cfgPath,
+			"--codec", "h264",
+		)
 		if err != nil {
 			t.Fatalf("StartAttach() error = %v", err)
 		}
