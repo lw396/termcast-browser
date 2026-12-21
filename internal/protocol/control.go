@@ -138,13 +138,14 @@ type KeyFrameRequest struct {
 }
 
 type SessionStatus struct {
-	Codec        string `json:"codec,omitempty"`
-	Encoder      string `json:"encoder,omitempty"`
-	Chroma       string `json:"chroma,omitempty"`
-	BitrateKbps  int    `json:"bitrate_kbps,omitzero"`
-	Quality      string `json:"quality,omitempty"`
-	CDPProxyAddr string `json:"cdp_proxy_addr,omitempty"`
-	ProfileDir   string `json:"profile_dir,omitempty"`
+	Codec        string           `json:"codec,omitempty"`
+	Encoder      string           `json:"encoder,omitempty"`
+	Chroma       string           `json:"chroma,omitempty"`
+	BitrateKbps  int              `json:"bitrate_kbps,omitzero"`
+	Quality      string           `json:"quality,omitempty"`
+	CDPProxyAddr string           `json:"cdp_proxy_addr,omitempty"`
+	ProfileDir   string           `json:"profile_dir,omitempty"`
+	Pipeline     *PipelineMetrics `json:"pipeline,omitzero"`
 }
 
 type StreamSettings struct {

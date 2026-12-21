@@ -547,3 +547,135 @@ func locateModalText(raw, needle string) (int, int) {
 	}
 	return check()
 }
+
+func TestAttachSettingsModalDisplaysLivePipelineDiagnosticsFromDaemonAndViewer(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	sockPath := filepath.Join(t.TempDir(), "diag.sock")
+	statusUpdates := make(chan protocol.SessionStatus, 4)
+
+	daemon, err := serve.NewDaemon(serve.DaemonConfig{
+		SocketPath: sockPath,
+		QUICAddr:   serve.QUICAddrOff,
+		OnSession: func(sessCtx context.Context, vs *serve.ViewingSession) error {
+			_ = vs.Session.SendControl(sessCtx, protocol.ControlMessage{
+				Type: protocol.MessageTypeWorkspaceState,
+				WorkspaceState: &protocol.WorkspaceState{
+					FocusedPageID: "u1",
+					Pages: []protocol.PageSummary{
+						{PageID: "u1", Space: protocol.UserSpace, Kind: protocol.WorkspaceUser, Title: "Diag", URL: "https://diag.test"},
+					},
+				},
+			})
+			_ = vs.Session.SendControl(sessCtx, protocol.ControlMessage{
+				Type: protocol.MessageTypeSessionStatus,
+				SessionStatus: &protocol.SessionStatus{
+					Codec:   "raw",
+					Encoder: "raw",
+					Quality: "balanced",
+					Pipeline: &protocol.PipelineMetrics{
+						FramesSent:    8,
+						CaptureWaitMs: 3.4,
+						EncodeMs:      1.7,
+						SendMs:        0.5,
+						QueueDepth:    1,
+						QueueCapacity: 16,
+						DroppedFrames: 0,
+						ActiveMode:    "raw",
+						CodecFrames:   map[string]uint64{"raw": 8},
+					},
+				},
+			})
+			_ = sendRawColorFrame(sessCtx, vs.Session, makeSolidBlueRGBA(64, 48))
+
+			for {
+				select {
+				case <-sessCtx.Done():
+					return nil
+				case st := <-statusUpdates:
+					cp := st
+					_ = vs.Session.SendControl(sessCtx, protocol.ControlMessage{
+						Type:          protocol.MessageTypeSessionStatus,
+						SessionStatus: &cp,
+					})
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewDaemon() error = %v", err)
+	}
+	runDaemonCtx, cancelDaemon := context.WithCancel(ctx)
+	daemonDone := make(chan error, 1)
+	go func() { daemonDone <- daemon.Run(runDaemonCtx) }()
+	t.Cleanup(func() { cancelDaemon(); <-daemonDone })
+	<-daemon.Ready()
+
+	inR, inW := io.Pipe()
+	t.Cleanup(func() { _ = inW.Close(); _ = inR.Close() })
+	out := &syncBuffer{}
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	client := attach.NewClient(attach.Config{
+		SocketPath: sockPath,
+		Stdin:      inR,
+		Stdout:     out,
+		WinSize:    newFakeWinSizeSource(term.WinSize{Cols: 80, Rows: 24, WidthPx: 800, HeightPx: 480}),
+	})
+	t.Cleanup(func() { _ = client.Close() })
+
+	runDone := make(chan error, 1)
+	go func() { runDone <- client.Run(runCtx) }()
+
+	waitForMatchingKittyBlueFrame(t, out)
+	waitForOutputContains(t, out, "Diag")
+
+	// Open Settings Modal via Ctrl+, and verify combined Host + Viewer pipeline diagnostics.
+	openOff := out.Len()
+	_, _ = io.WriteString(inW, "\x1b[44;5u")
+	waitForOutputAfter(t, outputExpect{
+		out:    out,
+		offset: openOff,
+		wants: []string{
+			"Pipeline",
+			"cap 3.4ms · enc 1.7ms · send 0.5ms",
+			"dec ",
+			"ren ",
+			"fps",
+			"1/16 · drop 0",
+			"raw:8",
+		},
+	})
+
+	// Push updated Host Daemon pipeline metrics while modal is open and confirm live refresh.
+	updateOff := out.Len()
+	statusUpdates <- protocol.SessionStatus{
+		Codec:   "raw",
+		Encoder: "raw",
+		Quality: "balanced",
+		Pipeline: &protocol.PipelineMetrics{
+			FramesSent:    12,
+			CaptureWaitMs: 4.1,
+			EncodeMs:      1.9,
+			SendMs:        0.6,
+			QueueDepth:    2,
+			QueueCapacity: 16,
+			DroppedFrames: 2,
+			ActiveMode:    "raw",
+			CodecFrames:   map[string]uint64{"raw": 12},
+		},
+	}
+	waitForOutputAfter(t, outputExpect{
+		out:    out,
+		offset: updateOff,
+		wants: []string{
+			"cap 4.1ms · enc 1.9ms · send 0.6ms",
+			"2/16 · drop 2",
+			"raw:12",
+		},
+	})
+
+	runCancel()
+	waitForRunExit(t, runDone, "context cancel")
+}

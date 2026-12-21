@@ -290,6 +290,7 @@ func (c *Client) buildViewerRuntime(uiCtx context.Context, setup runtimeSetup) *
 		resizeCh:        resizeCh,
 		out:             setup.out,
 		settings:        c.newSettingsState(setup, theme, codec),
+		metrics:         newViewerPipelineMetrics(nil),
 		winSize:         setup.initialWS,
 		dprOverride:     c.cfg.DPR,
 		canvasW:         physW,

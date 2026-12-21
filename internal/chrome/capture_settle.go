@@ -243,11 +243,17 @@ func (r *captureRunner) runSettleScreenshot(ctx context.Context, cancel context.
 }
 
 func (c *Client) captureScreenshotPNGForSession(ctx context.Context, sessionID string) (CapturedFrame, error) {
+	startedAt := time.Now()
 	data, err := c.captureScreenshotBase64(ctx, sessionID)
 	if err != nil {
 		return CapturedFrame{}, err
 	}
-	return decodeBase64PNGHeader(data, time.Duration(time.Now().UnixNano()))
+	frame, err := decodeBase64PNGHeader(data, time.Duration(time.Now().UnixNano()))
+	if err != nil {
+		return CapturedFrame{}, err
+	}
+	frame.CapturedAt = startedAt
+	return frame, nil
 }
 
 func decodeBase64PNGHeader(encoded string, ts time.Duration) (CapturedFrame, error) {

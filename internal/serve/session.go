@@ -28,6 +28,7 @@ type sessionStream struct {
 	client           *chrome.Client
 	enc              media.Encoder
 	bitrateCtrl      *media.BitrateController
+	metrics          *pipelineMetrics
 	status           *sessionStatusTracker
 	captureFormat    chrome.ScreencastFormat
 	idleLossless     bool
@@ -131,6 +132,7 @@ func (d *Daemon) prepareSessionStream(ctx context.Context, vs *ViewingSession, c
 	}
 
 	bitrateCtrl := newSessionBitrateController(enc, bitrateInit{width: width, height: height, quality: activeQuality})
+	metrics := newPipelineMetrics()
 	status := newSessionStatusTracker(sessionStatusSpec{
 		sess:             vs.Session,
 		codec:            codec,
@@ -140,6 +142,7 @@ func (d *Daemon) prepareSessionStream(ctx context.Context, vs *ViewingSession, c
 		onQualityChanged: state.setQuality,
 		cdpProxyAddr:     d.CDPProxyAddr(),
 		profileDir:       d.cfg.UserDataDir,
+		metrics:          metrics,
 	})
 	if err := status.emitInitial(ctx); err != nil {
 		_ = enc.Close()
@@ -150,6 +153,7 @@ func (d *Daemon) prepareSessionStream(ctx context.Context, vs *ViewingSession, c
 		client:           client,
 		enc:              enc,
 		bitrateCtrl:      bitrateCtrl,
+		metrics:          metrics,
 		status:           status,
 		captureFormat:    captureFormatForCodec(codec),
 		idleLossless:     vs.ServerHello.IdleLossless,
@@ -257,6 +261,8 @@ func (d *Daemon) streamSession(ctx context.Context, stream sessionStream) error 
 			keyFrameRequests: stream.keyFrameRequests,
 			pliRequests:      pliCh,
 			bitrateCtrl:      stream.bitrateCtrl,
+			metrics:          stream.metrics,
+			statusInterval:   defaultMetricsEmitInterval,
 			onStatusCheck:    statusCheckFunc(stream.status),
 		})
 	})

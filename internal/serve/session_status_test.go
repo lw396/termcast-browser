@@ -589,6 +589,190 @@ func (s *statusTestSession) RecvControl(ctx context.Context) (protocol.ControlMe
 
 func (s *statusTestSession) Close() error { return nil }
 
+func TestSessionStatusThrottlesPeriodicPipelineMetricsAndEmitsCoreChangesImmediately(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	var clockMu sync.Mutex
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	readClock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advanceClock := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	enc := &statusTestEncoder{activeEnc: "libx264", bitrateKbps: 2500}
+	sess := &statusTestSession{queueCap: 16, ctrlCh: make(chan protocol.ControlMessage, 32)}
+	ctrl := media.NewBitrateController(media.BitrateConfig{Quality: media.QualityBalanced, Now: readClock}, 640, 360)
+	metrics := newPipelineMetrics()
+
+	tracker := newSessionStatusTracker(sessionStatusSpec{
+		sess:            sess,
+		codec:           media.CodecH264,
+		enc:             enc,
+		bitrateCtrl:     ctrl,
+		quality:         media.QualityBalanced,
+		metrics:         metrics,
+		metricsInterval: 500 * time.Millisecond,
+		now:             readClock,
+	})
+
+	if err := tracker.emitInitial(ctx); err != nil {
+		t.Fatalf("emitInitial() error = %v", err)
+	}
+	if first := recvStatusMessage(t, sess.ctrlCh); first.Pipeline != nil {
+		t.Fatalf("initial Pipeline = %+v, want nil before first frame", first.Pipeline)
+	}
+
+	metrics.record(frameMetricSample{
+		codec:         "h264",
+		captureWait:   4 * time.Millisecond,
+		hasCapture:    true,
+		encodeDur:     2 * time.Millisecond,
+		hasEncode:     true,
+		sendDur:       1 * time.Millisecond,
+		queueDepth:    1,
+		queueCapacity: 16,
+	})
+	advanceClock(100 * time.Millisecond)
+	if err := tracker.emitIfChanged(ctx); err != nil {
+		t.Fatalf("emitIfChanged(early) error = %v", err)
+	}
+	select {
+	case unexpected := <-sess.ctrlCh:
+		t.Fatalf("metrics-only status emitted before interval: %+v", unexpected)
+	default:
+	}
+
+	advanceClock(400 * time.Millisecond)
+	if err := tracker.emitIfChanged(ctx); err != nil {
+		t.Fatalf("emitIfChanged(due) error = %v", err)
+	}
+	due := recvStatusMessage(t, sess.ctrlCh)
+	if due.Pipeline == nil || due.Pipeline.FramesSent != 1 || due.Pipeline.CaptureWaitMs != 4 ||
+		due.Pipeline.EncodeMs != 2 || due.Pipeline.SendMs != 1 || due.Pipeline.CodecFrames["h264"] != 1 {
+		t.Fatalf("due Pipeline = %+v", due.Pipeline)
+	}
+
+	// Idle period with no new frames emits nothing even past the interval.
+	advanceClock(time.Second)
+	if err := tracker.emitIfChanged(ctx); err != nil {
+		t.Fatalf("emitIfChanged(idle) error = %v", err)
+	}
+	select {
+	case unexpected := <-sess.ctrlCh:
+		t.Fatalf("unexpected idle status emission: %+v", unexpected)
+	default:
+	}
+
+	// New PNG frame after >= interval emits immediately with updated breakdown.
+	metrics.record(frameMetricSample{
+		codec:         "png",
+		captureWait:   6 * time.Millisecond,
+		hasCapture:    true,
+		sendDur:       1 * time.Millisecond,
+		queueCapacity: 16,
+	})
+	if err := tracker.emitIfChanged(ctx); err != nil {
+		t.Fatalf("emitIfChanged(png) error = %v", err)
+	}
+	pngMsg := recvStatusMessage(t, sess.ctrlCh)
+	if pngMsg.Pipeline == nil || pngMsg.Pipeline.FramesSent != 2 || pngMsg.Pipeline.ActiveMode != "png" ||
+		pngMsg.Pipeline.CodecFrames["h264"] != 1 || pngMsg.Pipeline.CodecFrames["png"] != 1 {
+		t.Fatalf("png Pipeline = %+v", pngMsg.Pipeline)
+	}
+
+	// Core change (stream_settings) emits immediately without waiting for metricsInterval.
+	advanceClock(50 * time.Millisecond)
+	if _, err := tracker.applyStreamSettings(ctx, protocol.StreamSettings{Quality: "high"}); err != nil {
+		t.Fatalf("applyStreamSettings(high) error = %v", err)
+	}
+	coreMsg := recvStatusMessage(t, sess.ctrlCh)
+	if coreMsg.Quality != "high" || coreMsg.Pipeline == nil || coreMsg.Pipeline.FramesSent != 2 {
+		t.Fatalf("core change status = %+v, want quality=high with pipeline", coreMsg)
+	}
+}
+
+func TestVideoPumpRecordsPipelineMetricsAndEmitsOnStatusTicker(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	enc := &statusTestEncoder{activeEnc: "libx264", bitrateKbps: 2500}
+	sess := &statusTestSession{queueCap: 16, queued: 1, dropped: 2, ctrlCh: make(chan protocol.ControlMessage, 16)}
+	metrics := newPipelineMetrics()
+	tracker := newSessionStatusTracker(sessionStatusSpec{
+		sess:            sess,
+		codec:           media.CodecH264,
+		enc:             enc,
+		quality:         media.QualityBalanced,
+		metrics:         metrics,
+		metricsInterval: 30 * time.Millisecond,
+	})
+	if err := tracker.emitInitial(ctx); err != nil {
+		t.Fatalf("emitInitial() error = %v", err)
+	}
+	_ = recvStatusMessage(t, sess.ctrlCh)
+
+	frames := make(chan chrome.CapturedFrame, 4)
+	done := make(chan error, 1)
+	go func() {
+		done <- pumpCapturedFrames(ctx, framePump{
+			sess:           sess,
+			frames:         frames,
+			enc:            enc,
+			metrics:        metrics,
+			statusInterval: 20 * time.Millisecond,
+			onStatusCheck:  tracker.emitIfChanged,
+		})
+	}()
+
+	frames <- chrome.CapturedFrame{
+		Width:      16,
+		Height:     16,
+		Data:       make([]byte, 16*16*4),
+		CapturedAt: time.Now().Add(-3 * time.Millisecond),
+	}
+	frames <- chrome.CapturedFrame{
+		Width:      16,
+		Height:     16,
+		PNG:        []byte{0x89, 'P', 'N', 'G'},
+		CapturedAt: time.Now().Add(-2 * time.Millisecond),
+	}
+
+	var got protocol.SessionStatus
+	deadline := time.After(2 * time.Second)
+	for got.Pipeline == nil || got.Pipeline.FramesSent < 2 {
+		select {
+		case msg := <-sess.ctrlCh:
+			if msg.SessionStatus != nil {
+				got = *msg.SessionStatus
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for pipeline status with 2 frames; last = %+v", got)
+		}
+	}
+	p := got.Pipeline
+	if p.CaptureWaitMs <= 0 || p.EncodeMs <= 0 || p.SendMs <= 0 {
+		t.Fatalf("expected positive stage timings, got %+v", p)
+	}
+	if p.QueueDepth != 1 || p.QueueCapacity != 16 || p.DroppedFrames != 2 {
+		t.Fatalf("queue stats = %+v, want depth=1 cap=16 drop=2", p)
+	}
+	if p.CodecFrames["h264"] != 1 || p.CodecFrames["png"] != 1 || p.ActiveMode != "png" {
+		t.Fatalf("codec breakdown = mode=%q map=%v", p.ActiveMode, p.CodecFrames)
+	}
+
+	close(frames)
+	if err := <-done; err != nil {
+		t.Fatalf("pumpCapturedFrames() error = %v", err)
+	}
+}
+
 func TestDaemonLiveQualitySwitchTogglesFullChromaAndHWWithoutReconnect(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping real Chrome + ffmpeg live quality policy test in short mode")

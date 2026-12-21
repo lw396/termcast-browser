@@ -21,7 +21,18 @@ type framePump struct {
 	keyFrameRequests <-chan struct{}
 	pliRequests      <-chan struct{}
 	bitrateCtrl      *media.BitrateController
+	metrics          *pipelineMetrics
+	statusInterval   time.Duration
 	onStatusCheck    func(context.Context) error
+}
+
+type sentFrameInfo struct {
+	codec       string
+	captureWait time.Duration
+	hasCapture  bool
+	encodeDur   time.Duration
+	hasEncode   bool
+	sendDur     time.Duration
 }
 
 type sessionEncoderSpec struct {
@@ -102,6 +113,13 @@ func pumpCapturedFrames(ctx context.Context, p framePump) error {
 	st := newVideoPumpState(p)
 	defer st.recoverTimer.Stop()
 
+	var statusTick <-chan time.Time
+	if p.statusInterval > 0 && p.onStatusCheck != nil {
+		ticker := time.NewTicker(p.statusInterval)
+		defer ticker.Stop()
+		statusTick = ticker.C
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -125,6 +143,10 @@ func pumpCapturedFrames(ctx context.Context, p framePump) error {
 			if err := st.reencodeKeyFrame(ctx); err != nil {
 				return err
 			}
+		case <-statusTick:
+			if err := p.onStatusCheck(ctx); err != nil {
+				return err
+			}
 		case captured, ok := <-p.frames:
 			if !ok {
 				return nil
@@ -140,12 +162,18 @@ func (s *videoPumpState) handleCapturedFrame(ctx context.Context, captured chrom
 	frameCopy := captured
 	s.lastFrame = &frameCopy
 
+	var captureWait time.Duration
+	hasCapture := !captured.CapturedAt.IsZero()
+	if hasCapture {
+		captureWait = time.Since(captured.CapturedAt)
+	}
+
 	var (
-		sendDur time.Duration
-		err     error
+		info sentFrameInfo
+		err  error
 	)
 	if len(captured.PNG) > 0 {
-		sendDur, err = sendDirectPNGFrame(ctx, s.pump.sess, captured)
+		info, err = sendDirectPNGFrame(ctx, s.pump.sess, captured)
 	} else {
 		if s.bitrateSetter != nil && (captured.Width != s.lastEncodedW || captured.Height != s.lastEncodedH) {
 			if target, changed := s.pump.bitrateCtrl.Observe(media.SendObservation{
@@ -155,7 +183,7 @@ func (s *videoPumpState) handleCapturedFrame(ctx context.Context, captured chrom
 				s.bitrateSetter.SetBitrate(target)
 			}
 		}
-		sendDur, err = encodeAndSendFrame(ctx, s.pump.sess, s.pump.enc, captured)
+		info, err = encodeAndSendFrame(ctx, s.pump.sess, s.pump.enc, captured)
 		if err == nil {
 			s.lastEncodedW = captured.Width
 			s.lastEncodedH = captured.Height
@@ -165,7 +193,10 @@ func (s *videoPumpState) handleCapturedFrame(ctx context.Context, captured chrom
 		return err
 	}
 
-	droppedDelta := s.observeSendStats(captured, sendDur)
+	stats, droppedDelta := s.observeSendStats(captured, info.sendDur)
+	info.captureWait = captureWait
+	info.hasCapture = hasCapture
+	s.recordMetrics(info, stats)
 	if droppedDelta > 0 && s.keyRequester != nil && !s.recoverPending {
 		s.recoverPending = true
 		s.recoverTimer.Reset(dropRecoverDelay)
@@ -186,50 +217,78 @@ func (s *videoPumpState) reencodeKeyFrame(ctx context.Context) error {
 	if s.lastFrame == nil {
 		return nil
 	}
+	var (
+		info sentFrameInfo
+		err  error
+	)
 	if len(s.lastFrame.PNG) > 0 {
-		if _, err := sendDirectPNGFrame(ctx, s.pump.sess, *s.lastFrame); err != nil {
-			return err
-		}
-	} else if _, err := encodeAndSendFrame(ctx, s.pump.sess, s.pump.enc, *s.lastFrame); err != nil {
+		info, err = sendDirectPNGFrame(ctx, s.pump.sess, *s.lastFrame)
+	} else {
+		info, err = encodeAndSendFrame(ctx, s.pump.sess, s.pump.enc, *s.lastFrame)
+	}
+	if err != nil {
 		return err
 	}
+	var stats transport.VideoSendStats
 	if s.statsProvider != nil {
-		s.prevDropped = s.statsProvider.VideoSendStats().DroppedFrames
+		stats = s.statsProvider.VideoSendStats()
+		s.prevDropped = stats.DroppedFrames
 	}
+	s.recordMetrics(info, stats)
 	if s.pump.onStatusCheck != nil {
 		return s.pump.onStatusCheck(ctx)
 	}
 	return nil
 }
 
-func (s *videoPumpState) observeSendStats(frame chrome.CapturedFrame, sendDur time.Duration) uint64 {
+func (s *videoPumpState) recordMetrics(info sentFrameInfo, stats transport.VideoSendStats) {
+	if s.pump.metrics == nil {
+		return
+	}
+	s.pump.metrics.record(frameMetricSample{
+		codec:         info.codec,
+		captureWait:   info.captureWait,
+		hasCapture:    info.hasCapture,
+		encodeDur:     info.encodeDur,
+		hasEncode:     info.hasEncode,
+		sendDur:       info.sendDur,
+		queueDepth:    stats.QueuedFrames,
+		queueCapacity: stats.QueueCapacity,
+		droppedFrames: stats.DroppedFrames,
+	})
+}
+
+func (s *videoPumpState) observeSendStats(frame chrome.CapturedFrame, sendDur time.Duration) (transport.VideoSendStats, uint64) {
 	obs := media.SendObservation{
 		Width:        frame.Width,
 		Height:       frame.Height,
 		SendDuration: sendDur,
 	}
-	var droppedDelta uint64
+	var (
+		stats        transport.VideoSendStats
+		droppedDelta uint64
+	)
 	if s.statsProvider != nil {
-		st := s.statsProvider.VideoSendStats()
-		obs.QueuedFrames = st.QueuedFrames
-		obs.QueueCapacity = st.QueueCapacity
-		if st.DroppedFrames >= s.prevDropped {
-			droppedDelta = st.DroppedFrames - s.prevDropped
+		stats = s.statsProvider.VideoSendStats()
+		obs.QueuedFrames = stats.QueuedFrames
+		obs.QueueCapacity = stats.QueueCapacity
+		if stats.DroppedFrames >= s.prevDropped {
+			droppedDelta = stats.DroppedFrames - s.prevDropped
 		} else {
-			droppedDelta = st.DroppedFrames
+			droppedDelta = stats.DroppedFrames
 		}
 		obs.DroppedFrames = droppedDelta
-		s.prevDropped = st.DroppedFrames
+		s.prevDropped = stats.DroppedFrames
 	}
 	if s.bitrateSetter != nil {
 		if target, changed := s.pump.bitrateCtrl.Observe(obs); changed {
 			s.bitrateSetter.SetBitrate(target)
 		}
 	}
-	return droppedDelta
+	return stats, droppedDelta
 }
 
-func sendDirectPNGFrame(ctx context.Context, sess transport.Session, captured chrome.CapturedFrame) (time.Duration, error) {
+func sendDirectPNGFrame(ctx context.Context, sess transport.Session, captured chrome.CapturedFrame) (sentFrameInfo, error) {
 	sendStart := time.Now()
 	err := sess.SendVideo(ctx, transport.VideoPacket{
 		Codec:     string(media.CodecPNG),
@@ -237,10 +296,14 @@ func sendDirectPNGFrame(ctx context.Context, sess transport.Session, captured ch
 		Timestamp: captured.Timestamp,
 		KeyFrame:  true,
 	})
-	return time.Since(sendStart), err
+	return sentFrameInfo{
+		codec:   string(media.CodecPNG),
+		sendDur: time.Since(sendStart),
+	}, err
 }
 
-func encodeAndSendFrame(ctx context.Context, sess transport.Session, enc media.Encoder, captured chrome.CapturedFrame) (time.Duration, error) {
+func encodeAndSendFrame(ctx context.Context, sess transport.Session, enc media.Encoder, captured chrome.CapturedFrame) (sentFrameInfo, error) {
+	encodeStart := time.Now()
 	pkt, err := enc.Encode(&media.Frame{
 		Width:     captured.Width,
 		Height:    captured.Height,
@@ -249,8 +312,9 @@ func encodeAndSendFrame(ctx context.Context, sess transport.Session, enc media.E
 		Data:      captured.Data,
 		Timestamp: captured.Timestamp,
 	})
+	encodeDur := time.Since(encodeStart)
 	if err != nil {
-		return 0, err
+		return sentFrameInfo{}, err
 	}
 	sendStart := time.Now()
 	err = sess.SendVideo(ctx, transport.VideoPacket{
@@ -259,5 +323,10 @@ func encodeAndSendFrame(ctx context.Context, sess transport.Session, enc media.E
 		Timestamp: pkt.Timestamp,
 		KeyFrame:  pkt.KeyFrame,
 	})
-	return time.Since(sendStart), err
+	return sentFrameInfo{
+		codec:     string(pkt.Codec),
+		encodeDur: encodeDur,
+		hasEncode: true,
+		sendDur:   time.Since(sendStart),
+	}, err
 }
