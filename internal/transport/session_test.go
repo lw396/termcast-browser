@@ -140,3 +140,58 @@ func TestStreamSessionKeyframeDrainDoesNotInflateDroppedFrames(t *testing.T) {
 		t.Fatal("DroppedFrames after queue overflow = 0, want > 0")
 	}
 }
+
+func TestSessionPNGAnchorUnblocksTileDeltasAfterDropWhilePreservingVideoGate(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	c1, c2 := net.Pipe()
+	sender := transport.NewStreamSession(c1)
+	receiver := transport.NewStreamSession(c2)
+	t.Cleanup(func() {
+		_ = sender.Close()
+		_ = receiver.Close()
+	})
+
+	// Overflow send queue with H.264 frames so both video and tile gates are broken after drops.
+	if err := sender.SendVideo(ctx, transport.VideoPacket{Codec: "h264", Data: []byte("k0"), KeyFrame: true}); err != nil {
+		t.Fatalf("SendVideo(k0) error = %v", err)
+	}
+	for i := range 24 {
+		if err := sender.SendVideo(ctx, transport.VideoPacket{Codec: "tile", Data: []byte{byte(i)}, KeyFrame: false}); err != nil {
+			t.Fatalf("SendVideo(tile %d) error = %v", i, err)
+		}
+	}
+
+	// Send PNG anchor followed by a tile delta and a stale H.264 P-frame.
+	if err := sender.SendVideo(ctx, transport.VideoPacket{Codec: "png", Data: []byte("png-anchor"), KeyFrame: true}); err != nil {
+		t.Fatalf("SendVideo(png-anchor) error = %v", err)
+	}
+	if err := sender.SendVideo(ctx, transport.VideoPacket{Codec: "tile", Data: []byte("tile-after-png"), KeyFrame: false}); err != nil {
+		t.Fatalf("SendVideo(tile-after-png) error = %v", err)
+	}
+	if err := sender.SendVideo(ctx, transport.VideoPacket{Codec: "h264", Data: []byte("stale-p"), KeyFrame: false}); err != nil {
+		t.Fatalf("SendVideo(stale-p) error = %v", err)
+	}
+
+	sawPNG := false
+	sawTile := false
+	for !sawTile {
+		pkt, err := receiver.RecvVideo(ctx)
+		if err != nil {
+			t.Fatalf("RecvVideo() error = %v", err)
+		}
+		if pkt.Codec == "h264" && string(pkt.Data) == "stale-p" {
+			t.Fatal("stale H.264 P-frame leaked through after PNG anchor")
+		}
+		if pkt.Codec == "png" && string(pkt.Data) == "png-anchor" {
+			sawPNG = true
+		}
+		if pkt.Codec == "tile" && string(pkt.Data) == "tile-after-png" {
+			if !sawPNG {
+				t.Fatal("tile packet arrived before its PNG anchor")
+			}
+			sawTile = true
+		}
+	}
+}

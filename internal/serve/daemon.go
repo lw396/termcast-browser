@@ -304,10 +304,12 @@ func (d *Daemon) negotiateHello(ch protocol.ClientHello, target *activeSession) 
 	}
 
 	negotiated := media.NegotiateCodec(ch.Codecs, d.cfg.Codec)
+	idleLossless := ch.IdleLossless && negotiated.IsInterFrame()
 	hello := protocol.ServerHello{
 		Version:      protocol.Version,
 		Codec:        string(negotiated),
-		IdleLossless: ch.IdleLossless && negotiated.IsInterFrame(),
+		IdleLossless: idleLossless,
+		TileDiff:     ch.TileDiff && idleLossless,
 	}
 	if ch.QUIC {
 		hello.QUIC = d.issueQUICBootstrap(target, ch.SSHConnection)

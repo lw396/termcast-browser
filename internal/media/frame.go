@@ -28,6 +28,7 @@ type Codec string
 const (
 	CodecRaw     Codec = "raw"
 	CodecPNG     Codec = "png"
+	CodecTile    Codec = "tile"
 	CodecH264    Codec = "h264"
 	CodecVP8     Codec = "vp8"
 	DefaultCodec Codec = CodecH264

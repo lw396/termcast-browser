@@ -71,6 +71,7 @@ func imageToPackedRGBA(src image.Image) *image.RGBA {
 type MixedDecoder struct {
 	primary Decoder
 	pngDec  *PNGDecoder
+	tileDec *TileDiffDecoder
 	closed  atomic.Bool
 }
 
@@ -81,6 +82,14 @@ func NewMixedDecoder(primary Decoder) *MixedDecoder {
 	}
 }
 
+func NewMixedDecoderWithTileDiff(primary Decoder) *MixedDecoder {
+	return &MixedDecoder{
+		primary: primary,
+		pngDec:  NewPNGDecoder(),
+		tileDec: NewTileDiffDecoder(),
+	}
+}
+
 func (d *MixedDecoder) Decode(pkt *EncodedPacket) (*Frame, error) {
 	if d.closed.Load() {
 		return nil, errDecoderClosed
@@ -88,13 +97,32 @@ func (d *MixedDecoder) Decode(pkt *EncodedPacket) (*Frame, error) {
 	if pkt == nil || len(pkt.Data) == 0 {
 		return nil, errors.New("media: empty encoded packet")
 	}
-	if pkt.Codec == CodecPNG {
-		return d.pngDec.Decode(pkt)
+	switch pkt.Codec {
+	case CodecPNG:
+		frame, err := d.pngDec.Decode(pkt)
+		if err != nil {
+			return nil, err
+		}
+		if d.tileDec != nil {
+			if err := d.tileDec.SetAnchor(frame); err != nil {
+				d.tileDec.Invalidate()
+			}
+		}
+		return frame, nil
+	case CodecTile:
+		if d.tileDec == nil {
+			return nil, errors.New("media: tile diff decoder not enabled")
+		}
+		return d.tileDec.Decode(pkt)
+	default:
+		if d.primary == nil {
+			return nil, fmt.Errorf("media: no primary decoder for codec %q", pkt.Codec)
+		}
+		if d.tileDec != nil {
+			d.tileDec.Invalidate()
+		}
+		return d.primary.Decode(pkt)
 	}
-	if d.primary == nil {
-		return nil, fmt.Errorf("media: no primary decoder for codec %q", pkt.Codec)
-	}
-	return d.primary.Decode(pkt)
 }
 
 func (d *MixedDecoder) Close() error {
@@ -104,6 +132,11 @@ func (d *MixedDecoder) Close() error {
 	var errs []error
 	if err := d.pngDec.Close(); err != nil {
 		errs = append(errs, err)
+	}
+	if d.tileDec != nil {
+		if err := d.tileDec.Close(); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	if d.primary != nil {
 		if err := d.primary.Close(); err != nil {

@@ -32,6 +32,7 @@ type sessionStream struct {
 	status           *sessionStatusTracker
 	captureFormat    chrome.ScreencastFormat
 	idleLossless     bool
+	tileDiff         bool
 	keyFrameRequests <-chan struct{}
 }
 
@@ -157,6 +158,7 @@ func (d *Daemon) prepareSessionStream(ctx context.Context, vs *ViewingSession, c
 		status:           status,
 		captureFormat:    captureFormatForCodec(codec),
 		idleLossless:     vs.ServerHello.IdleLossless,
+		tileDiff:         vs.ServerHello.TileDiff,
 		keyFrameRequests: vs.KeyFrameRequests,
 	}, nil
 }
@@ -263,6 +265,7 @@ func (d *Daemon) streamSession(ctx context.Context, stream sessionStream) error 
 			bitrateCtrl:      stream.bitrateCtrl,
 			metrics:          stream.metrics,
 			statusInterval:   defaultMetricsEmitInterval,
+			tileDiff:         stream.tileDiff,
 			onStatusCheck:    statusCheckFunc(stream.status),
 		})
 	})

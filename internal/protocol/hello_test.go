@@ -11,6 +11,7 @@ func TestHelloRoundTrip(t *testing.T) {
 	t.Run("ClientHello", testClientHelloRoundTrip)
 	t.Run("ClientHelloQuality", testClientHelloQualityRoundTrip)
 	t.Run("IdleLossless", testIdleLosslessRoundTrip)
+	t.Run("TileDiff", testTileDiffRoundTrip)
 	t.Run("ServerHello", testServerHelloRoundTrip)
 	t.Run("QUICBootstrap", testQUICBootstrapRoundTrip)
 	t.Run("Phase1Compatibility", testPhase1HelloCompatibility)
@@ -148,7 +149,7 @@ func testPhase1HelloCompatibility(t *testing.T) {
 		Error   string `json:"error,omitempty"`
 	}
 
-	p2ClientRaw, err := (ClientHello{Version: Version, Codecs: []string{"h264"}, QUIC: true, Quality: "high", IdleLossless: true}).Marshal()
+	p2ClientRaw, err := (ClientHello{Version: Version, Codecs: []string{"h264"}, QUIC: true, Quality: "high", IdleLossless: true, TileDiff: true}).Marshal()
 	if err != nil {
 		t.Fatalf("Marshal() error = %v", err)
 	}
@@ -164,6 +165,7 @@ func testPhase1HelloCompatibility(t *testing.T) {
 		Version:      Version,
 		Codec:        "h264",
 		IdleLossless: true,
+		TileDiff:     true,
 		QUIC:         &QUICBootstrap{Addrs: []string{"127.0.0.1:9223"}, Port: 9223, SPKISHA256: "abc", Token: "tok"},
 	}).Marshal()
 	if err != nil {
@@ -218,5 +220,48 @@ func testIdleLosslessRoundTrip(t *testing.T) {
 	gotServer, err := UnmarshalServerHello(rawSHTrue)
 	if err != nil || !gotServer.IdleLossless {
 		t.Fatalf("UnmarshalServerHello() = (%+v, %v), want IdleLossless=true", gotServer, err)
+	}
+}
+
+func testTileDiffRoundTrip(t *testing.T) {
+	chFalse := ClientHello{Version: Version, Codecs: []string{"h264"}}
+	rawFalse, err := chFalse.Marshal()
+	if err != nil {
+		t.Fatalf("ClientHello.Marshal(false) error = %v", err)
+	}
+	if strings.Contains(string(rawFalse), `"tile_diff"`) {
+		t.Fatalf("expected tile_diff=false to be omitted from %s", rawFalse)
+	}
+
+	chTrue := ClientHello{Version: Version, Codecs: []string{"h264"}, IdleLossless: true, TileDiff: true}
+	rawTrue, err := chTrue.Marshal()
+	if err != nil {
+		t.Fatalf("ClientHello.Marshal(true) error = %v", err)
+	}
+	if !strings.Contains(string(rawTrue), `"tile_diff":true`) {
+		t.Fatalf("wire JSON %s missing tile_diff:true", rawTrue)
+	}
+	gotClient, err := UnmarshalClientHello(rawTrue)
+	if err != nil || !gotClient.TileDiff {
+		t.Fatalf("UnmarshalClientHello() = (%+v, %v), want TileDiff=true", gotClient, err)
+	}
+
+	shFalse := ServerHello{Version: Version, Codec: "h264"}
+	rawSHFalse, err := shFalse.Marshal()
+	if err != nil {
+		t.Fatalf("ServerHello.Marshal(false) error = %v", err)
+	}
+	if strings.Contains(string(rawSHFalse), `"tile_diff"`) {
+		t.Fatalf("expected tile_diff=false to be omitted from %s", rawSHFalse)
+	}
+
+	shTrue := ServerHello{Version: Version, Codec: "h264", IdleLossless: true, TileDiff: true}
+	rawSHTrue, err := shTrue.Marshal()
+	if err != nil {
+		t.Fatalf("ServerHello.Marshal(true) error = %v", err)
+	}
+	gotServer, err := UnmarshalServerHello(rawSHTrue)
+	if err != nil || !gotServer.TileDiff {
+		t.Fatalf("UnmarshalServerHello() = (%+v, %v), want TileDiff=true", gotServer, err)
 	}
 }

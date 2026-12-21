@@ -403,6 +403,9 @@ func (c *Client) newDecoderForHello(hello protocol.ServerHello) (media.Decoder, 
 	if err != nil {
 		return nil, err
 	}
+	if hello.TileDiff && codec.IsInterFrame() {
+		return media.NewMixedDecoderWithTileDiff(dec), nil
+	}
 	if hello.IdleLossless && codec.IsInterFrame() {
 		return media.NewMixedDecoder(dec), nil
 	}
@@ -455,13 +458,15 @@ func (c *Client) performHandshake(ctx context.Context, conn io.ReadWriteCloser, 
 
 	live := c.mutableSettings()
 	preferred := cmp.Or(live.codec, media.DefaultCodecForMode(c.isLocal()))
+	idleLossless := preferred.IsInterFrame()
 	req := protocol.ClientHello{
 		Version:      protocol.Version,
 		Viewport:     vp,
 		Codecs:       media.PreferredCodecs(preferred),
 		QUIC:         !c.isLocal() && !live.disableQUIC,
 		Quality:      live.quality,
-		IdleLossless: preferred.IsInterFrame(),
+		IdleLossless: idleLossless,
+		TileDiff:     idleLossless,
 	}
 	hello, err := transport.ClientHandshake(ctx, conn, req)
 	if err != nil {

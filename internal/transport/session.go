@@ -107,14 +107,24 @@ func isInterFrameCodec(codec string) bool {
 	return codec != "" && codec != "raw" && codec != "png"
 }
 
+func isTileCodec(codec string) bool {
+	return codec == "tile"
+}
+
+func isVideoInterFrameCodec(codec string) bool {
+	return isInterFrameCodec(codec) && !isTileCodec(codec)
+}
+
 type gopVideoGate struct {
-	mu               sync.Mutex
-	awaitingKeyFrame bool
+	mu                    sync.Mutex
+	awaitingVideoKeyFrame bool
+	awaitingTileAnchor    bool
 }
 
 func (g *gopVideoGate) markBroken() {
 	g.mu.Lock()
-	g.awaitingKeyFrame = true
+	g.awaitingVideoKeyFrame = true
+	g.awaitingTileAnchor = true
 	g.mu.Unlock()
 }
 
@@ -126,16 +136,25 @@ func (g *gopVideoGate) enqueue(ctx context.Context, target videoEnqueueTarget, p
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
+	if pkt.Codec == "png" {
+		g.enqueuePNGLocked(target, pkt)
+		return nil
+	}
 	if !isInterFrameCodec(pkt.Codec) {
 		g.enqueueStandaloneLocked(target, pkt)
 		return nil
 	}
+	if isTileCodec(pkt.Codec) {
+		g.enqueueTileLocked(target, pkt)
+		return nil
+	}
 	if pkt.KeyFrame {
-		g.awaitingKeyFrame = false
+		g.awaitingVideoKeyFrame = false
+		g.awaitingTileAnchor = true
 		drainVideoQueue(target)
 		return enqueueLatestVideo(ctx, target, pkt)
 	}
-	if g.awaitingKeyFrame {
+	if g.awaitingVideoKeyFrame {
 		recordVideoDrop(target)
 		return nil
 	}
@@ -143,9 +162,43 @@ func (g *gopVideoGate) enqueue(ctx context.Context, target videoEnqueueTarget, p
 	case target.ch <- pkt:
 		return nil
 	default:
-		g.awaitingKeyFrame = true
+		g.awaitingVideoKeyFrame = true
 		recordVideoDrop(target)
 		return nil
+	}
+}
+
+func (g *gopVideoGate) enqueuePNGLocked(target videoEnqueueTarget, pkt VideoPacket) {
+	select {
+	case target.ch <- pkt:
+		g.awaitingTileAnchor = false
+		return
+	default:
+	}
+	if target.onDrop != nil {
+		target.onDrop()
+	}
+	if drainVideoQueueDetectingVideo(target) {
+		g.awaitingVideoKeyFrame = true
+	}
+	select {
+	case target.ch <- pkt:
+		g.awaitingTileAnchor = false
+	default:
+		g.awaitingTileAnchor = true
+	}
+}
+
+func (g *gopVideoGate) enqueueTileLocked(target videoEnqueueTarget, pkt VideoPacket) {
+	if g.awaitingTileAnchor {
+		recordVideoDrop(target)
+		return
+	}
+	select {
+	case target.ch <- pkt:
+	default:
+		g.awaitingTileAnchor = true
+		recordVideoDrop(target)
 	}
 }
 
@@ -163,8 +216,10 @@ func (g *gopVideoGate) enqueueStandaloneLocked(target videoEnqueueTarget, pkt Vi
 		if target.dropCounter != nil {
 			target.dropCounter.Add(1)
 		}
-		if isInterFrameCodec(evicted.Codec) {
-			g.awaitingKeyFrame = true
+		if isVideoInterFrameCodec(evicted.Codec) {
+			g.awaitingVideoKeyFrame = true
+		} else if isTileCodec(evicted.Codec) || evicted.Codec == "png" {
+			g.awaitingTileAnchor = true
 		}
 	default:
 	}
@@ -175,11 +230,19 @@ func (g *gopVideoGate) enqueueStandaloneLocked(target videoEnqueueTarget, pkt Vi
 }
 
 func drainVideoQueue(target videoEnqueueTarget) {
+	_ = drainVideoQueueDetectingVideo(target)
+}
+
+func drainVideoQueueDetectingVideo(target videoEnqueueTarget) bool {
+	evictedVideo := false
 	for {
 		select {
-		case <-target.ch:
+		case evicted := <-target.ch:
+			if isVideoInterFrameCodec(evicted.Codec) {
+				evictedVideo = true
+			}
 		default:
-			return
+			return evictedVideo
 		}
 	}
 }
