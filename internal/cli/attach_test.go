@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -292,6 +293,152 @@ func TestCLIAttachLocalGraphicsModeFromConfigApplies(t *testing.T) {
 	}
 }
 
+func TestCLIAttachCLIOverrideDoesNotLeakIntoSavedConfigOnOtherSettingChange(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	sockDir, err := os.MkdirTemp("", "tb-cli-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp() error = %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "s.sock")
+	startRawFrameDaemon(t, ctx, sockPath)
+
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	saveTestConfig(t, cfgPath, config.ViewerConfig{
+		Version:      config.CurrentVersion,
+		DPR:          "2",
+		Codec:        "vp8",
+		Quality:      "balanced",
+		QUIC:         true,
+		GraphicsMode: "auto",
+	})
+
+	inR, inW := io.Pipe()
+	t.Cleanup(func() { _ = inW.Close(); _ = inR.Close() })
+	out := &syncBytesBuffer{}
+
+	// Respond to Kitty probe immediately so Probe doesn't wait on timeout.
+	go func() {
+		_, _ = io.WriteString(inW, "\x1b_Gi=31;ENOENT\x1b\\\x1b_Gi=32;ENOENT\x1b\\")
+	}()
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	t.Cleanup(runCancel)
+	done := make(chan error, 1)
+	var stderr bytes.Buffer
+	go func() {
+		done <- runWithIO(runCtx, []string{
+			"termcast-browser", "attach",
+			"--socket", sockPath,
+			"--config", cfgPath,
+			"--dpr", "1",
+			"--codec", "raw",
+		}, appIO{stdin: inR, stdout: out, stderr: &stderr})
+	}()
+
+	waitForBufferAfter(t, bufferExpect{buf: out, wants: []string{"\x1b_Ga=T,"}})
+
+	// Open Settings Modal: runtime displays one-off CLI overrides (dpr=1, codec=raw).
+	openOff := out.Len()
+	_, _ = io.WriteString(inW, "\x1b[44;5u")
+	waitForBufferAfter(t, bufferExpect{buf: out, offset: openOff, wants: []string{"‹ 1 ›", "‹ raw ›", "‹ balanced ›"}})
+
+	// Navigate to Video Quality (jj) and change balanced -> high: must NOT leak dpr=1 or codec=raw to disk.
+	qOff := out.Len()
+	_, _ = io.WriteString(inW, "jj\x1b[C")
+	waitForBufferAfter(t, bufferExpect{buf: out, offset: qOff, wants: []string{"‹ high ›", "Saved"}})
+	got, warnings := config.Load(cfgPath)
+	if len(warnings) > 0 {
+		t.Fatalf("config.Load() warnings = %v", warnings)
+	}
+	if got.Quality != "high" || got.DPR != "2" || got.Codec != "vp8" || !got.QUIC {
+		t.Fatalf("config after quality change = %+v, want quality=high dpr=2 codec=vp8 quic=true", got)
+	}
+
+	// Navigate to QUIC Acceleration (jjj) and toggle off: must still preserve saved dpr=2 and codec=vp8.
+	quicOff := out.Len()
+	_, _ = io.WriteString(inW, "jjj\r")
+	waitForBufferAfter(t, bufferExpect{buf: out, offset: quicOff, wants: []string{"[ off ]", "Saved"}})
+	got, warnings = config.Load(cfgPath)
+	if len(warnings) > 0 {
+		t.Fatalf("config.Load() warnings = %v", warnings)
+	}
+	if got.QUIC || got.Quality != "high" || got.DPR != "2" || got.Codec != "vp8" {
+		t.Fatalf("config after QUIC toggle = %+v, want quic=false quality=high dpr=2 codec=vp8", got)
+	}
+
+	// Navigate up to DPR (kkkk) and explicitly change 1 -> 1.5: explicit edit persists while codec=vp8 stays preserved.
+	dprOff := out.Len()
+	_, _ = io.WriteString(inW, "kkkk\x1b[C")
+	waitForBufferAfter(t, bufferExpect{buf: out, offset: dprOff, wants: []string{"‹ 1.5 ›", "Saved"}})
+	got, warnings = config.Load(cfgPath)
+	if len(warnings) > 0 {
+		t.Fatalf("config.Load() warnings = %v", warnings)
+	}
+	if got.DPR != "1.5" || got.Codec != "vp8" || got.Quality != "high" || got.QUIC {
+		t.Fatalf("config after explicit DPR edit = %+v, want dpr=1.5 codec=vp8 quality=high quic=false", got)
+	}
+
+	runCancel()
+	if err := <-done; err != nil {
+		t.Fatalf("runWithIO() shutdown error = %v", err)
+	}
+}
+
+type syncBytesBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBytesBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBytesBuffer) Len() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Len()
+}
+
+func (b *syncBytesBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+type bufferExpect struct {
+	buf    *syncBytesBuffer
+	offset int
+	wants  []string
+}
+
+func waitForBufferAfter(t *testing.T, exp bufferExpect) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		s := exp.buf.String()
+		if len(s) >= exp.offset {
+			tail := s[exp.offset:]
+			all := true
+			for _, w := range exp.wants {
+				if !strings.Contains(tail, w) {
+					all = false
+					break
+				}
+			}
+			if all {
+				return
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %v after offset %d", exp.wants, exp.offset)
+}
+
 func TestCLIAttachRemoteLoadsConfigQUICCodecAndCLIOverrides(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping subprocess build test in short mode")
@@ -456,7 +603,7 @@ func runAttachOverPTYUntilHello(t *testing.T, ctx context.Context, args []string
 	if err := pty.Setsize(ptmx, &pty.Winsize{Rows: 30, Cols: 100, X: 1000, Y: 600}); err != nil {
 		t.Fatalf("pty.Setsize() error = %v", err)
 	}
-	go func() { _, _ = io.Copy(io.Discard, ptmx) }()
+	go answerKittyProbesOnPTY(ptmx)
 
 	runCtx, runCancel := context.WithCancel(ctx)
 	defer runCancel()
@@ -473,14 +620,70 @@ func runAttachOverPTYUntilHello(t *testing.T, ctx context.Context, args []string
 	case err := <-done:
 		t.Fatalf("runWithIO(%v) exited before handshake: err=%v stderr=%q", args, err, stderr.String())
 	case <-time.After(5 * time.Second):
+		_ = ptmx.Close()
 		t.Fatalf("timed out waiting for ClientHello for %v (stderr=%q)", args, stderr.String())
 	}
 
 	runCancel()
-	if err := <-done; err != nil {
-		t.Fatalf("runWithIO(%v) shutdown error = %v", args, err)
+	var runErr error
+	select {
+	case runErr = <-done:
+	case <-time.After(500 * time.Millisecond):
+		_ = ptmx.Close()
+		runErr = <-done
+	}
+	if runErr != nil {
+		t.Fatalf("runWithIO(%v) shutdown error = %v", args, runErr)
 	}
 	return hello, stderr.String()
+}
+
+func answerKittyProbesOnPTY(ptmx io.ReadWriter) {
+	var pending bytes.Buffer
+	tmp := make([]byte, 4096)
+	for {
+		n, err := ptmx.Read(tmp)
+		if n > 0 {
+			pending.Write(tmp[:n])
+			for {
+				_, after, ok := strings.Cut(pending.String(), "\x1b_G")
+				if !ok {
+					if pending.Len() > 64 {
+						keep := pending.Bytes()[pending.Len()-8:]
+						pending.Reset()
+						pending.Write(keep)
+					}
+					break
+				}
+				body, tail, ok := strings.Cut(after, "\x1b\\")
+				if !ok {
+					break
+				}
+				pending.Reset()
+				pending.WriteString(tail)
+				ctrl, _, _ := strings.Cut(body, ";")
+				var action, id string
+				for kv := range strings.SplitSeq(ctrl, ",") {
+					k, v, found := strings.Cut(kv, "=")
+					if !found {
+						continue
+					}
+					switch k {
+					case "a":
+						action = v
+					case "i":
+						id = v
+					}
+				}
+				if action == "q" && id != "" {
+					_, _ = io.WriteString(ptmx, "\x1b_Gi="+id+";OK\x1b\\")
+				}
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
 }
 
 func inspectKittyOutputAndAnswerProbe(buf *bytes.Buffer, in io.Writer) string {

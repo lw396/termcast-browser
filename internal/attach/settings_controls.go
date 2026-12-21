@@ -21,6 +21,11 @@ const (
 	settingsItemGraphics = "graphics_mode"
 )
 
+type optionChoiceSpec struct {
+	options    []string
+	defaultVal string
+}
+
 var (
 	dprChoices     = []string{config.Auto, "1", "1.5", "2", "3"}
 	qualityChoices = []string{
@@ -33,6 +38,14 @@ var (
 		config.GraphicsModeSHM,
 		config.GraphicsModeFile,
 		config.GraphicsModeInline,
+	}
+	qualityChoiceSpec = optionChoiceSpec{
+		options:    qualityChoices,
+		defaultVal: config.QualityBalanced,
+	}
+	graphicsModeChoiceSpec = optionChoiceSpec{
+		options:    graphicsModeChoices,
+		defaultVal: config.GraphicsModeAuto,
 	}
 )
 
@@ -83,25 +96,26 @@ func (v *viewerRuntime) handleZoomSettingsAction(ctx context.Context, kind term.
 
 func (v *viewerRuntime) handleDPRSettingsAction(ctx context.Context, kind term.SettingsActionKind) {
 	v.stateMu.Lock()
-	nextStr := nextDPRChoice(v.prefs.DPR, kind)
+	nextStr := nextDPRChoice(v.settings.prefs.DPR, kind)
 	nextVal, err := term.ParseDPR(nextStr)
 	if err != nil {
 		v.stateMu.Unlock()
 		return
 	}
-	v.prefs.DPR = nextStr
+	v.settings.prefs.DPR = nextStr
+	v.settings.savedPrefs.DPR = nextStr
 	v.dprOverride = nextVal
 	ws := v.winSize
-	prefs := v.prefs
-	configPath := v.configPath
+	savedPrefs := v.settings.savedPrefs
+	configPath := v.settings.configPath
 	v.stateMu.Unlock()
 
 	physW, physH := ws.CanvasPhysicalSize(term.TopBarRows)
 	vp := ws.CanvasViewportWithDPR(term.TopBarRows, nextVal)
-	if v.onDPRChanged != nil {
-		v.onDPRChanged(nextVal, vp)
+	if v.settings.hooks.onDPRChanged != nil {
+		v.settings.hooks.onDPRChanged(nextVal, vp)
 	}
-	v.persistPreferences(configPath, prefs)
+	v.persistPreferences(configPath, savedPrefs)
 	if vp.Width > 0 && vp.Height > 0 {
 		v.handleCanvasResize(physW, physH, vp)
 		_ = v.sess.SendControl(ctx, protocol.ControlMessage{
@@ -115,17 +129,18 @@ func (v *viewerRuntime) handleDPRSettingsAction(ctx context.Context, kind term.S
 
 func (v *viewerRuntime) handleQualitySettingsAction(ctx context.Context, kind term.SettingsActionKind) {
 	v.stateMu.Lock()
-	nextQuality := nextQualityChoice(v.prefs.Quality, kind)
-	v.prefs.Quality = nextQuality
-	prefs := v.prefs
-	configPath := v.configPath
-	codec := cmp.Or(v.daemonStatus.Codec, v.negotiatedCodec)
+	nextQuality := nextOptionChoice(qualityChoiceSpec, v.settings.prefs.Quality, kind)
+	v.settings.prefs.Quality = nextQuality
+	v.settings.savedPrefs.Quality = nextQuality
+	savedPrefs := v.settings.savedPrefs
+	configPath := v.settings.configPath
+	codec := cmp.Or(v.settings.daemonStatus.Codec, v.settings.negotiatedCodec)
 	v.stateMu.Unlock()
 
-	if v.onQualityChanged != nil {
-		v.onQualityChanged(nextQuality)
+	if v.settings.hooks.onQualityChanged != nil {
+		v.settings.hooks.onQualityChanged(nextQuality)
 	}
-	v.persistPreferences(configPath, prefs)
+	v.persistPreferences(configPath, savedPrefs)
 	if codec != string(media.CodecRaw) {
 		_ = v.sess.SendControl(ctx, protocol.ControlMessage{
 			Type:           protocol.MessageTypeStreamSettings,
@@ -137,11 +152,12 @@ func (v *viewerRuntime) handleQualitySettingsAction(ctx context.Context, kind te
 
 func (v *viewerRuntime) handleGraphicsModeSettingsAction(kind term.SettingsActionKind) {
 	v.stateMu.Lock()
-	nextMode := nextGraphicsModeChoice(v.prefs.GraphicsMode, kind)
-	v.prefs.GraphicsMode = nextMode
-	probed := cmp.Or(v.probedGraphicsMode, term.GraphicsModeInline)
-	prefs := v.prefs
-	configPath := v.configPath
+	nextMode := nextOptionChoice(graphicsModeChoiceSpec, v.settings.prefs.GraphicsMode, kind)
+	v.settings.prefs.GraphicsMode = nextMode
+	v.settings.savedPrefs.GraphicsMode = nextMode
+	probed := cmp.Or(v.settings.probedGraphicsMode, term.GraphicsModeInline)
+	savedPrefs := v.settings.savedPrefs
+	configPath := v.settings.configPath
 	v.stateMu.Unlock()
 
 	target := term.GraphicsMode(nextMode)
@@ -149,7 +165,7 @@ func (v *viewerRuntime) handleGraphicsModeSettingsAction(kind term.SettingsActio
 		target = probed
 	}
 	v.renderer.SetMode(target)
-	v.persistPreferences(configPath, prefs)
+	v.persistPreferences(configPath, savedPrefs)
 	v.refreshSettingsModal()
 }
 
@@ -169,14 +185,14 @@ func (v *viewerRuntime) settingsItemsLocked() []term.SettingsItem {
 	if dpr <= 0 {
 		dpr = term.ResolveDPR(v.winSize, v.dprOverride)
 	}
-	codec := cmp.Or(v.daemonStatus.Codec, v.negotiatedCodec)
+	codec := cmp.Or(v.settings.daemonStatus.Codec, v.settings.negotiatedCodec)
 	return []term.SettingsItem{
 		zoomSettingsItem(v.focusedPage),
-		dprSettingsItem(v.prefs, dpr),
-		qualitySettingsItem(v.prefs, codec),
-		graphicsModeSettingsItem(v.prefs, v.renderer.Mode()),
-		codecSettingsItem(v.prefs, v.isLocalSession()),
-		quicSettingsItem(v.prefs, v.isLocalSession()),
+		dprSettingsItem(v.settings.prefs, dpr),
+		qualitySettingsItem(v.settings.prefs, codec),
+		graphicsModeSettingsItem(v.settings.prefs, v.renderer.Mode()),
+		codecSettingsItem(v.settings.prefs, v.isLocalSession()),
+		quicSettingsItem(v.settings.prefs, v.isLocalSession()),
 		resetSettingsItem(),
 	}
 }
@@ -291,29 +307,16 @@ func stepDPR(current string, delta int) string {
 	return config.Auto
 }
 
-func nextQualityChoice(current string, kind term.SettingsActionKind) string {
+func nextOptionChoice(spec optionChoiceSpec, current string, kind term.SettingsActionKind) string {
 	switch kind {
 	case term.SettingsActionReset:
-		return config.QualityBalanced
+		return spec.defaultVal
 	case term.SettingsActionPrev:
-		return stepOption(qualityChoices, current, -1)
+		return stepOption(spec.options, current, -1)
 	case term.SettingsActionNext, term.SettingsActionActivate:
-		return stepOption(qualityChoices, current, 1)
+		return stepOption(spec.options, current, 1)
 	default:
-		return cmp.Or(current, config.QualityBalanced)
-	}
-}
-
-func nextGraphicsModeChoice(current string, kind term.SettingsActionKind) string {
-	switch kind {
-	case term.SettingsActionReset:
-		return config.GraphicsModeAuto
-	case term.SettingsActionPrev:
-		return stepOption(graphicsModeChoices, current, -1)
-	case term.SettingsActionNext, term.SettingsActionActivate:
-		return stepOption(graphicsModeChoices, current, 1)
-	default:
-		return cmp.Or(current, config.GraphicsModeAuto)
+		return cmp.Or(current, spec.defaultVal)
 	}
 }
 
@@ -335,6 +338,9 @@ func (c *Client) initialPreferences() config.ViewerConfig {
 		return norm
 	}
 	prefs := config.Defaults()
+	if cfg.SavedPreferences.Version != 0 {
+		prefs, _ = cfg.SavedPreferences.Normalize()
+	}
 	if cfg.DPR > 0 {
 		prefs.DPR = strconv.FormatFloat(cfg.DPR, 'f', -1, 64)
 	}
@@ -352,6 +358,18 @@ func (c *Client) initialPreferences() config.ViewerConfig {
 	}
 	norm, _ := prefs.Normalize()
 	return norm
+}
+
+func (c *Client) initialSavedPreferences(runtimePrefs config.ViewerConfig) config.ViewerConfig {
+	c.mu.Lock()
+	saved := c.cfg.SavedPreferences
+	c.mu.Unlock()
+
+	if saved.Version != 0 {
+		norm, _ := saved.Normalize()
+		return norm
+	}
+	return runtimePrefs
 }
 
 func (c *Client) updateDPR(dpr float64, vp protocol.Viewport) {

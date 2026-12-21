@@ -38,8 +38,10 @@ type bitrateInit struct {
 }
 
 func resolveInitialVideoSize(vs *ViewingSession, client *chrome.Client) (int, int) {
-	if focused, ok := client.FocusedPage(); ok && focused.Width > 0 && focused.Height > 0 {
-		return focused.Width, focused.Height
+	if client != nil {
+		if focused, ok := client.FocusedPage(); ok && focused.Width > 0 && focused.Height > 0 {
+			return focused.Width, focused.Height
+		}
 	}
 	return vs.ClientHello.Viewport.Width, vs.ClientHello.Viewport.Height
 }

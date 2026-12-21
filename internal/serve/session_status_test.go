@@ -240,18 +240,120 @@ exec %q "$@"
 		t.Fatalf("low status bitrate = %d, want %d", lowStatus.BitrateKbps, wantLow)
 	}
 
-	// Trigger a frame encode (PLI) so ffmpeg restarts at low bitrate, then verify log has both bitrates.
+	// Trigger a frame encode (PLI) so ffmpeg restarts at low bitrate, then wait until log has both bitrates.
 	mustSendControl(t, ctx, sess, protocol.ControlMessage{Type: protocol.MessageTypeRequestKeyFrame})
 	waitForDecodedFrameSize(t, ctx, decodedStream{sess: sess, dec: dec}, frameSize{640, 360})
 
-	logged, err := os.ReadFile(logFile)
-	if err != nil {
-		t.Fatalf("ReadFile(log) error = %v", err)
-	}
 	wantInitialFlag := fmt.Sprintf("-b:v %dk", wantHigh)
 	wantLowFlag := fmt.Sprintf("-b:v %dk", wantLow)
-	if !strings.Contains(string(logged), wantInitialFlag) || !strings.Contains(string(logged), wantLowFlag) {
-		t.Fatalf("ffmpeg log missing %q or %q:\n%s", wantInitialFlag, wantLowFlag, string(logged))
+	waitForLogContains(t, ctx, logFile, []string{wantInitialFlag, wantLowFlag})
+}
+
+func TestSessionStreamQualitySurvivesBrowserRestart(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	logFile := filepath.Join(t.TempDir(), "ffmpeg-restart.log")
+	fakeFFmpeg := filepath.Join(t.TempDir(), "fake-ffmpeg")
+	script := fmt.Sprintf("#!/bin/sh\necho \"$@\" >> %q\nexec cat >/dev/null\n", logFile)
+	if err := os.WriteFile(fakeFFmpeg, []byte(script), 0o755); err != nil {
+		t.Fatalf("WriteFile(fake-ffmpeg) error = %v", err)
+	}
+
+	d := &Daemon{
+		cfg: DaemonConfig{
+			Codec:       media.CodecH264,
+			HWAccel:     media.HWAccelOff,
+			FFmpegBin:   fakeFFmpeg,
+			UserDataDir: "/tmp/restart-profile",
+		},
+	}
+	sess := &statusTestSession{
+		queueCap: 4,
+		ctrlCh:   make(chan protocol.ControlMessage, 16),
+	}
+	vs := &ViewingSession{
+		ClientHello: protocol.ClientHello{
+			Viewport: protocol.Viewport{Width: 640, Height: 360},
+			Quality:  string(media.QualityBalanced),
+		},
+		ServerHello: protocol.ServerHello{Codec: string(media.CodecH264)},
+		Session:     sess,
+	}
+	state := newSessionState(vs.ClientHello)
+
+	wantBalanced := media.ViewportBaseBitrateKbpsForQuality(640, 360, media.QualityBalanced)
+	wantHigh := media.ViewportBaseBitrateKbpsForQuality(640, 360, media.QualityHigh)
+
+	stream1, err := d.prepareSessionStream(ctx, vs, nil, state)
+	if err != nil {
+		t.Fatalf("prepareSessionStream(1) error = %v", err)
+	}
+	initStatus := recvStatusMessage(t, sess.ctrlCh)
+	if initStatus.Quality != string(media.QualityBalanced) || initStatus.BitrateKbps != wantBalanced {
+		_ = stream1.enc.Close()
+		t.Fatalf("initial status = %+v, want quality=balanced bitrate=%d", initStatus, wantBalanced)
+	}
+	waitForLogContains(t, ctx, logFile, []string{fmt.Sprintf("-b:v %dk", wantBalanced)})
+
+	handler := controlHandler{status: stream1.status}
+	if err := handler.handle(ctx, protocol.ControlMessage{
+		Type:           protocol.MessageTypeStreamSettings,
+		StreamSettings: &protocol.StreamSettings{Quality: string(media.QualityHigh)},
+	}); err != nil {
+		_ = stream1.enc.Close()
+		t.Fatalf("handle(stream_settings=high) error = %v", err)
+	}
+	updatedStatus := recvStatusMessage(t, sess.ctrlCh)
+	if updatedStatus.Quality != string(media.QualityHigh) || updatedStatus.BitrateKbps != wantHigh {
+		_ = stream1.enc.Close()
+		t.Fatalf("updated status = %+v, want quality=high bitrate=%d", updatedStatus, wantHigh)
+	}
+	_ = stream1.enc.Close()
+
+	// Simulate mid-session browser restart: vs.ClientHello.Quality is still "balanced",
+	// but the recovered stream must preserve the hot-updated "high" quality preset.
+	stream2, err := d.prepareSessionStream(ctx, vs, nil, state)
+	if err != nil {
+		t.Fatalf("prepareSessionStream(2) error = %v", err)
+	}
+	defer func() { _ = stream2.enc.Close() }()
+
+	recoveredStatus := recvStatusMessage(t, sess.ctrlCh)
+	if recoveredStatus.Quality != string(media.QualityHigh) || recoveredStatus.BitrateKbps != wantHigh {
+		t.Fatalf("recovered status = %+v, want quality=high bitrate=%d", recoveredStatus, wantHigh)
+	}
+	if stream2.bitrateCtrl == nil || stream2.bitrateCtrl.Quality() != media.QualityHigh {
+		t.Fatalf("recovered bitrateCtrl quality = %v, want high", stream2.bitrateCtrl)
+	}
+	waitForLogContains(t, ctx, logFile, []string{
+		fmt.Sprintf("-b:v %dk", wantBalanced),
+		fmt.Sprintf("-b:v %dk", wantHigh),
+	})
+}
+
+func waitForLogContains(t *testing.T, ctx context.Context, path string, wants []string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	var last string
+	for {
+		if data, err := os.ReadFile(path); err == nil {
+			last = string(data)
+			all := true
+			for _, w := range wants {
+				if !strings.Contains(last, w) {
+					all = false
+					break
+				}
+			}
+			if all {
+				return
+			}
+		}
+		if time.Now().After(deadline) || ctx.Err() != nil {
+			t.Fatalf("log %s missing %v:\n%s", path, wants, last)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 

@@ -11,166 +11,33 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/lw396/termcast-browser/internal/config"
 	"github.com/lw396/termcast-browser/internal/media"
 	"github.com/lw396/termcast-browser/internal/protocol"
 	"github.com/lw396/termcast-browser/internal/term"
 	"github.com/lw396/termcast-browser/internal/transport"
 )
 
-const (
-	defaultToastDuration = 2500 * time.Millisecond
-	ctrlCQuitHintDelay   = 150 * time.Millisecond
-	minViewerPLIInterval = 200 * time.Millisecond
-	quitHintToastText    = "Ctrl+Q to quit"
-	copiedToastText      = "Copied"
-)
-
-type toastController struct {
-	topBar *term.TopBar
-
-	mu             sync.Mutex
-	timer          *time.Timer
-	seq            uint64
-	ctrlCHintTimer *time.Timer
-	ctrlCHintSeq   uint64
-	stopped        bool
-}
-
-func newToastController(topBar *term.TopBar) *toastController {
-	return &toastController{topBar: topBar}
-}
-
-func (t *toastController) show(text string, alert bool) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.showLocked(text, alert)
-}
-
-func (t *toastController) showLocked(text string, alert bool) {
-	if t.stopped {
-		return
-	}
-	t.cancelCtrlCHintLocked()
-	t.seq++
-	seq := t.seq
-	if t.timer != nil {
-		t.timer.Stop()
-	}
-	t.topBar.SetToast(text, alert)
-	_ = t.topBar.Render()
-	t.timer = time.AfterFunc(defaultToastDuration, func() {
-		t.clearIfCurrent(seq)
-	})
-}
-
-func (t *toastController) showPersistent(text string, alert bool) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.stopped {
-		return
-	}
-	t.cancelCtrlCHintLocked()
-	t.seq++
-	if t.timer != nil {
-		t.timer.Stop()
-		t.timer = nil
-	}
-	t.topBar.SetToast(text, alert)
-	_ = t.topBar.Render()
-}
-
-func (t *toastController) clear() {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.stopped {
-		return
-	}
-	t.seq++
-	if t.timer != nil {
-		t.timer.Stop()
-		t.timer = nil
-	}
-	t.topBar.ClearToast()
-	_ = t.topBar.Render()
-}
-
-func (t *toastController) scheduleCtrlCQuitHint() {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.stopped {
-		return
-	}
-	t.cancelCtrlCHintLocked()
-	seq := t.ctrlCHintSeq
-	t.ctrlCHintTimer = time.AfterFunc(ctrlCQuitHintDelay, func() {
-		t.mu.Lock()
-		defer t.mu.Unlock()
-		if t.stopped || t.ctrlCHintSeq != seq {
-			return
-		}
-		t.showLocked(quitHintToastText, true)
-	})
-}
-
-func (t *toastController) cancelCtrlCHintLocked() {
-	t.ctrlCHintSeq++
-	if t.ctrlCHintTimer != nil {
-		t.ctrlCHintTimer.Stop()
-		t.ctrlCHintTimer = nil
-	}
-}
-
-func (t *toastController) clearIfCurrent(seq uint64) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.stopped || t.seq != seq {
-		return
-	}
-	t.topBar.ClearToast()
-	_ = t.topBar.Render()
-}
-
-func (t *toastController) stop() {
-	t.mu.Lock()
-	t.stopped = true
-	t.cancelCtrlCHintLocked()
-	if t.timer != nil {
-		t.timer.Stop()
-		t.timer = nil
-	}
-	t.mu.Unlock()
-}
+const minViewerPLIInterval = 200 * time.Millisecond
 
 type viewerRuntime struct {
-	sess                 transport.Session
-	dec                  media.Decoder
-	renderer             *term.Renderer
-	topBar               *term.TopBar
-	settingsModal        *term.SettingsModal
-	theme                term.Theme
-	toast                *toastController
-	parser               *term.InputParser
-	inputChunks          <-chan inputChunk
-	resizeCh             <-chan term.WinSize
-	out                  io.Writer
-	baseTransport        string
-	targetHost           string
-	configPath           string
-	probedGraphicsMode   term.GraphicsMode
-	onDPRChanged         func(float64, protocol.Viewport)
-	onQualityChanged     func(string)
-	onCodecChanged       func(media.Codec)
-	onQUICChanged        func(bool)
-	quicUpgrade          func(context.Context)
-	sessCancel           context.CancelFunc
-	reconnect            reconnectFunc
-	acceptSession        func(*transport.SwitchableSession, protocol.ServerHello)
-	reconnectPolicy      ReconnectPolicy
-	exitRequested        atomic.Bool
-	preempted            atomic.Bool
-	settingsReconnect    atomic.Bool
-	suppressModalMouseUp atomic.Bool
+	sess            transport.Session
+	dec             media.Decoder
+	renderer        *term.Renderer
+	topBar          *term.TopBar
+	theme           term.Theme
+	toast           *toastController
+	parser          *term.InputParser
+	inputChunks     <-chan inputChunk
+	resizeCh        <-chan term.WinSize
+	out             io.Writer
+	settings        settingsState
+	quicUpgrade     func(context.Context)
+	sessCancel      context.CancelFunc
+	reconnect       reconnectFunc
+	acceptSession   func(*transport.SwitchableSession, protocol.ServerHello)
+	reconnectPolicy ReconnectPolicy
+	exitRequested   atomic.Bool
+	preempted       atomic.Bool
 
 	renderMu sync.Mutex
 	scaleBuf []byte
@@ -178,14 +45,6 @@ type viewerRuntime struct {
 	stateMu              sync.Mutex
 	winSize              term.WinSize
 	dprOverride          float64
-	prefs                config.ViewerConfig
-	settingsOpen         bool
-	feedbackTimer        *time.Timer
-	feedbackSeq          uint64
-	feedbackStopped      bool
-	transportMode        string
-	negotiatedCodec      string
-	daemonStatus         protocol.SessionStatus
 	canvasW              int
 	canvasH              int
 	viewport             protocol.Viewport
@@ -281,7 +140,7 @@ func (v *viewerRuntime) runSession(ctx context.Context) (sessionEndKind, error) 
 	if v.exitRequested.Load() || ctx.Err() != nil {
 		return sessionEndExit, nil
 	}
-	if v.settingsReconnect.Swap(false) {
+	if v.settings.reconnectRequested.Swap(false) {
 		return sessionEndSettingsReconnect, nil
 	}
 	if v.preempted.Load() {
@@ -345,7 +204,7 @@ func (v *viewerRuntime) applyWorkspaceState(state protocol.WorkspaceState) {
 		srcW, srcH = v.lastFrame.Width, v.lastFrame.Height
 	}
 	v.parser.SetCanvasTransform(v.currentTransformLocked(srcW, srcH))
-	open := v.settingsOpen
+	open := v.settings.open
 	v.stateMu.Unlock()
 	if open {
 		v.refreshSettingsModalLocked()
@@ -463,7 +322,7 @@ func (v *viewerRuntime) handleCanvasResize(physW, physH int, vp protocol.Viewpor
 	v.canvasW = cmp.Or(physW, vp.Width)
 	v.canvasH = cmp.Or(physH, vp.Height)
 	v.viewport = vp
-	open := v.settingsOpen
+	open := v.settings.open
 	var rerender *media.Frame
 	srcW, srcH := 0, 0
 	isAgent := v.focusedPage.Kind == protocol.WorkspaceAgent
@@ -553,7 +412,7 @@ func (v *viewerRuntime) renderDecodedFrame(frame *media.Frame) error {
 	isAgent := v.focusedPage.Kind == protocol.WorkspaceAgent
 	tr := v.currentTransformLocked(frame.Width, frame.Height)
 	v.parser.SetCanvasTransform(tr)
-	open := v.settingsOpen
+	open := v.settings.open
 	v.stateMu.Unlock()
 
 	if open {

@@ -121,33 +121,35 @@ func runAttach(c *cli.Context) error {
 	}
 
 	return attach.Run(c.Context, attach.Config{
-		Host:          host,
-		SSHBin:        c.String("ssh-bin"),
-		RemoteBin:     cmp.Or(syncRes.RemoteBin, c.String("remote-bin")),
-		SocketPath:    c.String("socket"),
-		ConfigPath:    prefs.configPath,
-		Preferences:   prefs.preferences,
-		Codec:         prefs.codec,
-		DPR:           prefs.dpr,
-		GraphicsMode:  prefs.graphicsMode,
-		Quality:       prefs.quality,
-		DisableQUIC:   prefs.disableQUIC,
-		NoAutoInstall: noAutoInstall,
-		Stdin:         c.App.Reader,
-		Stdout:        c.App.Writer,
-		LiveStderr:    progressOut,
-		BeforeConnect: remoteBeforeConnect(prefs.codec, noAutoInstall, progressOut),
+		Host:             host,
+		SSHBin:           c.String("ssh-bin"),
+		RemoteBin:        cmp.Or(syncRes.RemoteBin, c.String("remote-bin")),
+		SocketPath:       c.String("socket"),
+		ConfigPath:       prefs.configPath,
+		Preferences:      prefs.preferences,
+		SavedPreferences: prefs.savedPreferences,
+		Codec:            prefs.codec,
+		DPR:              prefs.dpr,
+		GraphicsMode:     prefs.graphicsMode,
+		Quality:          prefs.quality,
+		DisableQUIC:      prefs.disableQUIC,
+		NoAutoInstall:    noAutoInstall,
+		Stdin:            c.App.Reader,
+		Stdout:           c.App.Writer,
+		LiveStderr:       progressOut,
+		BeforeConnect:    remoteBeforeConnect(prefs.codec, noAutoInstall, progressOut),
 	})
 }
 
 type resolvedAttachPrefs struct {
-	configPath   string
-	preferences  config.ViewerConfig
-	dpr          float64
-	codec        media.Codec
-	graphicsMode term.GraphicsMode
-	disableQUIC  bool
-	quality      string
+	configPath       string
+	savedPreferences config.ViewerConfig
+	preferences      config.ViewerConfig
+	dpr              float64
+	codec            media.Codec
+	graphicsMode     term.GraphicsMode
+	disableQUIC      bool
+	quality          string
 }
 
 func resolveAttachPrefs(c *cli.Context) (resolvedAttachPrefs, error) {
@@ -172,13 +174,14 @@ func resolveAttachPrefs(c *cli.Context) (resolvedAttachPrefs, error) {
 	}
 
 	return resolvedAttachPrefs{
-		configPath:   configPath,
-		preferences:  merged,
-		dpr:          dpr,
-		codec:        merged.EffectiveCodec(),
-		graphicsMode: merged.EffectiveGraphicsMode(),
-		disableQUIC:  !merged.QUIC,
-		quality:      merged.Quality,
+		configPath:       configPath,
+		savedPreferences: loaded,
+		preferences:      merged,
+		dpr:              dpr,
+		codec:            merged.EffectiveCodec(),
+		graphicsMode:     merged.EffectiveGraphicsMode(),
+		disableQUIC:      !merged.QUIC,
+		quality:          merged.Quality,
 	}, nil
 }
 
@@ -208,16 +211,17 @@ func runLocalAttach(c *cli.Context) error {
 	needFFmpeg := cmp.Or(prefs.codec, media.DefaultCodecForMode(true)).IsInterFrame()
 
 	return attach.Run(c.Context, attach.Config{
-		SocketPath:   socketPath,
-		ConfigPath:   prefs.configPath,
-		Preferences:  prefs.preferences,
-		Codec:        prefs.codec,
-		DPR:          prefs.dpr,
-		GraphicsMode: prefs.graphicsMode,
-		Quality:      prefs.quality,
-		DisableQUIC:  prefs.disableQUIC,
-		Stdin:        c.App.Reader,
-		Stdout:       c.App.Writer,
+		SocketPath:       socketPath,
+		ConfigPath:       prefs.configPath,
+		Preferences:      prefs.preferences,
+		SavedPreferences: prefs.savedPreferences,
+		Codec:            prefs.codec,
+		DPR:              prefs.dpr,
+		GraphicsMode:     prefs.graphicsMode,
+		Quality:          prefs.quality,
+		DisableQUIC:      prefs.disableQUIC,
+		Stdin:            c.App.Reader,
+		Stdout:           c.App.Writer,
 		DialLocal: func(ctx context.Context) (io.ReadWriteCloser, error) {
 			return serve.DialOrStartDaemon(ctx, serve.ConnectConfig{
 				SocketPath:    socketPath,

@@ -43,7 +43,7 @@ func (v *viewerRuntime) handleInputBytes(ctx context.Context, data []byte, cance
 			_ = v.sess.Close()
 			return true
 		}
-		if v.settingsReconnect.Load() {
+		if v.settings.reconnectRequested.Load() {
 			cancel()
 			_ = v.sess.Close()
 			return true

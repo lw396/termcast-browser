@@ -82,9 +82,11 @@ func verifySettingsOpenDPRAndEscRestore(t *testing.T, c settingsLocalCheck) {
 	// Open Settings Modal via SGR click on Top Bar ⚙ button (col 79, row 2).
 	openOff := len(c.viewer.Output())
 	writeSGRClick(t, c.viewer, image.Pt(79, 2))
-	waitForPTYOutputAfter(t, c.viewer, openOff,
-		"\x1b_Ga=d,", "Settings", "LOCAL", "raw", c.cdpAddr, "800×440", "1x",
-	)
+	waitForPTYOutputAfter(t, ptyOutputExpect{
+		viewer: c.viewer,
+		offset: openOff,
+		wants:  []string{"\x1b_Ga=d,", "Settings", "LOCAL", "raw", c.cdpAddr, "800×440", "1x"},
+	})
 
 	// Click inside the modal card over the full-viewport clickable page: must not leak.
 	writeSGRClick(t, c.viewer, image.Pt(40, 7))
@@ -98,7 +100,11 @@ func verifySettingsOpenDPRAndEscRestore(t *testing.T, c settingsLocalCheck) {
 	c.site.WaitFor(t, 10*time.Second, func(s SettingsPageState) bool {
 		return s.InnerWidth == 400 && s.InnerHeight == 220 && s.DPR == 2
 	})
-	waitForPTYOutputAfter(t, c.viewer, dprOff, "‹ 2 ›", "400×220 (2x)", "Saved")
+	waitForPTYOutputAfter(t, ptyOutputExpect{
+		viewer: c.viewer,
+		offset: dprOff,
+		wants:  []string{"‹ 2 ›", "400×220 (2x)", "Saved"},
+	})
 	if cfg := loadSettingsConfig(t, c.cfgPath); cfg.DPR != "2" {
 		t.Fatalf("persisted config DPR = %q, want %q", cfg.DPR, "2")
 	}
@@ -109,7 +115,11 @@ func verifySettingsOpenDPRAndEscRestore(t *testing.T, c settingsLocalCheck) {
 	// Close Settings Modal via Esc and verify instant Kitty frame restoration without corrupting Top Bar.
 	closeOff := len(c.viewer.Output())
 	writePTYBytes(t, c.viewer, "\x1b[27u")
-	waitForPTYOutputAfter(t, c.viewer, closeOff, "\x1b_Ga=T,", "Settings Primary", "⚙")
+	waitForPTYOutputAfter(t, ptyOutputExpect{
+		viewer: c.viewer,
+		offset: closeOff,
+		wants:  []string{"\x1b_Ga=T,", "Settings Primary", "⚙"},
+	})
 }
 
 type settingsCodecCheck struct {
@@ -137,12 +147,20 @@ func verifySettingsCodecSwitchPreservesFocusAndDaemon(t *testing.T, c settingsCo
 	// then ArrowLeft wraps auto -> vp8.
 	openOff := len(c.viewer.Output())
 	writePTYBytes(t, c.viewer, "\x1b[44;5u")
-	waitForPTYOutputAfter(t, c.viewer, openOff, "Preferred Codec", "‹ auto › (raw)")
+	waitForPTYOutputAfter(t, ptyOutputExpect{
+		viewer: c.viewer,
+		offset: openOff,
+		wants:  []string{"Preferred Codec", "‹ auto › (raw)"},
+	})
 
 	codecOff := len(c.viewer.Output())
 	start := time.Now()
 	writePTYBytes(t, c.viewer, "jjj\x1b[D")
-	tail := waitForPTYOutputAfter(t, c.viewer, codecOff, "‹ vp8 ›", "vp8", "kbps")
+	tail := waitForPTYOutputAfter(t, ptyOutputExpect{
+		viewer: c.viewer,
+		offset: codecOff,
+		wants:  []string{"‹ vp8 ›", "vp8", "kbps"},
+	})
 	if elapsed := time.Since(start); elapsed > 8*time.Second {
 		t.Fatalf("codec switch reconnect took %s, want fast zero-backoff reconnect", elapsed)
 	}
@@ -159,7 +177,11 @@ func verifySettingsCodecSwitchPreservesFocusAndDaemon(t *testing.T, c settingsCo
 	// Close modal via Esc: Focused Page (/page2 green) must remain active and render cleanly.
 	closeOff := len(c.viewer.Output())
 	writePTYBytes(t, c.viewer, "\x1b[27u")
-	waitForPTYOutputAfter(t, c.viewer, closeOff, "\x1b_Ga=T,", "Settings Secondary")
+	waitForPTYOutputAfter(t, ptyOutputExpect{
+		viewer: c.viewer,
+		offset: closeOff,
+		wants:  []string{"\x1b_Ga=T,", "Settings Secondary"},
+	})
 	waitForLatestKittyColor(t, c.viewer, colorMatcher{label: "green page2 after codec switch", match: isGreenPixel})
 }
 
@@ -168,7 +190,11 @@ func verifyExitFromSettingsModalRestoresPTY(t *testing.T, ctx context.Context, i
 
 	openOff := len(in.viewer.Output())
 	writePTYBytes(t, in.viewer, "\x1b[44;5u")
-	waitForPTYOutputAfter(t, in.viewer, openOff, "Settings")
+	waitForPTYOutputAfter(t, ptyOutputExpect{
+		viewer: in.viewer,
+		offset: openOff,
+		wants:  []string{"Settings"},
+	})
 
 	verifyDirectCtrlBackslashExitFromOpenModal(t, ctx, in)
 }
@@ -229,7 +255,11 @@ func verifySettingsPersistenceAndCLIOverride(t *testing.T, ctx context.Context, 
 	})
 	open2Off := len(v2.Output())
 	writePTYBytes(t, v2, "\x1b[44;5u")
-	waitForPTYOutputAfter(t, v2, open2Off, "‹ 2 ›", "‹ vp8 ›", "vp8", "400×220 (2x)")
+	waitForPTYOutputAfter(t, ptyOutputExpect{
+		viewer: v2,
+		offset: open2Off,
+		wants:  []string{"‹ 2 ›", "‹ vp8 ›", "vp8", "400×220 (2x)"},
+	})
 
 	writePTYBytes(t, v2, "\x1b[92;5u")
 	waitCtx2, cancel2 := context.WithTimeout(ctx, 5*time.Second)
@@ -254,12 +284,20 @@ func verifySettingsPersistenceAndCLIOverride(t *testing.T, ctx context.Context, 
 	})
 	open3Off := len(v3.Output())
 	writePTYBytes(t, v3, "\x1b[44;5u")
-	waitForPTYOutputAfter(t, v3, open3Off, "‹ 1 ›", "800×440 (1x)", "‹ vp8 ›", "vp8")
+	waitForPTYOutputAfter(t, ptyOutputExpect{
+		viewer: v3,
+		offset: open3Off,
+		wants:  []string{"‹ 1 ›", "800×440 (1x)", "‹ vp8 ›", "vp8"},
+	})
 
 	// 3. Trigger Reset to Defaults (wrap up with k -> Enter): restores defaults on disk and reconnects vp8 -> raw.
 	resetOff := len(v3.Output())
 	writePTYBytes(t, v3, "k\r")
-	waitForPTYOutputAfter(t, v3, resetOff, "‹ auto › (1x)", "‹ auto › (raw)", "Defaults restored")
+	waitForPTYOutputAfter(t, ptyOutputExpect{
+		viewer: v3,
+		offset: resetOff,
+		wants:  []string{"‹ auto › (1x)", "‹ auto › (raw)", "Defaults restored"},
+	})
 	if got := loadSettingsConfig(t, c.cfgPath); got != config.Defaults() {
 		t.Fatalf("config after Reset to Defaults = %+v, want %+v", got, config.Defaults())
 	}
@@ -303,12 +341,20 @@ func TestE2ESettingsModalRemoteQUICStatusAndToggleOverPTY(t *testing.T) {
 	// Open Settings Modal: must display QUIC (e2e-host) and QUIC Acceleration [ on ].
 	openOff := len(viewer.Output())
 	writePTYBytes(t, viewer, "\x1b[44;5u")
-	waitForPTYOutputAfter(t, viewer, openOff, "QUIC (e2e-host)", "QUIC Acceleration", "[ on ]")
+	waitForPTYOutputAfter(t, ptyOutputExpect{
+		viewer: viewer,
+		offset: openOff,
+		wants:  []string{"QUIC (e2e-host)", "QUIC Acceleration", "[ on ]"},
+	})
 
 	// Navigate to QUIC Acceleration (5 downs: Zoom -> DPR -> Quality -> Graphics -> Codec -> QUIC) and toggle off.
 	offOut := len(viewer.Output())
 	writePTYBytes(t, viewer, "jjjjj\r")
-	offTail := waitForPTYOutputAfter(t, viewer, offOut, "SSH (e2e-host)", "[ off ]")
+	offTail := waitForPTYOutputAfter(t, ptyOutputExpect{
+		viewer: viewer,
+		offset: offOut,
+		wants:  []string{"SSH (e2e-host)", "[ off ]"},
+	})
 	if strings.Contains(offTail, "Reconnecting in") {
 		t.Fatalf("QUIC toggle off unexpectedly entered backoff prompt:\n%s", offTail)
 	}
@@ -328,7 +374,11 @@ func TestE2ESettingsModalRemoteQUICStatusAndToggleOverPTY(t *testing.T) {
 	// Toggle QUIC back on via Enter: must immediately reconnect over SSH and live-upgrade to QUIC.
 	onOut := len(viewer.Output())
 	writePTYBytes(t, viewer, "\r")
-	waitForPTYOutputAfter(t, viewer, onOut, "QUIC (e2e-host)", "[ on ]")
+	waitForPTYOutputAfter(t, ptyOutputExpect{
+		viewer: viewer,
+		offset: onOut,
+		wants:  []string{"QUIC (e2e-host)", "[ on ]"},
+	})
 	shim.WaitExited(t, 5*time.Second)
 	if cfg := loadSettingsConfig(t, cfgPath); !cfg.QUIC {
 		t.Fatal("persisted config QUIC after toggle on = false, want true")

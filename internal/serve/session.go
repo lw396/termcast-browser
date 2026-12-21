@@ -33,11 +33,47 @@ type sessionStream struct {
 	keyFrameRequests <-chan struct{}
 }
 
+type sessionState struct {
+	mu      sync.Mutex
+	quality media.QualityPreset
+}
+
+func newSessionState(hello protocol.ClientHello) *sessionState {
+	quality, err := media.ParseQualityPreset(hello.Quality)
+	if err != nil {
+		quality = media.QualityBalanced
+	}
+	return &sessionState{quality: quality}
+}
+
+func (s *sessionState) currentQuality() media.QualityPreset {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.quality
+}
+
+func (s *sessionState) setQuality(preset media.QualityPreset) {
+	s.mu.Lock()
+	s.quality = preset
+	s.mu.Unlock()
+}
+
+type sessionAttachSpec struct {
+	vs      *ViewingSession
+	cdpAddr string
+	state   *sessionState
+}
+
 func (d *Daemon) serveBrowserSession(ctx context.Context, vs *ViewingSession) error {
+	state := newSessionState(vs.ClientHello)
 	for {
 		restarted := d.browser.Changed()
 		d.syncProxyUpstream()
-		err := d.attachAndStream(ctx, vs, d.browser.Endpoint())
+		err := d.attachAndStream(ctx, sessionAttachSpec{
+			vs:      vs,
+			cdpAddr: d.browser.Endpoint(),
+			state:   state,
+		})
 		if err == nil || ctx.Err() != nil {
 			return nil
 		}
@@ -50,9 +86,9 @@ func (d *Daemon) serveBrowserSession(ctx context.Context, vs *ViewingSession) er
 	}
 }
 
-func (d *Daemon) attachAndStream(ctx context.Context, vs *ViewingSession, cdpAddr string) error {
+func (d *Daemon) attachAndStream(ctx context.Context, spec sessionAttachSpec) error {
 	client := chrome.NewClientWithConfig(chrome.ClientConfig{
-		CDPAddr:        cdpAddr,
+		CDPAddr:        spec.cdpAddr,
 		Proxy:          d.proxy,
 		PreferredFocus: d.lastFocusedPage(),
 	})
@@ -61,16 +97,16 @@ func (d *Daemon) attachAndStream(ctx context.Context, vs *ViewingSession, cdpAdd
 	}
 	defer func() { _ = client.Close() }()
 
-	if err := applyInitialViewport(ctx, client, vs.ClientHello.Viewport); err != nil {
+	if err := applyInitialViewport(ctx, client, spec.vs.ClientHello.Viewport); err != nil {
 		return fmt.Errorf("%w: %w", errBrowserDisconnected, err)
 	}
-	state := client.WorkspaceState()
-	d.setLastFocusedPage(state.FocusedPageID)
-	if err := sendWorkspaceState(ctx, vs.Session, state); err != nil {
+	wsState := client.WorkspaceState()
+	d.setLastFocusedPage(wsState.FocusedPageID)
+	if err := sendWorkspaceState(ctx, spec.vs.Session, wsState); err != nil {
 		return err
 	}
 
-	stream, err := d.prepareSessionStream(ctx, vs, client)
+	stream, err := d.prepareSessionStream(ctx, spec.vs, client, spec.state)
 	if err != nil {
 		return err
 	}
@@ -78,46 +114,35 @@ func (d *Daemon) attachAndStream(ctx context.Context, vs *ViewingSession, cdpAdd
 	return d.streamSession(ctx, stream)
 }
 
-func (d *Daemon) prepareSessionStream(ctx context.Context, vs *ViewingSession, client *chrome.Client) (sessionStream, error) {
+func (d *Daemon) prepareSessionStream(ctx context.Context, vs *ViewingSession, client *chrome.Client, state *sessionState) (sessionStream, error) {
+	if state == nil {
+		state = newSessionState(vs.ClientHello)
+	}
 	width, height := resolveInitialVideoSize(vs, client)
 	codec := d.negotiatedCodec(vs)
-	initialQuality, err := media.ParseQualityPreset(vs.ClientHello.Quality)
-	if err != nil {
-		initialQuality = media.QualityBalanced
-	}
+	activeQuality := state.currentQuality()
 
 	enc, err := d.newSessionEncoder(sessionEncoderSpec{
-		codec:   codec,
-		width:   width,
-		height:  height,
-		quality: initialQuality,
+		codec: codec, width: width, height: height, quality: activeQuality,
 	})
 	if err != nil {
 		return sessionStream{}, err
 	}
 
-	bitrateCtrl := newSessionBitrateController(enc, bitrateInit{
-		width:   width,
-		height:  height,
-		quality: initialQuality,
-	})
+	bitrateCtrl := newSessionBitrateController(enc, bitrateInit{width: width, height: height, quality: activeQuality})
 	status := newSessionStatusTracker(sessionStatusSpec{
-		sess:         vs.Session,
-		codec:        codec,
-		enc:          enc,
-		bitrateCtrl:  bitrateCtrl,
-		quality:      initialQuality,
-		cdpProxyAddr: d.CDPProxyAddr(),
-		profileDir:   d.cfg.UserDataDir,
+		sess:             vs.Session,
+		codec:            codec,
+		enc:              enc,
+		bitrateCtrl:      bitrateCtrl,
+		quality:          activeQuality,
+		onQualityChanged: state.setQuality,
+		cdpProxyAddr:     d.CDPProxyAddr(),
+		profileDir:       d.cfg.UserDataDir,
 	})
 	if err := status.emitInitial(ctx); err != nil {
 		_ = enc.Close()
 		return sessionStream{}, err
-	}
-
-	var captureFormat chrome.ScreencastFormat
-	if codec == media.CodecRaw {
-		captureFormat = chrome.ScreencastFormatPNG
 	}
 	return sessionStream{
 		sess:             vs.Session,
@@ -125,9 +150,16 @@ func (d *Daemon) prepareSessionStream(ctx context.Context, vs *ViewingSession, c
 		enc:              enc,
 		bitrateCtrl:      bitrateCtrl,
 		status:           status,
-		captureFormat:    captureFormat,
+		captureFormat:    captureFormatForCodec(codec),
 		keyFrameRequests: vs.KeyFrameRequests,
 	}, nil
+}
+
+func captureFormatForCodec(codec media.Codec) chrome.ScreencastFormat {
+	if codec == media.CodecRaw {
+		return chrome.ScreencastFormatPNG
+	}
+	return ""
 }
 
 func (d *Daemon) negotiatedCodec(vs *ViewingSession) media.Codec {
@@ -141,48 +173,88 @@ func applyInitialViewport(ctx context.Context, client *chrome.Client, vp protoco
 	return client.SetViewport(ctx, vp)
 }
 
+type sessionSources struct {
+	frames      <-chan chrome.CapturedFrame
+	clipboardCh <-chan string
+	stateCh     <-chan protocol.WorkspaceState
+	unsubState  func()
+}
+
+func startSessionSources(ctx context.Context, stream sessionStream) (sessionSources, error) {
+	frames, err := stream.client.StartCaptureWithOptions(ctx, chrome.CaptureOptions{
+		Format: stream.captureFormat,
+	})
+	if err != nil {
+		return sessionSources{}, fmt.Errorf("%w: %w", errBrowserDisconnected, err)
+	}
+	clipboardCh, err := stream.client.StartClipboard(ctx)
+	if err != nil {
+		return sessionSources{}, fmt.Errorf("%w: %w", errBrowserDisconnected, err)
+	}
+	stateCh, unsubState := stream.client.WatchState()
+	return sessionSources{
+		frames:      frames,
+		clipboardCh: clipboardCh,
+		stateCh:     stateCh,
+		unsubState:  unsubState,
+	}, nil
+}
+
+type streamExitInput struct {
+	clientDone     <-chan struct{}
+	browserDropped bool
+	ctrlErr        error
+	videoErr       error
+}
+
+func classifyStreamExit(ctx context.Context, in streamExitInput) error {
+	if in.browserDropped && ctx.Err() == nil {
+		return errBrowserDisconnected
+	}
+	select {
+	case <-in.clientDone:
+		if ctx.Err() == nil {
+			return errBrowserDisconnected
+		}
+	default:
+	}
+	if errors.Is(in.ctrlErr, errBrowserDisconnected) && ctx.Err() == nil {
+		return in.ctrlErr
+	}
+	if in.videoErr != nil && ctx.Err() == nil {
+		return in.videoErr
+	}
+	return in.ctrlErr
+}
+
 func (d *Daemon) streamSession(ctx context.Context, stream sessionStream) error {
 	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	frames, err := stream.client.StartCaptureWithOptions(streamCtx, chrome.CaptureOptions{
-		Format: stream.captureFormat,
-	})
+	src, err := startSessionSources(streamCtx, stream)
 	if err != nil {
-		return fmt.Errorf("%w: %w", errBrowserDisconnected, err)
+		return err
 	}
-
-	clipboardCh, err := stream.client.StartClipboard(streamCtx)
-	if err != nil {
-		return fmt.Errorf("%w: %w", errBrowserDisconnected, err)
-	}
-
-	stateCh, unsubState := stream.client.WatchState()
-	defer unsubState()
+	defer src.unsubState()
 
 	pliCh := make(chan struct{}, 1)
 	var browserDropped atomic.Bool
 	var wg sync.WaitGroup
 	wg.Go(func() { watchBrowserDrop(streamCtx, stream.client.Done(), &browserDropped, cancel) })
-	wg.Go(func() { d.pumpWorkspaceStates(streamCtx, stream.sess, stateCh) })
-	wg.Go(func() { pumpClipboardEvents(streamCtx, stream.sess, clipboardCh) })
-
-	var onStatusCheck func(context.Context) error
-	if stream.status != nil {
-		onStatusCheck = stream.status.emitIfChanged
-	}
+	wg.Go(func() { d.pumpWorkspaceStates(streamCtx, stream.sess, src.stateCh) })
+	wg.Go(func() { pumpClipboardEvents(streamCtx, stream.sess, src.clipboardCh) })
 
 	videoErrCh := make(chan error, 1)
 	wg.Go(func() {
 		defer cancel()
 		videoErrCh <- pumpCapturedFrames(streamCtx, framePump{
 			sess:             stream.sess,
-			frames:           frames,
+			frames:           src.frames,
 			enc:              stream.enc,
 			keyFrameRequests: stream.keyFrameRequests,
 			pliRequests:      pliCh,
 			bitrateCtrl:      stream.bitrateCtrl,
-			onStatusCheck:    onStatusCheck,
+			onStatusCheck:    statusCheckFunc(stream.status),
 		})
 	})
 
@@ -194,23 +266,19 @@ func (d *Daemon) streamSession(ctx context.Context, stream sessionStream) error 
 	cancel()
 	wg.Wait()
 
-	if browserDropped.Load() && ctx.Err() == nil {
-		return errBrowserDisconnected
+	return classifyStreamExit(ctx, streamExitInput{
+		clientDone:     stream.client.Done(),
+		browserDropped: browserDropped.Load(),
+		ctrlErr:        ctrlErr,
+		videoErr:       <-videoErrCh,
+	})
+}
+
+func statusCheckFunc(status *sessionStatusTracker) func(context.Context) error {
+	if status == nil {
+		return nil
 	}
-	select {
-	case <-stream.client.Done():
-		if ctx.Err() == nil {
-			return errBrowserDisconnected
-		}
-	default:
-	}
-	if errors.Is(ctrlErr, errBrowserDisconnected) && ctx.Err() == nil {
-		return ctrlErr
-	}
-	if videoErr := <-videoErrCh; videoErr != nil && ctx.Err() == nil {
-		return videoErr
-	}
-	return ctrlErr
+	return status.emitIfChanged
 }
 
 func watchBrowserDrop(ctx context.Context, done <-chan struct{}, dropped *atomic.Bool, cancel context.CancelFunc) {
@@ -253,6 +321,33 @@ func callWithTimeout(ctx context.Context, timeout time.Duration, fn func(context
 
 func (h controlHandler) handle(ctx context.Context, msg protocol.ControlMessage) error {
 	switch msg.Type {
+	case protocol.MessageTypeMouse, protocol.MessageTypeKey, protocol.MessageTypePaste:
+		return h.handleInputControl(ctx, msg)
+	case protocol.MessageTypeResize, protocol.MessageTypeNavigate, protocol.MessageTypeTab, protocol.MessageTypeZoom:
+		return h.handlePageControl(ctx, msg)
+	case protocol.MessageTypeTakeover:
+		if msg.Takeover == nil {
+			return nil
+		}
+		return h.client.SetAgentPaused(msg.Takeover.Space, msg.Takeover.Paused)
+	case protocol.MessageTypeRequestKeyFrame:
+		select {
+		case h.pliCh <- struct{}{}:
+		default:
+		}
+		return nil
+	case protocol.MessageTypeStreamSettings:
+		if msg.StreamSettings == nil || h.status == nil {
+			return nil
+		}
+		return h.status.applyStreamSettings(ctx, *msg.StreamSettings)
+	default:
+		return nil
+	}
+}
+
+func (h controlHandler) handleInputControl(ctx context.Context, msg protocol.ControlMessage) error {
+	switch msg.Type {
 	case protocol.MessageTypeMouse:
 		if msg.Mouse == nil {
 			return nil
@@ -263,6 +358,18 @@ func (h controlHandler) handle(ctx context.Context, msg protocol.ControlMessage)
 			return nil
 		}
 		return callWithTimeout(ctx, cdpInputTimeout, func(c context.Context) error { return h.client.DispatchKey(c, *msg.Key) })
+	case protocol.MessageTypePaste:
+		if msg.Paste == nil || msg.Paste.Text == "" {
+			return nil
+		}
+		return callWithTimeout(ctx, cdpInputTimeout, func(c context.Context) error { return h.client.InsertText(c, msg.Paste.Text) })
+	default:
+		return nil
+	}
+}
+
+func (h controlHandler) handlePageControl(ctx context.Context, msg protocol.ControlMessage) error {
+	switch msg.Type {
 	case protocol.MessageTypeResize:
 		if msg.Resize == nil || msg.Resize.Width <= 0 || msg.Resize.Height <= 0 {
 			return nil
@@ -278,32 +385,11 @@ func (h controlHandler) handle(ctx context.Context, msg protocol.ControlMessage)
 			return nil
 		}
 		return callWithTimeout(ctx, cdpControlTimeout, func(c context.Context) error { return handleTabControl(c, h.client, *msg.Tab) })
-	case protocol.MessageTypeTakeover:
-		if msg.Takeover == nil {
-			return nil
-		}
-		return h.client.SetAgentPaused(msg.Takeover.Space, msg.Takeover.Paused)
-	case protocol.MessageTypePaste:
-		if msg.Paste == nil || msg.Paste.Text == "" {
-			return nil
-		}
-		return callWithTimeout(ctx, cdpInputTimeout, func(c context.Context) error { return h.client.InsertText(c, msg.Paste.Text) })
 	case protocol.MessageTypeZoom:
 		if msg.Zoom == nil {
 			return nil
 		}
 		return callWithTimeout(ctx, cdpControlTimeout, func(c context.Context) error { return h.client.Zoom(c, msg.Zoom.Action) })
-	case protocol.MessageTypeRequestKeyFrame:
-		select {
-		case h.pliCh <- struct{}{}:
-		default:
-		}
-		return nil
-	case protocol.MessageTypeStreamSettings:
-		if msg.StreamSettings == nil || h.status == nil {
-			return nil
-		}
-		return h.status.applyStreamSettings(ctx, *msg.StreamSettings)
 	default:
 		return nil
 	}

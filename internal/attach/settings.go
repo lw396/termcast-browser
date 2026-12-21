@@ -4,8 +4,11 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"sync/atomic"
 	"time"
 
+	"github.com/lw396/termcast-browser/internal/config"
+	"github.com/lw396/termcast-browser/internal/media"
 	"github.com/lw396/termcast-browser/internal/protocol"
 	"github.com/lw396/termcast-browser/internal/term"
 )
@@ -17,10 +20,69 @@ const (
 	localTargetLabel   = "local"
 )
 
+type settingsHooks struct {
+	onDPRChanged     func(float64, protocol.Viewport)
+	onQualityChanged func(string)
+	onCodecChanged   func(media.Codec)
+	onQUICChanged    func(bool)
+}
+
+type settingsState struct {
+	modal                *term.SettingsModal
+	baseTransport        string
+	targetHost           string
+	configPath           string
+	probedGraphicsMode   term.GraphicsMode
+	hooks                settingsHooks
+	reconnectRequested   atomic.Bool
+	suppressModalMouseUp atomic.Bool
+
+	prefs           config.ViewerConfig
+	savedPrefs      config.ViewerConfig
+	open            bool
+	feedbackTimer   *time.Timer
+	feedbackSeq     uint64
+	feedbackStopped bool
+	transportMode   string
+	negotiatedCodec string
+	daemonStatus    protocol.SessionStatus
+}
+
+func (c *Client) newSettingsState(setup runtimeSetup, theme term.Theme, negotiatedCodec string) settingsState {
+	modal := term.NewSettingsModal(setup.out)
+	modal.SetTheme(theme)
+	modal.SetWinSize(setup.initialWS)
+
+	baseTransport := transportModeSSH
+	targetHost := c.cfg.Host
+	if c.isLocal() {
+		baseTransport = transportModeLocal
+		targetHost = localTargetLabel
+	}
+	runtimePrefs := c.initialPreferences()
+	return settingsState{
+		modal:              modal,
+		baseTransport:      baseTransport,
+		targetHost:         targetHost,
+		configPath:         c.cfg.ConfigPath,
+		probedGraphicsMode: cmp.Or(setup.probeRes.Mode, term.GraphicsModeInline),
+		hooks: settingsHooks{
+			onDPRChanged:     c.updateDPR,
+			onQualityChanged: c.updateQuality,
+			onCodecChanged:   c.updateCodec,
+			onQUICChanged:    c.updateDisableQUIC,
+		},
+		prefs:           runtimePrefs,
+		savedPrefs:      c.initialSavedPreferences(runtimePrefs),
+		transportMode:   baseTransport,
+		negotiatedCodec: negotiatedCodec,
+	}
+}
+
 func (v *viewerRuntime) isSettingsOpen() bool {
 	v.stateMu.Lock()
 	defer v.stateMu.Unlock()
-	return v.settingsOpen
+	return v.settings.open
 }
 
 func (v *viewerRuntime) toggleSettingsModal(ctx context.Context) {
@@ -36,11 +98,11 @@ func (v *viewerRuntime) openSettingsModal() {
 	defer v.renderMu.Unlock()
 
 	v.stateMu.Lock()
-	if v.settingsOpen {
+	if v.settings.open {
 		v.stateMu.Unlock()
 		return
 	}
-	v.settingsOpen = true
+	v.settings.open = true
 	status := v.settingsStatusLocked()
 	items := v.settingsItemsLocked()
 	ws := v.effectiveWinSizeLocked()
@@ -51,21 +113,21 @@ func (v *viewerRuntime) openSettingsModal() {
 	_ = v.topBar.Render()
 	_ = v.renderer.Clear()
 
-	v.settingsModal.SetWinSize(ws)
-	v.settingsModal.SetStatus(status)
-	v.settingsModal.SetItems(items)
-	_ = v.settingsModal.Render()
+	v.settings.modal.SetWinSize(ws)
+	v.settings.modal.SetStatus(status)
+	v.settings.modal.SetItems(items)
+	_ = v.settings.modal.Render()
 }
 
 func (v *viewerRuntime) closeSettingsModal(ctx context.Context) {
 	v.renderMu.Lock()
 	v.stateMu.Lock()
-	if !v.settingsOpen {
+	if !v.settings.open {
 		v.stateMu.Unlock()
 		v.renderMu.Unlock()
 		return
 	}
-	v.settingsOpen = false
+	v.settings.open = false
 	v.cancelSettingsFeedbackLocked()
 	ws := v.effectiveWinSizeLocked()
 	frame := v.lastFrame
@@ -76,11 +138,7 @@ func (v *viewerRuntime) closeSettingsModal(ctx context.Context) {
 	}
 	v.stateMu.Unlock()
 
-	v.settingsModal.ClearFeedback()
-	v.parser.SetModalMode(false)
-	v.topBar.SetFocus(term.FocusCanvas)
-	_ = v.topBar.Render()
-	_ = term.ClearCanvas(v.out, v.theme, ws)
+	v.teardownSettingsModalLocked(ws)
 	if frame != nil {
 		_ = v.renderFrameWithTransformLocked(frame, tr, isAgent)
 	}
@@ -96,16 +154,20 @@ func (v *viewerRuntime) closeSettingsModalForDisconnect() {
 	defer v.renderMu.Unlock()
 
 	v.stateMu.Lock()
-	if !v.settingsOpen {
+	if !v.settings.open {
 		v.stateMu.Unlock()
 		return
 	}
-	v.settingsOpen = false
+	v.settings.open = false
 	v.cancelSettingsFeedbackLocked()
 	ws := v.effectiveWinSizeLocked()
 	v.stateMu.Unlock()
 
-	v.settingsModal.ClearFeedback()
+	v.teardownSettingsModalLocked(ws)
+}
+
+func (v *viewerRuntime) teardownSettingsModalLocked(ws term.WinSize) {
+	v.settings.modal.ClearFeedback()
 	v.parser.SetModalMode(false)
 	v.topBar.SetFocus(term.FocusCanvas)
 	_ = v.topBar.Render()
@@ -117,20 +179,13 @@ func (v *viewerRuntime) onQUICUpgraded() {
 	defer v.renderMu.Unlock()
 
 	v.stateMu.Lock()
-	v.transportMode = transportModeQUIC
-	open := v.settingsOpen
-	status := v.settingsStatusLocked()
-	items := v.settingsItemsLocked()
-	ws := v.effectiveWinSizeLocked()
+	v.settings.transportMode = transportModeQUIC
+	open := v.settings.open
 	v.stateMu.Unlock()
 
-	if !open {
-		return
+	if open {
+		v.refreshSettingsModalLocked()
 	}
-	v.settingsModal.SetWinSize(ws)
-	v.settingsModal.SetStatus(status)
-	v.settingsModal.SetItems(items)
-	_ = v.settingsModal.Render()
 }
 
 func (v *viewerRuntime) applySessionStatus(status protocol.SessionStatus) {
@@ -138,8 +193,8 @@ func (v *viewerRuntime) applySessionStatus(status protocol.SessionStatus) {
 	defer v.renderMu.Unlock()
 
 	v.stateMu.Lock()
-	v.daemonStatus = status
-	open := v.settingsOpen
+	v.settings.daemonStatus = status
+	open := v.settings.open
 	v.stateMu.Unlock()
 
 	if open {
@@ -155,7 +210,7 @@ func (v *viewerRuntime) refreshSettingsModal() {
 
 func (v *viewerRuntime) refreshSettingsModalLocked() {
 	v.stateMu.Lock()
-	open := v.settingsOpen
+	open := v.settings.open
 	if !open {
 		v.stateMu.Unlock()
 		return
@@ -165,10 +220,10 @@ func (v *viewerRuntime) refreshSettingsModalLocked() {
 	ws := v.effectiveWinSizeLocked()
 	v.stateMu.Unlock()
 
-	v.settingsModal.SetWinSize(ws)
-	v.settingsModal.SetStatus(status)
-	v.settingsModal.SetItems(items)
-	_ = v.settingsModal.Render()
+	v.settings.modal.SetWinSize(ws)
+	v.settings.modal.SetStatus(status)
+	v.settings.modal.SetItems(items)
+	_ = v.settings.modal.Render()
 }
 
 func (v *viewerRuntime) handleSettingsInputEvent(ctx context.Context, ev term.InputEvent) {
@@ -177,29 +232,29 @@ func (v *viewerRuntime) handleSettingsInputEvent(ctx context.Context, ev term.In
 		return
 	}
 	if ev.Mouse != nil {
-		act := v.settingsModal.HandleMouse(*ev.Mouse)
+		act := v.settings.modal.HandleMouse(*ev.Mouse)
 		if act.Kind == term.SettingsActionClose && ev.Mouse.Action == protocol.MouseDown {
-			v.suppressModalMouseUp.Store(true)
+			v.settings.suppressModalMouseUp.Store(true)
 		}
 		v.applySettingsAction(ctx, act)
 		return
 	}
 	if ev.Control != nil && ev.Control.Type == protocol.MessageTypeKey && ev.Control.Key != nil {
-		v.applySettingsAction(ctx, v.settingsModal.HandleKey(*ev.Control.Key))
+		v.applySettingsAction(ctx, v.settings.modal.HandleKey(*ev.Control.Key))
 	}
 }
 
 func (v *viewerRuntime) setSettingsFeedback(text string, isError bool) {
-	v.settingsModal.SetFeedback(text, isError)
+	v.settings.modal.SetFeedback(text, isError)
 
 	v.stateMu.Lock()
 	defer v.stateMu.Unlock()
 	v.cancelSettingsFeedbackLocked()
-	if isError || v.feedbackStopped {
+	if isError || v.settings.feedbackStopped {
 		return
 	}
-	seq := v.feedbackSeq
-	v.feedbackTimer = time.AfterFunc(defaultToastDuration, func() {
+	seq := v.settings.feedbackSeq
+	v.settings.feedbackTimer = time.AfterFunc(defaultToastDuration, func() {
 		v.clearSettingsFeedbackIfCurrent(seq)
 	})
 }
@@ -209,31 +264,31 @@ func (v *viewerRuntime) clearSettingsFeedbackIfCurrent(seq uint64) {
 	defer v.renderMu.Unlock()
 
 	v.stateMu.Lock()
-	if v.feedbackStopped || v.feedbackSeq != seq {
+	if v.settings.feedbackStopped || v.settings.feedbackSeq != seq {
 		v.stateMu.Unlock()
 		return
 	}
-	open := v.settingsOpen
-	v.feedbackTimer = nil
+	open := v.settings.open
+	v.settings.feedbackTimer = nil
 	v.stateMu.Unlock()
 
-	v.settingsModal.ClearFeedback()
+	v.settings.modal.ClearFeedback()
 	if open {
 		v.refreshSettingsModalLocked()
 	}
 }
 
 func (v *viewerRuntime) cancelSettingsFeedbackLocked() {
-	v.feedbackSeq++
-	if v.feedbackTimer != nil {
-		v.feedbackTimer.Stop()
-		v.feedbackTimer = nil
+	v.settings.feedbackSeq++
+	if v.settings.feedbackTimer != nil {
+		v.settings.feedbackTimer.Stop()
+		v.settings.feedbackTimer = nil
 	}
 }
 
 func (v *viewerRuntime) stopSettingsFeedback() {
 	v.stateMu.Lock()
-	v.feedbackStopped = true
+	v.settings.feedbackStopped = true
 	v.cancelSettingsFeedbackLocked()
 	v.stateMu.Unlock()
 }
@@ -243,10 +298,10 @@ func (v *viewerRuntime) shouldSwallowModalMouseUp(msg protocol.ControlMessage) b
 		return false
 	}
 	if msg.Mouse.Action == protocol.MouseUp {
-		return v.suppressModalMouseUp.CompareAndSwap(true, false)
+		return v.settings.suppressModalMouseUp.CompareAndSwap(true, false)
 	}
 	if msg.Mouse.Action == protocol.MouseDown {
-		v.suppressModalMouseUp.Store(false)
+		v.settings.suppressModalMouseUp.Store(false)
 	}
 	return false
 }
@@ -256,21 +311,21 @@ func (v *viewerRuntime) settingsStatusLocked() term.SettingsStatus {
 	if dpr <= 0 {
 		dpr = term.ResolveDPR(v.winSize, v.dprOverride)
 	}
-	codec := cmp.Or(v.daemonStatus.Codec, v.negotiatedCodec)
+	codec := cmp.Or(v.settings.daemonStatus.Codec, v.settings.negotiatedCodec)
 	return term.SettingsStatus{
-		Transport:      cmp.Or(v.transportMode, v.baseTransport),
-		Target:         v.targetHost,
+		Transport:      cmp.Or(v.settings.transportMode, v.settings.baseTransport),
+		Target:         v.settings.targetHost,
 		Codec:          codec,
-		Encoder:        v.daemonStatus.Encoder,
-		BitrateKbps:    v.daemonStatus.BitrateKbps,
+		Encoder:        v.settings.daemonStatus.Encoder,
+		BitrateKbps:    v.settings.daemonStatus.BitrateKbps,
 		CanvasWidth:    v.canvasW,
 		CanvasHeight:   v.canvasH,
 		ViewportWidth:  v.viewport.Width,
 		ViewportHeight: v.viewport.Height,
 		EffectiveDPR:   dpr,
 		GraphicsMode:   v.renderer.Mode(),
-		CDPProxyAddr:   v.daemonStatus.CDPProxyAddr,
-		ProfileDir:     v.daemonStatus.ProfileDir,
+		CDPProxyAddr:   v.settings.daemonStatus.CDPProxyAddr,
+		ProfileDir:     v.settings.daemonStatus.ProfileDir,
 		Workspace:      formatWorkspaceLabel(v.focusedPage),
 	}
 }

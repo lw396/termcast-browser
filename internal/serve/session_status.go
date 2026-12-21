@@ -11,23 +11,25 @@ import (
 )
 
 type sessionStatusSpec struct {
-	sess         transport.Session
-	codec        media.Codec
-	enc          media.Encoder
-	bitrateCtrl  *media.BitrateController
-	quality      media.QualityPreset
-	cdpProxyAddr string
-	profileDir   string
+	sess             transport.Session
+	codec            media.Codec
+	enc              media.Encoder
+	bitrateCtrl      *media.BitrateController
+	quality          media.QualityPreset
+	onQualityChanged func(media.QualityPreset)
+	cdpProxyAddr     string
+	profileDir       string
 }
 
 type sessionStatusTracker struct {
-	sess          transport.Session
-	codec         media.Codec
-	enc           media.Encoder
-	bitrateCtrl   *media.BitrateController
-	bitrateSetter media.BitrateSetter
-	cdpProxyAddr  string
-	profileDir    string
+	sess             transport.Session
+	codec            media.Codec
+	enc              media.Encoder
+	bitrateCtrl      *media.BitrateController
+	bitrateSetter    media.BitrateSetter
+	onQualityChanged func(media.QualityPreset)
+	cdpProxyAddr     string
+	profileDir       string
 
 	mu      sync.Mutex
 	quality media.QualityPreset
@@ -44,14 +46,15 @@ func newSessionStatusTracker(spec sessionStatusSpec) *sessionStatusTracker {
 	}
 	setter, _ := spec.enc.(media.BitrateSetter)
 	return &sessionStatusTracker{
-		sess:          spec.sess,
-		codec:         spec.codec,
-		enc:           spec.enc,
-		bitrateCtrl:   spec.bitrateCtrl,
-		bitrateSetter: setter,
-		cdpProxyAddr:  spec.cdpProxyAddr,
-		profileDir:    spec.profileDir,
-		quality:       quality,
+		sess:             spec.sess,
+		codec:            spec.codec,
+		enc:              spec.enc,
+		bitrateCtrl:      spec.bitrateCtrl,
+		bitrateSetter:    setter,
+		onQualityChanged: spec.onQualityChanged,
+		cdpProxyAddr:     spec.cdpProxyAddr,
+		profileDir:       spec.profileDir,
+		quality:          quality,
 	}
 }
 
@@ -117,6 +120,9 @@ func (t *sessionStatusTracker) applyStreamSettings(ctx context.Context, settings
 	t.mu.Lock()
 	t.quality = preset
 	t.mu.Unlock()
+	if t.onQualityChanged != nil {
+		t.onQualityChanged(preset)
+	}
 
 	if t.bitrateCtrl != nil {
 		if target, changed := t.bitrateCtrl.SetQuality(preset); changed && t.bitrateSetter != nil {

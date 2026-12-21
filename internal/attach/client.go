@@ -50,28 +50,29 @@ type liveStderrStopper interface {
 }
 
 type Config struct {
-	Host            string
-	SSHBin          string
-	RemoteBin       string
-	SocketPath      string
-	ConfigPath      string
-	Preferences     config.ViewerConfig
-	Codec           media.Codec
-	DPR             float64
-	GraphicsMode    term.GraphicsMode
-	Quality         string
-	Viewport        protocol.Viewport
-	FFmpegBin       string
-	NoAutoInstall   bool
-	QUICDialTimeout time.Duration
-	DisableQUIC     bool
-	Reconnect       ReconnectPolicy
-	Stdin           io.Reader
-	Stdout          io.Writer
-	LiveStderr      io.Writer
-	WinSize         WinSizeSource
-	BeforeConnect   func(ctx context.Context) error
-	DialLocal       func(ctx context.Context) (io.ReadWriteCloser, error)
+	Host             string
+	SSHBin           string
+	RemoteBin        string
+	SocketPath       string
+	ConfigPath       string
+	Preferences      config.ViewerConfig
+	SavedPreferences config.ViewerConfig
+	Codec            media.Codec
+	DPR              float64
+	GraphicsMode     term.GraphicsMode
+	Quality          string
+	Viewport         protocol.Viewport
+	FFmpegBin        string
+	NoAutoInstall    bool
+	QUICDialTimeout  time.Duration
+	DisableQUIC      bool
+	Reconnect        ReconnectPolicy
+	Stdin            io.Reader
+	Stdout           io.Writer
+	LiveStderr       io.Writer
+	WinSize          WinSizeSource
+	BeforeConnect    func(ctx context.Context) error
+	DialLocal        func(ctx context.Context) (io.ReadWriteCloser, error)
 }
 
 type Client struct {
@@ -244,6 +245,18 @@ type runtimeSetup struct {
 	initialWS term.WinSize
 }
 
+func startRuntimeInputs(uiCtx context.Context, setup runtimeSetup) (<-chan inputChunk, <-chan term.WinSize) {
+	var inputChunks <-chan inputChunk
+	if setup.probeRes.Input != nil {
+		inputChunks = startInputReader(uiCtx, setup.probeRes.Input)
+	}
+	var resizeCh <-chan term.WinSize
+	if setup.winSrc != nil {
+		resizeCh, _ = setup.winSrc.Watch(uiCtx)
+	}
+	return inputChunks, resizeCh
+}
+
 func (c *Client) buildViewerRuntime(uiCtx context.Context, setup runtimeSetup) *viewerRuntime {
 	parser := term.NewInputParser()
 	parser.SetWinSize(setup.initialWS)
@@ -255,66 +268,36 @@ func (c *Client) buildViewerRuntime(uiCtx context.Context, setup runtimeSetup) *
 	topBar.SetTheme(theme)
 	setup.renderer.SetCursorRestore(topBar.CursorSequence)
 
-	settingsModal := term.NewSettingsModal(setup.out)
-	settingsModal.SetTheme(theme)
-	settingsModal.SetWinSize(setup.initialWS)
-
-	var inputChunks <-chan inputChunk
-	if setup.probeRes.Input != nil {
-		inputChunks = startInputReader(uiCtx, setup.probeRes.Input)
-	}
-	var resizeCh <-chan term.WinSize
-	if setup.winSrc != nil {
-		resizeCh, _ = setup.winSrc.Watch(uiCtx)
-	}
+	inputChunks, resizeCh := startRuntimeInputs(uiCtx, setup)
 
 	c.mu.Lock()
-	vp := c.cfg.Viewport
-	codec := c.serverHello.Codec
+	vp, codec := c.cfg.Viewport, c.serverHello.Codec
 	c.mu.Unlock()
-
-	baseTransport := transportModeSSH
-	targetHost := c.cfg.Host
-	if c.isLocal() {
-		baseTransport = transportModeLocal
-		targetHost = localTargetLabel
-	}
 
 	physW, physH := setup.initialWS.CanvasPhysicalSize(term.TopBarRows)
 	if physW <= 0 || physH <= 0 {
 		physW, physH = vp.Width, vp.Height
 	}
 	rt := &viewerRuntime{
-		sess:               c.Session(),
-		dec:                setup.dec,
-		renderer:           setup.renderer,
-		topBar:             topBar,
-		settingsModal:      settingsModal,
-		theme:              theme,
-		toast:              newToastController(topBar),
-		parser:             parser,
-		inputChunks:        inputChunks,
-		resizeCh:           resizeCh,
-		out:                setup.out,
-		baseTransport:      baseTransport,
-		targetHost:         targetHost,
-		configPath:         c.cfg.ConfigPath,
-		probedGraphicsMode: cmp.Or(setup.probeRes.Mode, term.GraphicsModeInline),
-		onDPRChanged:       c.updateDPR,
-		onQualityChanged:   c.updateQuality,
-		onCodecChanged:     c.updateCodec,
-		onQUICChanged:      c.updateDisableQUIC,
-		transportMode:      baseTransport,
-		negotiatedCodec:    codec,
-		winSize:            setup.initialWS,
-		dprOverride:        c.cfg.DPR,
-		prefs:              c.initialPreferences(),
-		canvasW:            physW,
-		canvasH:            physH,
-		viewport:           vp,
-		reconnect:          c.reconnectSession,
-		acceptSession:      c.setActiveSession,
-		reconnectPolicy:    c.cfg.Reconnect,
+		sess:            c.Session(),
+		dec:             setup.dec,
+		renderer:        setup.renderer,
+		topBar:          topBar,
+		theme:           theme,
+		toast:           newToastController(topBar),
+		parser:          parser,
+		inputChunks:     inputChunks,
+		resizeCh:        resizeCh,
+		out:             setup.out,
+		settings:        c.newSettingsState(setup, theme, codec),
+		winSize:         setup.initialWS,
+		dprOverride:     c.cfg.DPR,
+		canvasW:         physW,
+		canvasH:         physH,
+		viewport:        vp,
+		reconnect:       c.reconnectSession,
+		acceptSession:   c.setActiveSession,
+		reconnectPolicy: c.cfg.Reconnect,
 	}
 	rt.quicUpgrade = c.quicUpgradeFunc(rt.onQUICUpgraded)
 	rt.syncInputTransform()
@@ -454,11 +437,6 @@ func (c *Client) negotiatedCodec() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.serverHello.Codec
-}
-
-func (c *Client) preferredCodecs() []string {
-	primary := cmp.Or(c.mutableSettings().codec, media.DefaultCodecForMode(c.isLocal()))
-	return media.PreferredCodecs(primary)
 }
 
 func (c *Client) performHandshake(ctx context.Context, conn io.ReadWriteCloser, vp protocol.Viewport) (protocol.ServerHello, error) {

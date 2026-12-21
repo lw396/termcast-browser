@@ -90,12 +90,6 @@ type SendObservation struct {
 	DroppedFrames uint64
 }
 
-type bitrateBounds struct {
-	refKbps int
-	minKbps int
-	maxKbps int
-}
-
 func ViewportBaseBitrateKbps(width, height int) int {
 	return ViewportBaseBitrateKbpsForQuality(width, height, QualityBalanced)
 }
@@ -105,15 +99,10 @@ func ViewportBaseBitrateKbpsForQuality(width, height int, quality QualityPreset)
 	if err != nil {
 		preset = QualityBalanced
 	}
-	p := profileForQuality(preset)
-	return viewportBitrateInBounds(width, height, bitrateBounds{
-		refKbps: p.refKbps,
-		minKbps: p.minKbps,
-		maxKbps: p.maxKbps,
-	})
+	return viewportBitrateInBounds(width, height, profileForQuality(preset))
 }
 
-func viewportBitrateInBounds(width, height int, bounds bitrateBounds) int {
+func viewportBitrateInBounds(width, height int, bounds qualityProfile) int {
 	ref := cmp.Or(bounds.refKbps, defaultBitrateKbps)
 	if width <= 0 || height <= 0 {
 		return clampInt(ref, bounds.minKbps, bounds.maxKbps)
@@ -140,7 +129,7 @@ type BitrateController struct {
 
 func NewBitrateController(cfg BitrateConfig, width, height int) *BitrateController {
 	norm := normalizeBitrateConfig(cfg)
-	base := viewportBitrateInBounds(width, height, bitrateBounds{
+	base := viewportBitrateInBounds(width, height, qualityProfile{
 		refKbps: norm.profile.refKbps,
 		minKbps: norm.cfg.MinKbps,
 		maxKbps: norm.cfg.MaxKbps,
@@ -184,7 +173,7 @@ func (c *BitrateController) SetQuality(preset QualityPreset) (int, bool) {
 	c.cfg.Quality = parsed
 	c.cfg.MinKbps = profile.minKbps
 	c.cfg.MaxKbps = profile.maxKbps
-	c.baseKbps = viewportBitrateInBounds(c.width, c.height, bitrateBounds{
+	c.baseKbps = viewportBitrateInBounds(c.width, c.height, qualityProfile{
 		refKbps: c.refKbps,
 		minKbps: c.cfg.MinKbps,
 		maxKbps: c.cfg.MaxKbps,
@@ -229,7 +218,7 @@ func (c *BitrateController) applyViewportChange(obs SendObservation, now time.Ti
 
 	c.width = obs.Width
 	c.height = obs.Height
-	c.baseKbps = viewportBitrateInBounds(obs.Width, obs.Height, bitrateBounds{
+	c.baseKbps = viewportBitrateInBounds(obs.Width, obs.Height, qualityProfile{
 		refKbps: c.refKbps,
 		minKbps: c.cfg.MinKbps,
 		maxKbps: c.cfg.MaxKbps,

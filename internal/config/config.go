@@ -21,9 +21,9 @@ const (
 
 	Auto = "auto"
 
-	QualityLow      = "low"
-	QualityBalanced = "balanced"
-	QualityHigh     = "high"
+	QualityLow      = string(media.QualityLow)
+	QualityBalanced = string(media.QualityBalanced)
+	QualityHigh     = string(media.QualityHigh)
 
 	GraphicsModeAuto   = "auto"
 	GraphicsModeSHM    = "shm"
@@ -242,15 +242,11 @@ func normalizeCodec(raw string) (string, error) {
 }
 
 func normalizeQuality(raw string) (string, error) {
-	trimmed := strings.ToLower(strings.TrimSpace(raw))
-	switch trimmed {
-	case "", QualityBalanced:
-		return QualityBalanced, nil
-	case QualityLow, QualityHigh:
-		return trimmed, nil
-	default:
+	preset, err := media.ParseQualityPreset(raw)
+	if err != nil {
 		return "", fmt.Errorf("config: unsupported quality %q", raw)
 	}
+	return string(preset), nil
 }
 
 func normalizeGraphicsMode(raw string) (string, error) {

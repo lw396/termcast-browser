@@ -174,18 +174,24 @@ func StartLocalAttachPTY(ctx context.Context, h *Harness, opts LocalAttachPTYOpt
 	})
 }
 
-func waitForPTYOutputAfter(t *testing.T, viewer *PTYProcess, offset int, wants ...string) string {
+type ptyOutputExpect struct {
+	viewer *PTYProcess
+	offset int
+	wants  []string
+}
+
+func waitForPTYOutputAfter(t *testing.T, expect ptyOutputExpect) string {
 	t.Helper()
 	var matched string
 	waitForCondition(t, 12*time.Second, func() error {
-		out := viewer.Output()
-		if len(out) < offset {
-			return fmt.Errorf("output len %d < offset %d", len(out), offset)
+		out := expect.viewer.Output()
+		if len(out) < expect.offset {
+			return fmt.Errorf("output len %d < offset %d", len(out), expect.offset)
 		}
-		tail := out[offset:]
-		for _, want := range wants {
+		tail := out[expect.offset:]
+		for _, want := range expect.wants {
 			if !strings.Contains(tail, want) {
-				return fmt.Errorf("PTY output after offset %d missing %q (tail %d bytes)", offset, want, len(tail))
+				return fmt.Errorf("PTY output after offset %d missing %q (tail %d bytes)", expect.offset, want, len(tail))
 			}
 		}
 		matched = tail

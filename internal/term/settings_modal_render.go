@@ -464,37 +464,28 @@ func (m *SettingsModal) renderFooterRowLocked(buf *bytes.Buffer, innerW int) {
 
 func (m *SettingsModal) buildBodyRowsLocked(innerW int) []modalBodyRow {
 	s := m.status
-	transportVal := formatTransportTarget(s)
-	codecVal := formatCodecEncoder(s)
-	bitrateVal := formatBitrate(s)
-	canvasVal := formatDimensions(s.CanvasWidth, s.CanvasHeight, " px")
-	viewportVal := formatViewportDPR(s)
-	graphicsVal := cmp.Or(string(s.GraphicsMode), modalEmptyValue)
-	workspaceVal := cmp.Or(s.Workspace, modalEmptyValue)
-	cdpVal := cmp.Or(s.CDPProxyAddr, modalEmptyValue)
-	profileVal := cmp.Or(s.ProfileDir, modalEmptyValue)
+	fields := []statusField{
+		{"Transport", formatTransportTarget(s)},
+		{"Workspace", cmp.Or(s.Workspace, modalEmptyValue)},
+		{"Codec", formatCodecEncoder(s)},
+		{"Bitrate", formatBitrate(s)},
+		{"Canvas", formatDimensions(s.CanvasWidth, s.CanvasHeight, " px")},
+		{"Viewport", formatViewportDPR(s)},
+		{"Graphics", cmp.Or(string(s.GraphicsMode), modalEmptyValue)},
+		{"CDP Proxy", cmp.Or(s.CDPProxyAddr, modalEmptyValue)},
+		{"Data Dir", cmp.Or(s.ProfileDir, modalEmptyValue)},
+	}
 
 	var rows []modalBodyRow
 	if innerW >= modalTwoColMinInnerW {
-		rows = append(rows,
-			modalBodyRow{kind: modalRowStatusPair, left: statusField{"Transport", transportVal}, right: statusField{"Workspace", workspaceVal}},
-			modalBodyRow{kind: modalRowStatusPair, left: statusField{"Codec", codecVal}, right: statusField{"Bitrate", bitrateVal}},
-			modalBodyRow{kind: modalRowStatusPair, left: statusField{"Canvas", canvasVal}, right: statusField{"Viewport", viewportVal}},
-			modalBodyRow{kind: modalRowStatusPair, left: statusField{"Graphics", graphicsVal}, right: statusField{"CDP Proxy", cdpVal}},
-			modalBodyRow{kind: modalRowStatusSingle, left: statusField{"Data Dir", profileVal}},
-		)
+		for i := 0; i+1 < len(fields); i += 2 {
+			rows = append(rows, modalBodyRow{kind: modalRowStatusPair, left: fields[i], right: fields[i+1]})
+		}
+		rows = append(rows, modalBodyRow{kind: modalRowStatusSingle, left: fields[len(fields)-1]})
 	} else {
-		rows = append(rows,
-			modalBodyRow{kind: modalRowStatusSingle, left: statusField{"Transport", transportVal}},
-			modalBodyRow{kind: modalRowStatusSingle, left: statusField{"Codec", codecVal}},
-			modalBodyRow{kind: modalRowStatusSingle, left: statusField{"Bitrate", bitrateVal}},
-			modalBodyRow{kind: modalRowStatusSingle, left: statusField{"Canvas", canvasVal}},
-			modalBodyRow{kind: modalRowStatusSingle, left: statusField{"Viewport", viewportVal}},
-			modalBodyRow{kind: modalRowStatusSingle, left: statusField{"Graphics", graphicsVal}},
-			modalBodyRow{kind: modalRowStatusSingle, left: statusField{"Workspace", workspaceVal}},
-			modalBodyRow{kind: modalRowStatusSingle, left: statusField{"CDP Proxy", cdpVal}},
-			modalBodyRow{kind: modalRowStatusSingle, left: statusField{"Data Dir", profileVal}},
-		)
+		for _, f := range fields {
+			rows = append(rows, modalBodyRow{kind: modalRowStatusSingle, left: f})
+		}
 	}
 
 	if len(m.items) > 0 {
@@ -503,6 +494,5 @@ func (m *SettingsModal) buildBodyRowsLocked(innerW int) []modalBodyRow {
 			rows = append(rows, modalBodyRow{kind: modalRowItem, itemIdx: i})
 		}
 	}
-	rows = append(rows, modalBodyRow{kind: modalRowFooter})
-	return rows
+	return append(rows, modalBodyRow{kind: modalRowFooter})
 }

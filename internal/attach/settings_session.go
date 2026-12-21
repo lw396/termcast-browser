@@ -18,30 +18,35 @@ const (
 	settingsItemReset = "reset"
 )
 
-var codecChoices = []string{
-	config.Auto,
-	string(media.CodecRaw),
-	string(media.CodecH264),
-	string(media.CodecVP8),
+var codecChoiceSpec = optionChoiceSpec{
+	options: []string{
+		config.Auto,
+		string(media.CodecRaw),
+		string(media.CodecH264),
+		string(media.CodecVP8),
+	},
+	defaultVal: config.Auto,
 }
 
 func (v *viewerRuntime) isLocalSession() bool {
-	return v.baseTransport == transportModeLocal
+	return v.settings.baseTransport == transportModeLocal
 }
 
 func (v *viewerRuntime) handleCodecSettingsAction(kind term.SettingsActionKind) {
 	v.stateMu.Lock()
-	nextCodec := nextCodecChoice(v.prefs.Codec, kind)
-	v.prefs.Codec = nextCodec
-	prefs := v.prefs
-	configPath := v.configPath
-	curCodec := cmp.Or(v.daemonStatus.Codec, v.negotiatedCodec)
+	nextCodec := nextOptionChoice(codecChoiceSpec, v.settings.prefs.Codec, kind)
+	v.settings.prefs.Codec = nextCodec
+	v.settings.savedPrefs.Codec = nextCodec
+	runtimePrefs := v.settings.prefs
+	savedPrefs := v.settings.savedPrefs
+	configPath := v.settings.configPath
+	curCodec := cmp.Or(v.settings.daemonStatus.Codec, v.settings.negotiatedCodec)
 	v.stateMu.Unlock()
 
-	if v.onCodecChanged != nil {
-		v.onCodecChanged(prefs.EffectiveCodec())
+	if v.settings.hooks.onCodecChanged != nil {
+		v.settings.hooks.onCodecChanged(runtimePrefs.EffectiveCodec())
 	}
-	v.persistPreferences(configPath, prefs)
+	v.persistPreferences(configPath, savedPrefs)
 
 	target := resolveEffectiveCodec(nextCodec, v.isLocalSession())
 	if v.reconnect != nil && curCodec != "" && string(target) != curCodec {
@@ -53,24 +58,25 @@ func (v *viewerRuntime) handleCodecSettingsAction(kind term.SettingsActionKind) 
 
 func (v *viewerRuntime) handleQUICSettingsAction(kind term.SettingsActionKind) {
 	v.stateMu.Lock()
-	nextQUIC := !v.prefs.QUIC
+	nextQUIC := !v.settings.prefs.QUIC
 	if kind == term.SettingsActionReset {
 		nextQUIC = true
 	}
-	if nextQUIC == v.prefs.QUIC {
+	if nextQUIC == v.settings.prefs.QUIC {
 		v.stateMu.Unlock()
 		v.refreshSettingsModal()
 		return
 	}
-	v.prefs.QUIC = nextQUIC
-	prefs := v.prefs
-	configPath := v.configPath
+	v.settings.prefs.QUIC = nextQUIC
+	v.settings.savedPrefs.QUIC = nextQUIC
+	savedPrefs := v.settings.savedPrefs
+	configPath := v.settings.configPath
 	v.stateMu.Unlock()
 
-	if v.onQUICChanged != nil {
-		v.onQUICChanged(!nextQUIC)
+	if v.settings.hooks.onQUICChanged != nil {
+		v.settings.hooks.onQUICChanged(!nextQUIC)
 	}
-	v.persistPreferences(configPath, prefs)
+	v.persistPreferences(configPath, savedPrefs)
 
 	if v.reconnect != nil && !v.isLocalSession() {
 		v.triggerSettingsReconnect()
@@ -123,14 +129,15 @@ func (v *viewerRuntime) resetPreferencesState() (resetSnapshot, string) {
 		ws:          v.winSize,
 		prevVP:      v.viewport,
 		prevDPR:     v.dprOverride,
-		prevQuality: v.prefs.Quality,
-		prevQUIC:    v.prefs.QUIC,
-		curCodec:    cmp.Or(v.daemonStatus.Codec, v.negotiatedCodec),
-		probedGfx:   cmp.Or(v.probedGraphicsMode, term.GraphicsModeInline),
+		prevQuality: v.settings.prefs.Quality,
+		prevQUIC:    v.settings.prefs.QUIC,
+		curCodec:    cmp.Or(v.settings.daemonStatus.Codec, v.settings.negotiatedCodec),
+		probedGfx:   cmp.Or(v.settings.probedGraphicsMode, term.GraphicsModeInline),
 	}
-	v.prefs = def
+	v.settings.prefs = def
+	v.settings.savedPrefs = def
 	v.dprOverride = 0
-	return snap, v.configPath
+	return snap, v.settings.configPath
 }
 
 func (v *viewerRuntime) persistResetDefaults(configPath string) {
@@ -144,17 +151,17 @@ func (v *viewerRuntime) persistResetDefaults(configPath string) {
 }
 
 func (v *viewerRuntime) syncResetClientConfig(def config.ViewerConfig, vp protocol.Viewport) {
-	if v.onDPRChanged != nil {
-		v.onDPRChanged(0, vp)
+	if v.settings.hooks.onDPRChanged != nil {
+		v.settings.hooks.onDPRChanged(0, vp)
 	}
-	if v.onQualityChanged != nil {
-		v.onQualityChanged(def.Quality)
+	if v.settings.hooks.onQualityChanged != nil {
+		v.settings.hooks.onQualityChanged(def.Quality)
 	}
-	if v.onCodecChanged != nil {
-		v.onCodecChanged(def.EffectiveCodec())
+	if v.settings.hooks.onCodecChanged != nil {
+		v.settings.hooks.onCodecChanged(def.EffectiveCodec())
 	}
-	if v.onQUICChanged != nil {
-		v.onQUICChanged(!def.QUIC)
+	if v.settings.hooks.onQUICChanged != nil {
+		v.settings.hooks.onQUICChanged(!def.QUIC)
 	}
 }
 
@@ -185,7 +192,7 @@ func (v *viewerRuntime) sendResetHotControls(ctx context.Context, snap resetSnap
 }
 
 func (v *viewerRuntime) triggerSettingsReconnect() {
-	v.settingsReconnect.Store(true)
+	v.settings.reconnectRequested.Store(true)
 	_ = v.sess.Close()
 }
 
@@ -227,19 +234,6 @@ func resetSettingsItem() term.SettingsItem {
 		ID:    settingsItemReset,
 		Label: "Reset to Defaults",
 		Kind:  term.SettingsItemAction,
-	}
-}
-
-func nextCodecChoice(current string, kind term.SettingsActionKind) string {
-	switch kind {
-	case term.SettingsActionReset:
-		return config.Auto
-	case term.SettingsActionPrev:
-		return stepOption(codecChoices, current, -1)
-	case term.SettingsActionNext, term.SettingsActionActivate:
-		return stepOption(codecChoices, current, 1)
-	default:
-		return cmp.Or(current, config.Auto)
 	}
 }
 
