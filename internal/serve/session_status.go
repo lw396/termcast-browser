@@ -19,6 +19,7 @@ type sessionStatusSpec struct {
 	enc              media.Encoder
 	bitrateCtrl      *media.BitrateController
 	adaptive         *sessionAdaptive
+	slowLoop         *slowLoopController
 	quality          media.QualityPreset
 	onQualityChanged func(media.QualityPreset)
 	cdpProxyAddr     string
@@ -34,6 +35,7 @@ type sessionStatusTracker struct {
 	enc              media.Encoder
 	bitrateCtrl      *media.BitrateController
 	adaptive         *sessionAdaptive
+	slowLoop         *slowLoopController
 	bitrateSetter    media.BitrateSetter
 	qualitySetter    media.QualitySetter
 	onQualityChanged func(media.QualityPreset)
@@ -69,6 +71,7 @@ func newSessionStatusTracker(spec sessionStatusSpec) *sessionStatusTracker {
 		enc:              spec.enc,
 		bitrateCtrl:      spec.bitrateCtrl,
 		adaptive:         spec.adaptive,
+		slowLoop:         spec.slowLoop,
 		bitrateSetter:    setter,
 		qualitySetter:    qSetter,
 		onQualityChanged: spec.onQualityChanged,
@@ -95,7 +98,9 @@ func (t *sessionStatusTracker) snapshot() protocol.SessionStatus {
 		chroma = string(provider.ActiveChroma())
 	}
 	var bitrateKbps int
-	if t.bitrateCtrl != nil {
+	if t.slowLoop != nil {
+		bitrateKbps = t.slowLoop.currentTargetKbps()
+	} else if t.bitrateCtrl != nil {
 		bitrateKbps = t.bitrateCtrl.TargetKbps()
 	}
 
@@ -189,6 +194,10 @@ func (t *sessionStatusTracker) applyStreamSettings(ctx context.Context, settings
 	t.mu.Unlock()
 	if t.onQualityChanged != nil {
 		t.onQualityChanged(preset)
+	}
+	if t.slowLoop != nil {
+		t.slowLoop.setQuality(preset)
+		return changed, t.emitIfChanged(ctx)
 	}
 	if t.qualitySetter != nil {
 		t.qualitySetter.SetQuality(preset)

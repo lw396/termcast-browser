@@ -21,13 +21,22 @@ type QualitySetter interface {
 	SetQuality(preset QualityPreset)
 }
 
+type ChromaPreference uint8
+
+const (
+	ChromaPrefDefault ChromaPreference = iota
+	ChromaPref444
+	ChromaPref420
+)
+
 type EncoderSelectionInput struct {
-	Codec    Codec
-	Quality  QualityPreset
-	HWAccel  HWAccelMode
-	HWProbe  HWProbeResult
-	HWFailed bool
-	SWFailed bool
+	Codec            Codec
+	Quality          QualityPreset
+	ChromaPreference ChromaPreference
+	HWAccel          HWAccelMode
+	HWProbe          HWProbeResult
+	HWFailed         bool
+	SWFailed         bool
 }
 
 type EncoderSelection struct {
@@ -52,7 +61,7 @@ func ShouldProbeHardware(codec Codec, hwMode HWAccelMode, quality QualityPreset)
 	if codec != CodecH264 || hwMode != HWAccelAuto {
 		return false
 	}
-	return quality != QualityHigh
+	return quality != QualityHigh && quality != QualityAuto
 }
 
 func SelectEncoder(in EncoderSelectionInput) EncoderSelection {
@@ -64,7 +73,14 @@ func SelectEncoder(in EncoderSelectionInput) EncoderSelection {
 	swEnc := softwareEncoderForCodec(codec)
 	hwReady := codec == CodecH264 && in.HWAccel == HWAccelAuto && !in.HWFailed && in.HWProbe.Selected != ""
 
-	useHW := hwReady && (in.Quality != QualityHigh || in.SWFailed)
+	prefer444 := in.Quality == QualityHigh || in.Quality == QualityAuto
+	switch in.ChromaPreference {
+	case ChromaPref444:
+		prefer444 = true
+	case ChromaPref420:
+		prefer444 = false
+	}
+	useHW := hwReady && (!prefer444 || in.SWFailed)
 	if useHW {
 		return EncoderSelection{
 			Encoder:     in.HWProbe.Selected,
@@ -106,7 +122,51 @@ func (e *FFmpegEncoder) SetQuality(preset QualityPreset) {
 		return
 	}
 	e.cfg.Quality = parsed
+	if e.profileCRF != 0 || e.vbvBufMultiplier != 0 {
+		e.profileCRF = 0
+		e.vbvBufMultiplier = 0
+		e.policyDirty = true
+	}
+	e.chromaPref = ChromaPrefDefault
 	needProbe := !e.hwProbed && !e.hwFailed && ShouldProbeHardware(e.cfg.Codec, e.cfg.HWAccel, parsed)
+	if !needProbe {
+		e.applySelectionLocked()
+		e.mu.Unlock()
+		return
+	}
+	e.mu.Unlock()
+
+	e.ensureHWProbed()
+
+	e.mu.Lock()
+	if !e.closed {
+		e.applySelectionLocked()
+	}
+	e.mu.Unlock()
+}
+
+func (e *FFmpegEncoder) ApplyEncoderProfile(profile EncoderProfile) {
+	wantPref := ChromaPref420
+	if profile.PreferFullChroma {
+		wantPref = ChromaPref444
+	}
+
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return
+	}
+	if profile.BitrateKbps > 0 {
+		e.cfg.BitrateKbps = profile.BitrateKbps
+	}
+	if e.profileCRF != profile.CRF || e.vbvBufMultiplier != profile.VBVBufMultiplier {
+		e.profileCRF = profile.CRF
+		e.vbvBufMultiplier = profile.VBVBufMultiplier
+		e.policyDirty = true
+	}
+	e.chromaPref = wantPref
+	needProbe := wantPref == ChromaPref420 && !e.hwProbed && !e.hwFailed &&
+		e.cfg.Codec == CodecH264 && e.cfg.HWAccel == HWAccelAuto
 	if !needProbe {
 		e.applySelectionLocked()
 		e.mu.Unlock()
@@ -150,12 +210,13 @@ func (e *FFmpegEncoder) ensureHWProbed() {
 
 func (e *FFmpegEncoder) applySelectionLocked() {
 	sel := SelectEncoder(EncoderSelectionInput{
-		Codec:    e.cfg.Codec,
-		Quality:  e.cfg.Quality,
-		HWAccel:  e.cfg.HWAccel,
-		HWProbe:  e.hwProbe,
-		HWFailed: e.hwFailed,
-		SWFailed: e.swFailed,
+		Codec:            e.cfg.Codec,
+		Quality:          e.cfg.Quality,
+		ChromaPreference: e.chromaPref,
+		HWAccel:          e.cfg.HWAccel,
+		HWProbe:          e.hwProbe,
+		HWFailed:         e.hwFailed,
+		SWFailed:         e.swFailed,
 	})
 	if sel.Encoder == e.videoEncoder && sel.VAAPIDevice == e.vaapiDevice && sel.UsingHW == e.usingHW {
 		return

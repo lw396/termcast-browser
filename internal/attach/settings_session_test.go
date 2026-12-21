@@ -580,7 +580,7 @@ func TestAttachSettingsModalResetToDefaultsHotOnlyWithoutUnnecessaryReconnect(t 
 	waitForOutputAfter(t, outputExpect{
 		out:    out,
 		offset: resetOff,
-		wants:  []string{"‹ auto › (1x)", "‹ balanced ›", "‹ auto › (file)", "[ on ] (remote only)", "Defaults restored"},
+		wants:  []string{"‹ auto › (1x)", "‹ auto › (raw: uncompressed)", "‹ auto › (file)", "[ on ] (remote only)", "Defaults restored"},
 	})
 
 	loaded, warnings := config.Load(cfgPath)
@@ -711,8 +711,8 @@ func TestAttachSettingsModalResetToDefaultsReconnectsWhenCodecOrRemoteQUICChange
 		if len(secondHello.Codecs) == 0 || secondHello.Codecs[0] != string(media.CodecRaw) {
 			t.Fatalf("reset ClientHello.Codecs = %v, want raw first", secondHello.Codecs)
 		}
-		if secondHello.Quality != config.QualityBalanced {
-			t.Fatalf("reset ClientHello.Quality = %q, want balanced", secondHello.Quality)
+		if secondHello.Quality != config.QualityAuto {
+			t.Fatalf("reset ClientHello.Quality = %q, want auto", secondHello.Quality)
 		}
 		if secondHello.Viewport != (protocol.Viewport{Width: 800, Height: 440, DeviceScaleFactor: 1}) {
 			t.Fatalf("reset ClientHello.Viewport = %+v, want 800x440@1x", secondHello.Viewport)
@@ -720,7 +720,7 @@ func TestAttachSettingsModalResetToDefaultsReconnectsWhenCodecOrRemoteQUICChange
 		waitForOutputAfter(t, outputExpect{
 			out:    out,
 			offset: resetOff,
-			wants:  []string{"‹ auto › (raw)", "‹ balanced ›", "Defaults restored"},
+			wants:  []string{"‹ auto › (raw)", "‹ auto › (raw: uncompressed)", "Defaults restored"},
 		})
 		loaded, warnings := config.Load(cfgPath)
 		if len(warnings) > 0 || loaded != config.Defaults() {

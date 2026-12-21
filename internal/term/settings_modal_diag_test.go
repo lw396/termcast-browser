@@ -52,7 +52,7 @@ func TestSettingsModalRendersFullPipelineDiagnosticsAndFits24Rows(t *testing.T) 
 	m.SetItems([]term.SettingsItem{
 		{ID: "zoom", Label: "Page Zoom", Value: "100%", Kind: term.SettingsItemStepper},
 		{ID: "dpr", Label: "DPR", Value: "auto", Kind: term.SettingsItemStepper},
-		{ID: "quality", Label: "Quality", Value: "balanced", Kind: term.SettingsItemStepper},
+		{ID: "quality", Label: "Video Quality", Value: "auto", Note: "ultra · 4:4:4", Kind: term.SettingsItemStepper},
 		{ID: "graphics_mode", Label: "Kitty Graphics", Value: "auto", Kind: term.SettingsItemStepper},
 		{ID: "codec", Label: "Preferred Codec", Value: "auto", Kind: term.SettingsItemStepper},
 		{ID: "quic", Label: "QUIC Acceleration", Value: "on", Kind: term.SettingsItemToggle},
@@ -226,7 +226,7 @@ func TestSettingsModalRendersNetworkDiagnosticsAndFits24Rows(t *testing.T) {
 	m.SetItems([]term.SettingsItem{
 		{ID: "zoom", Label: "Page Zoom", Value: "100%", Kind: term.SettingsItemStepper},
 		{ID: "dpr", Label: "DPR", Value: "auto", Kind: term.SettingsItemStepper},
-		{ID: "quality", Label: "Quality", Value: "balanced", Kind: term.SettingsItemStepper},
+		{ID: "quality", Label: "Video Quality", Value: "auto", Note: "ultra · 4:4:4", Kind: term.SettingsItemStepper},
 		{ID: "graphics_mode", Label: "Kitty Graphics", Value: "auto", Kind: term.SettingsItemStepper},
 		{ID: "codec", Label: "Preferred Codec", Value: "auto", Kind: term.SettingsItemStepper},
 		{ID: "quic", Label: "QUIC Acceleration", Value: "on", Kind: term.SettingsItemToggle},

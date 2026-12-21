@@ -33,6 +33,7 @@ type BitrateSetter interface {
 type QualityPreset string
 
 const (
+	QualityAuto     QualityPreset = "auto"
 	QualityLow      QualityPreset = "low"
 	QualityBalanced QualityPreset = "balanced"
 	QualityHigh     QualityPreset = "high"
@@ -48,6 +49,8 @@ func ParseQualityPreset(raw string) (QualityPreset, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", string(QualityBalanced):
 		return QualityBalanced, nil
+	case string(QualityAuto):
+		return QualityAuto, nil
 	case string(QualityLow):
 		return QualityLow, nil
 	case string(QualityHigh):
@@ -59,6 +62,8 @@ func ParseQualityPreset(raw string) (QualityPreset, error) {
 
 func profileForQuality(quality QualityPreset) qualityProfile {
 	switch quality {
+	case QualityAuto:
+		return qualityProfile{refKbps: 4000, minKbps: 800, maxKbps: 12000}
 	case QualityLow:
 		return qualityProfile{refKbps: 1250, minKbps: 300, maxKbps: 2500}
 	case QualityHigh:

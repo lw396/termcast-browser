@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -145,14 +146,16 @@ type trialEncodeSpec struct {
 }
 
 type videoArgsSpec struct {
-	encoder     string
-	vaapiDevice string
-	width       int
-	height      int
-	fps         int
-	bitrateKbps int
-	container   string
-	maxFrames   int
+	encoder          string
+	vaapiDevice      string
+	width            int
+	height           int
+	fps              int
+	bitrateKbps      int
+	crf              int
+	vbvBufMultiplier float64
+	container        string
+	maxFrames        int
 }
 
 func trialEncodeSingleFrame(ctx context.Context, spec trialEncodeSpec) error {
@@ -221,7 +224,11 @@ func buildVideoEncoderArgs(spec videoArgsSpec) []string {
 
 func buildCodecSpecificArgs(spec videoArgsSpec, bitrate string) []string {
 	gop := strconv.Itoa(spec.fps)
-	h264RateArgs := []string{"-b:v", bitrate, "-maxrate", bitrate, "-bufsize", bitrate, "-bf", "0", "-g", gop}
+	hwBuf := bitrate
+	if spec.vbvBufMultiplier > 1.0 {
+		hwBuf = fmt.Sprintf("%dk", int(math.Round(float64(spec.bitrateKbps)*spec.vbvBufMultiplier)))
+	}
+	h264RateArgs := []string{"-b:v", bitrate, "-maxrate", bitrate, "-bufsize", hwBuf, "-bf", "0", "-g", gop}
 
 	switch spec.encoder {
 	case hwEncoderVideoToolbox:
@@ -243,11 +250,15 @@ func buildCodecSpecificArgs(spec videoArgsSpec, bitrate string) []string {
 		}
 	default:
 		// Software H.264 uses superfast (deblocking + CABAC), full-chroma 4:4:4, VBV-constrained CRF
-		// with a 2x burst buffer, and a 4s GOP (PLI handles loss recovery) to keep text crisp and
-		// avoid 16x16 macroblocks during rapid scrolling.
+		// with generous burst headroom, and a 4s GOP (PLI handles loss recovery) to keep text crisp
+		// and avoid 16x16 macroblocks during rapid scrolling.
 		swGOP := strconv.Itoa(max(spec.fps*4, 30))
-		bufsize := fmt.Sprintf("%dk", max(spec.bitrateKbps*2, defaultBitrateKbps))
-		crf := strconv.Itoa(softwareH264CRF(spec.bitrateKbps))
+		bufMult := spec.vbvBufMultiplier
+		if bufMult < 1.0 {
+			bufMult = 2.0
+		}
+		bufsize := fmt.Sprintf("%dk", max(int(math.Round(float64(spec.bitrateKbps)*bufMult)), defaultBitrateKbps))
+		crf := strconv.Itoa(cmp.Or(spec.crf, softwareH264CRF(spec.bitrateKbps)))
 		return []string{
 			"-c:v", swEncoderH264,
 			"-preset", "superfast",
