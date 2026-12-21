@@ -108,6 +108,7 @@ func (d *Daemon) prepareSessionStream(ctx context.Context, vs *ViewingSession, c
 		codec:           codec,
 		feedbackEnabled: vs.ServerHello.NetworkFeedback,
 	})
+	attachFastLoop(adaptive, client)
 	metrics := newPipelineMetrics()
 	status := newSessionStatusTracker(sessionStatusSpec{
 		sess:             vs.Session,
