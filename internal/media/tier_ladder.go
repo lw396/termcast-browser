@@ -18,7 +18,7 @@ const (
 
 const (
 	defaultTierDownHold         = 1500 * time.Millisecond
-	defaultTierUpHold           = 6 * time.Second
+	defaultTierUpHold           = 2500 * time.Millisecond
 	defaultTierCooldown         = 2 * time.Second
 	defaultTierHysteresisMargin = 0.15
 	defaultTierEncodeBudgetMs   = 25.0
@@ -81,8 +81,8 @@ type tierSpec struct {
 
 var tierSpecs = [...]tierSpec{
 	{tier: TierLow, boundaryKbps: 0, refKbps: 1250, minKbps: 300, maxKbps: 2500, crf: 28, vbvMult: 1.5, fullChroma: false},
-	{tier: TierBalanced, boundaryKbps: tierBoundaryBalancedKbps, refKbps: 2500, minKbps: 400, maxKbps: 6000, crf: 24, vbvMult: 1.5, fullChroma: false},
-	{tier: TierHigh, boundaryKbps: tierBoundaryHighKbps, refKbps: 4000, minKbps: 800, maxKbps: 12000, crf: 18, vbvMult: 2.0, fullChroma: true},
+	{tier: TierBalanced, boundaryKbps: tierBoundaryBalancedKbps, refKbps: 2500, minKbps: 400, maxKbps: 6000, crf: 24, vbvMult: 2.5, fullChroma: false},
+	{tier: TierHigh, boundaryKbps: tierBoundaryHighKbps, refKbps: 4000, minKbps: 800, maxKbps: 12000, crf: 18, vbvMult: 2.5, fullChroma: true},
 	{tier: TierUltra, boundaryKbps: tierBoundaryUltraKbps, refKbps: 5500, minKbps: 1600, maxKbps: 20000, crf: 16, vbvMult: 3.0, fullChroma: true},
 }
 
@@ -123,6 +123,7 @@ type TierLadder struct {
 
 	current          EncoderProfile
 	coldStartPending bool
+	fastSnapPending  bool
 	lastChangeAt     time.Time
 
 	tierHold directionHold
@@ -144,6 +145,7 @@ func NewTierLadder(cfg TierLadderConfig) *TierLadder {
 		width:            norm.Width,
 		height:           norm.Height,
 		coldStartPending: true,
+		fastSnapPending:  true,
 	}
 	l.current = l.buildProfileLocked(initialTierForQuality(l.quality), BWESnapshot{})
 	return l
@@ -187,7 +189,7 @@ func (l *TierLadder) Quality() QualityPreset {
 func (l *TierLadder) OnTransportUpgrade() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.coldStartPending = true
+	l.coldStartPending, l.fastSnapPending = true, true
 	l.resetPendingLocked()
 }
 
@@ -222,6 +224,12 @@ func (l *TierLadder) Evaluate(in TierInput) (EncoderProfile, bool) {
 
 	if l.coldStartPending && in.BWE.HasFeedback {
 		l.coldStartPending = false
+		tier := l.clampTierForPolicyLocked(coldStartTier(in.BWE))
+		l.fastSnapPending = tierRank(tier) <= tierRank(TierBalanced)
+		return l.snapToTierLocked(now, tier, in.BWE)
+	}
+	if l.fastSnapPending && in.BWE.HasFeedback && in.BWE.LinkState == LinkStateFast && in.BWE.EstimatedKbps >= l.enterThreshold(tierBoundaryUltraKbps) {
+		l.fastSnapPending = false
 		return l.snapToTierLocked(now, l.clampTierForPolicyLocked(coldStartTier(in.BWE)), in.BWE)
 	}
 

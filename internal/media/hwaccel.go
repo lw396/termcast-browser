@@ -207,11 +207,12 @@ func buildVideoEncoderArgs(spec videoArgsSpec) []string {
 	if spec.encoder == hwEncoderVAAPI {
 		args = append(args, "-vaapi_device", cmp.Or(spec.vaapiDevice, defaultVAAPIDevice))
 	}
+	inFPS := softwareH264InputFPS(spec)
 	args = append(args,
 		"-f", "rawvideo",
 		"-pix_fmt", "rgba",
 		"-s", fmt.Sprintf("%dx%d", spec.width, spec.height),
-		"-r", strconv.Itoa(spec.fps),
+		"-r", strconv.Itoa(inFPS),
 		"-i", "pipe:0",
 	)
 	if spec.maxFrames > 0 {
@@ -281,6 +282,13 @@ func buildCodecSpecificArgs(spec videoArgsSpec, bitrate string) []string {
 			"-g", swGOP,
 		)
 	}
+}
+
+func softwareH264InputFPS(spec videoArgsSpec) int {
+	if spec.encoder == swEncoderH264 && spec.width*spec.height > 2_500_000 && spec.bitrateKbps > 0 && spec.bitrateKbps < 8000 {
+		return min(spec.fps, 20)
+	}
+	return spec.fps
 }
 
 func softwareH264ScaleFilter(spec videoArgsSpec) string {

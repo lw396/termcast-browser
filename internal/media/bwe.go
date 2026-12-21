@@ -26,8 +26,9 @@ const (
 	bweColdStartFastKbps     = 16000
 	bweColdStartNormalKbps   = 3600
 	bweColdStartSlowKbps     = 1500
-	defaultBWEFastRTT        = 20 * time.Millisecond
+	defaultBWEFastRTT        = 25 * time.Millisecond
 	defaultBWESlowRTT        = 80 * time.Millisecond
+	bweFastPromoteMaxSamples = 5
 	defaultBWEMinRTTWindow   = 10 * time.Second
 	bweFastMinKbps           = 8000
 	bweCongestedMaxKbps      = 1200
@@ -102,6 +103,7 @@ type BandwidthEstimator struct {
 
 	hasFeedback      bool
 	coldStartPending bool
+	fastPromoteLeft  int
 
 	delayTargetKbps int
 	lossTargetKbps  int
@@ -133,6 +135,7 @@ func NewBandwidthEstimator(cfg BWEConfig) *BandwidthEstimator {
 		viewportW:        norm.Width,
 		viewportH:        norm.Height,
 		coldStartPending: true,
+		fastPromoteLeft:  bweFastPromoteMaxSamples,
 		delayTargetKbps:  initKbps,
 		lossTargetKbps:   initKbps,
 		overuseThreshMs:  bweDefaultOveruseThresh,
@@ -244,6 +247,7 @@ func (e *BandwidthEstimator) OnTransportUpgrade() {
 	defer e.mu.Unlock()
 
 	e.coldStartPending, e.hasRTT, e.overusing, e.queueCongested = true, false, false, false
+	e.fastPromoteLeft = bweFastPromoteMaxSamples
 	e.smoothedRTT, e.minRTT, e.delayTrendMs = 0, 0, 0
 	e.rttWindow = e.rttWindow[:0]
 	e.overuseThreshMs = bweDefaultOveruseThresh
@@ -266,10 +270,25 @@ func (e *BandwidthEstimator) observeRTTLocked(now time.Time, rtt time.Duration) 
 		e.coldStartPending = false
 		start := e.coldStartKbpsLocked(rtt)
 		e.delayTargetKbps, e.lossTargetKbps = start, start
+		if rtt < e.cfg.FastRTTThreshold {
+			e.fastPromoteLeft = 0
+		}
 		return true
 	}
 	e.smoothedRTT = time.Duration(math.Round(bweRTTAlpha*float64(rtt) + (1-bweRTTAlpha)*float64(e.smoothedRTT)))
 	e.updateMinRTTWindowLocked(now, rtt)
+	if e.fastPromoteLeft > 0 {
+		e.fastPromoteLeft--
+		if rtt < e.cfg.FastRTTThreshold && e.lastDropAt.IsZero() && !e.overusing && !e.queueCongested {
+			fast := clampInt(bweColdStartFastKbps, e.cfg.MinKbps, e.cfg.MaxKbps)
+			if e.delayTargetKbps < fast {
+				e.delayTargetKbps, e.lossTargetKbps = fast, max(e.lossTargetKbps, fast)
+				e.smoothedRTT = rtt
+				e.fastPromoteLeft = 0
+				return true
+			}
+		}
+	}
 	return false
 }
 func (e *BandwidthEstimator) coldStartKbpsLocked(rtt time.Duration) int {
@@ -342,7 +361,7 @@ func (e *BandwidthEstimator) updateDelayTrackLocked(now time.Time, obs NetworkFe
 	}
 
 	e.adaptOveruseThresholdLocked(math.Abs(e.delayTrendMs))
-	if obs.QueueDelayDelta <= 0 && rttInflationMs < max(10.0, minRTTMs*0.25) {
+	if rttInflationMs < max(20.0, minRTTMs*0.4) {
 		e.overuseStreak = 0
 		e.overusing = false
 	}

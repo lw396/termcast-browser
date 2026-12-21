@@ -674,3 +674,36 @@ func TestBWELANViewerRenderBacklogSignalsOveruseWithoutCrushingBitrate(t *testin
 		t.Fatalf("viewer render backlog on 3ms LAN crushed EstimatedKbps to %d (want >= 8000)", snap.EstimatedKbps)
 	}
 }
+
+func TestBWEFastLANPromotesAfterSlowFirstKeyframeRTT(t *testing.T) {
+	clk := newVirtualClock()
+	bwe := media.NewBandwidthEstimator(media.BWEConfig{
+		Width:  3552,
+		Height: 1762,
+		Now:    clk.Now,
+	})
+	window := 150 * time.Millisecond
+
+	// Frame 1 is a large HiDPI keyframe whose Wi-Fi+SSH RTT is 32ms -> normal cold-start (3600 kbps).
+	first := bwe.ObserveFeedback(media.NetworkFeedbackObservation{
+		RTT:            32 * time.Millisecond,
+		BytesReceived:  250_000,
+		FramesReceived: 1,
+		Window:         window,
+	})
+	if first.LinkState != media.LinkStateNormal {
+		t.Fatalf("first sample = %+v, want normal cold-start", first)
+	}
+
+	// Frame 2 reveals true Wi-Fi LAN RTT (6ms) -> must immediately promote to fast LAN (>= 12 Mbps).
+	clk.Advance(window)
+	second := bwe.ObserveFeedback(media.NetworkFeedbackObservation{
+		RTT:            6 * time.Millisecond,
+		BytesReceived:  bytesForKbps(4000, window),
+		FramesReceived: 3,
+		Window:         window,
+	})
+	if second.LinkState != media.LinkStateFast || second.EstimatedKbps < 12000 {
+		t.Fatalf("post-keyframe LAN promotion = %+v, want fast >= 12000 kbps", second)
+	}
+}
