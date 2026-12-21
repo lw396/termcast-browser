@@ -15,12 +15,13 @@ type captureSourceSpec struct {
 }
 
 type captureSourceController struct {
-	mu       sync.Mutex
-	current  chrome.ScreencastFormat
-	anchored bool
-	fastLink bool
-	adaptive *sessionAdaptive
-	onChange func(chrome.ScreencastFormat)
+	mu        sync.Mutex
+	current   chrome.ScreencastFormat
+	anchored  bool
+	localized bool
+	fastLink  bool
+	adaptive  *sessionAdaptive
+	onChange  func(chrome.ScreencastFormat)
 }
 
 func newCaptureSourceController(spec captureSourceSpec) *captureSourceController {
@@ -49,6 +50,15 @@ func (c *captureSourceController) format() chrome.ScreencastFormat {
 	return c.current
 }
 
+func (c *captureSourceController) isAnchored() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.anchored
+}
+
 func (c *captureSourceController) setAnchored(anchored bool) chrome.ScreencastFormat {
 	if c == nil {
 		return ""
@@ -56,6 +66,18 @@ func (c *captureSourceController) setAnchored(anchored bool) chrome.ScreencastFo
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.anchored = anchored
+	c.localized = false
+	return c.reconcileLocked()
+}
+
+func (c *captureSourceController) noteLocalizedUpdate(anchored bool) chrome.ScreencastFormat {
+	if c == nil {
+		return ""
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.anchored = anchored
+	c.localized = anchored
 	return c.reconcileLocked()
 }
 
@@ -76,12 +98,24 @@ func (c *captureSourceController) reset() chrome.ScreencastFormat {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.anchored = false
+	c.localized = false
+	return c.reconcileLocked()
+}
+
+func (c *captureSourceController) resetForLosslessRecovery(anchored bool) chrome.ScreencastFormat {
+	if c == nil {
+		return ""
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.anchored = anchored
+	c.localized = false
 	return c.reconcileLocked()
 }
 
 func (c *captureSourceController) reconcileLocked() chrome.ScreencastFormat {
 	desired := chrome.ScreencastFormatJPEG
-	if c.anchored && c.fastLink {
+	if c.anchored && c.fastLink && c.localized {
 		desired = chrome.ScreencastFormatPNG
 	}
 	if desired == c.current {
@@ -169,6 +203,14 @@ func (w captureSourceWiring) onFormatReset(chrome.ScreencastFormat) {
 
 func (s *videoPumpState) syncCaptureSource() {
 	s.pump.captureSource.setAnchored(s.tile.hasAnchor())
+}
+
+func (s *videoPumpState) noteLocalizedCapture() {
+	s.pump.captureSource.noteLocalizedUpdate(s.tile.hasAnchor())
+}
+
+func (s *videoPumpState) syncLosslessRecoveryCaptureSource() {
+	s.pump.captureSource.resetForLosslessRecovery(s.tile.hasAnchor())
 }
 
 func (s *videoPumpState) resetCaptureSource() {

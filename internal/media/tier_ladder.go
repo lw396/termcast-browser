@@ -86,9 +86,7 @@ var tierSpecs = [...]tierSpec{
 	{tier: TierUltra, boundaryKbps: tierBoundaryUltraKbps, refKbps: 5500, minKbps: 1600, maxKbps: 20000, crf: 16, vbvMult: 3.0, fullChroma: true},
 }
 
-type holdTracker struct {
-	since time.Time
-}
+type holdTracker struct{ since time.Time }
 
 func (h *holdTracker) elapsed(now time.Time, active bool, hold time.Duration) bool {
 	if !active {
@@ -106,10 +104,6 @@ type directionHold struct {
 	active bool
 	up     bool
 	since  time.Time
-}
-
-func (d *directionHold) reset() {
-	*d = directionHold{}
 }
 
 func (d *directionHold) ready(now time.Time, up bool, hold time.Duration) bool {
@@ -239,7 +233,7 @@ func (l *TierLadder) Evaluate(in TierInput) (EncoderProfile, bool) {
 		return l.evaluateTierTransitionLocked(now, desired, in.BWE)
 	}
 
-	l.tierHold.reset()
+	l.tierHold = directionHold{}
 	return l.evaluateIntraTierLocked(now, in.BWE, vpChanged)
 }
 
@@ -247,8 +241,7 @@ func (l *TierLadder) applyViewportDimsLocked(width, height int) bool {
 	if width <= 0 || height <= 0 || (width == l.width && height == l.height) {
 		return false
 	}
-	l.width = width
-	l.height = height
+	l.width, l.height = width, height
 	return true
 }
 
@@ -267,7 +260,7 @@ func (l *TierLadder) commitProfileLocked(now time.Time, next EncoderProfile) (En
 }
 
 func (l *TierLadder) evaluateTierTransitionLocked(now time.Time, desired AdaptiveTier, snap BWESnapshot) (EncoderProfile, bool) {
-	l.brHold.reset()
+	l.brHold = directionHold{}
 	up := tierRank(desired) > tierRank(l.current.Tier)
 	if !l.tierHold.ready(now, up, l.holdForDirection(up)) || !l.cooldownElapsedLocked(now) {
 		return l.current, false
@@ -278,22 +271,22 @@ func (l *TierLadder) evaluateTierTransitionLocked(now time.Time, desired Adaptiv
 func (l *TierLadder) evaluateIntraTierLocked(now time.Time, snap BWESnapshot, vpChanged bool) (EncoderProfile, bool) {
 	next := l.buildProfileLocked(l.current.Tier, snap)
 	if next == l.current {
-		l.brHold.reset()
+		l.brHold = directionHold{}
 		return l.current, false
 	}
 	if vpChanged || next.PreferFullChroma != l.current.PreferFullChroma {
-		l.brHold.reset()
+		l.brHold = directionHold{}
 		return l.commitProfileLocked(now, next)
 	}
 	if !significantBitrateShift(l.current.BitrateKbps, next.BitrateKbps) {
-		l.brHold.reset()
+		l.brHold = directionHold{}
 		return l.current, false
 	}
 	up := next.BitrateKbps > l.current.BitrateKbps
 	if !l.brHold.ready(now, up, l.holdForDirection(up)) || !l.cooldownElapsedLocked(now) {
 		return l.current, false
 	}
-	l.brHold.reset()
+	l.brHold = directionHold{}
 	return l.commitProfileLocked(now, next)
 }
 
@@ -302,9 +295,7 @@ func (l *TierLadder) updateCPUGuardrailLocked(now time.Time, encodeMs float64) b
 		return false
 	}
 	budget := l.cfg.EncodeBudgetMs
-	recoverThresh := budget * tierCPURecoverRatio
 	changed := false
-
 	if encodeMs > budget {
 		l.cpuLowHold.since = time.Time{}
 	}
@@ -319,14 +310,10 @@ func (l *TierLadder) updateCPUGuardrailLocked(now time.Time, encodeMs float64) b
 		l.severeCPUHold = holdTracker{}
 		changed = true
 	}
-
-	recovering := (l.cpuConstrained || l.severeCPUConstrained) && encodeMs <= recoverThresh
+	recovering := (l.cpuConstrained || l.severeCPUConstrained) && encodeMs <= budget*tierCPURecoverRatio
 	if l.cpuLowHold.elapsed(now, recovering, l.effectiveCPURecoverHoldLocked()) {
-		l.cpuConstrained = false
-		l.severeCPUConstrained = false
-		l.cpuHighHold = holdTracker{}
-		l.severeCPUHold = holdTracker{}
-		l.cpuLowHold = holdTracker{}
+		l.cpuConstrained, l.severeCPUConstrained = false, false
+		l.cpuHighHold, l.severeCPUHold, l.cpuLowHold = holdTracker{}, holdTracker{}, holdTracker{}
 		changed = true
 	}
 	return changed
@@ -437,8 +424,7 @@ func (l *TierLadder) cooldownElapsedLocked(now time.Time) bool {
 }
 
 func (l *TierLadder) resetPendingLocked() {
-	l.tierHold.reset()
-	l.brHold.reset()
+	l.tierHold, l.brHold = directionHold{}, directionHold{}
 }
 
 func (l *TierLadder) resetCPUStateLocked() {
@@ -477,13 +463,14 @@ func initialTierForQuality(quality QualityPreset) AdaptiveTier {
 }
 
 func maxTierForQuality(quality QualityPreset) AdaptiveTier {
-	if quality == QualityLow {
+	switch quality {
+	case QualityLow:
 		return TierLow
-	}
-	if quality == QualityBalanced {
+	case QualityBalanced:
 		return TierBalanced
+	default:
+		return TierUltra
 	}
-	return TierUltra
 }
 
 func tierRank(tier AdaptiveTier) int {
@@ -496,23 +483,18 @@ func tierRank(tier AdaptiveTier) int {
 }
 
 func quantizeBitrateKbps(kbps int) int {
-	switch {
-	case kbps >= 4000:
-		return int(math.Round(float64(kbps)/500.0)) * 500
-	case kbps >= 1000:
-		return int(math.Round(float64(kbps)/200.0)) * 200
-	default:
-		return int(math.Round(float64(kbps)/50.0)) * 50
+	step := 50.0
+	if kbps >= 4000 {
+		step = 500.0
+	} else if kbps >= 1000 {
+		step = 200.0
 	}
+	return int(math.Round(float64(kbps)/step)) * int(step)
 }
 
 func significantBitrateShift(cur, next int) bool {
 	if cur <= 0 {
 		return next > 0
 	}
-	diff := next - cur
-	if diff < 0 {
-		diff = -diff
-	}
-	return float64(diff)/float64(cur) >= defaultIntraTierChangeRatio
+	return math.Abs(float64(next-cur))/float64(cur) >= defaultIntraTierChangeRatio
 }

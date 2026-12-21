@@ -249,6 +249,15 @@ func (r *captureRunner) runAnchorScreenshot(ctx context.Context, cancel context.
 	r.publishAnchorIfCurrent(sessionID, gen, frame)
 }
 
+func (r *captureRunner) runFallbackScreenshot(ctx context.Context, cancel context.CancelFunc, sessionID string, gen uint64) {
+	defer cancel()
+	frame, err := r.client.captureScreenshotWithMode(ctx, sessionID, r.opts.IdleLossless)
+	if err != nil {
+		return
+	}
+	r.publishFallbackIfCurrent(sessionID, gen, frame)
+}
+
 func (r *captureRunner) runSettleScreenshot(ctx context.Context, cancel context.CancelFunc, target settleTarget) {
 	defer cancel()
 	frame, err := r.client.captureScreenshotWithMode(ctx, target.sessionID, target.losslessPNG)
@@ -289,4 +298,136 @@ func decodeBase64PNGHeader(encoded string, ts time.Duration) (CapturedFrame, err
 		SourceFormat: ScreencastFormatPNG,
 		Timestamp:    ts,
 	}, nil
+}
+
+type focusLoopState struct {
+	runner         *captureRunner
+	timer          *time.Timer
+	settle         *settleLoopState
+	fallbackCancel context.CancelFunc
+	anchorCancel   context.CancelFunc
+}
+
+func (s *focusLoopState) cancelPending() {
+	s.cancelFallback()
+	s.cancelAnchor()
+	s.settle.stop()
+}
+
+func (s *focusLoopState) cancelFallback() {
+	if s.fallbackCancel != nil {
+		s.fallbackCancel()
+		s.fallbackCancel = nil
+	}
+}
+
+func (s *focusLoopState) cancelAnchor() {
+	if s.anchorCancel != nil {
+		s.anchorCancel()
+		s.anchorCancel = nil
+	}
+}
+
+func (s *focusLoopState) handleFocusChange(ctx context.Context, nextSession string) {
+	curSession, _ := s.runner.currentSession()
+	if nextSession == "" || nextSession == curSession {
+		return
+	}
+	s.cancelPending()
+	prevSession := s.runner.swapSession(nextSession)
+	baseFormat := s.runner.resetFormatForLifecycle()
+	_ = s.runner.client.restartScreencast(ctx, screencastRestartSpec{
+		stopSession:  prevSession,
+		startSession: nextSession,
+		format:       baseFormat,
+	})
+	s.timer.Reset(s.runner.opts.FirstFrameFallback)
+}
+
+func (s *focusLoopState) handleViewportReset(ctx context.Context) {
+	s.cancelPending()
+	s.runner.bumpGeneration()
+	baseFormat := s.runner.resetFormatForLifecycle()
+	curSession, _ := s.runner.currentSession()
+	_ = s.runner.client.restartScreencast(ctx, screencastRestartSpec{
+		stopSession:  curSession,
+		startSession: curSession,
+		format:       baseFormat,
+	})
+	s.timer.Reset(s.runner.opts.FirstFrameFallback)
+}
+
+func (s *focusLoopState) triggerAnchor(ctx context.Context) {
+	if !s.runner.opts.IdleLossless {
+		return
+	}
+	s.cancelAnchor()
+	sessionID, gen := s.runner.currentSession()
+	shotCtx, cancel := context.WithTimeout(ctx, fallbackScreenshotTimeout)
+	s.anchorCancel = cancel
+	s.runner.wg.Go(func() { s.runner.runAnchorScreenshot(shotCtx, cancel, sessionID, gen) })
+}
+
+func (s *focusLoopState) triggerSettle(ctx context.Context) {
+	if !s.settle.active {
+		return
+	}
+	target := s.settle.target
+	s.settle.stop()
+	shotCtx, cancel := context.WithTimeout(ctx, fallbackScreenshotTimeout)
+	s.settle.cancel = cancel
+	s.runner.wg.Go(func() { s.runner.runSettleScreenshot(shotCtx, cancel, target) })
+}
+
+func (s *focusLoopState) triggerFallback(ctx context.Context) {
+	if s.runner.isCurrentReceived() {
+		return
+	}
+	s.cancelFallback()
+	sessionID, gen := s.runner.currentSession()
+	shotCtx, cancel := context.WithTimeout(ctx, fallbackScreenshotTimeout)
+	s.fallbackCancel = cancel
+	s.runner.wg.Go(func() { s.runner.runFallbackScreenshot(shotCtx, cancel, sessionID, gen) })
+}
+
+func (r *captureRunner) focusAndFallbackLoop(ctx context.Context, sig captureSignals) {
+	st := &focusLoopState{
+		runner: r,
+		timer:  time.NewTimer(r.opts.FirstFrameFallback),
+		settle: newSettleLoopState(),
+	}
+	defer st.timer.Stop()
+	defer st.cancelPending()
+
+	formatChanges := r.opts.FormatChanges
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-r.client.done:
+			return
+		case nextSession := <-sig.focus:
+			st.handleFocusChange(ctx, nextSession)
+		case <-sig.viewport:
+			st.handleViewportReset(ctx)
+		case nextFormat, ok := <-formatChanges:
+			if !ok {
+				formatChanges = nil
+				continue
+			}
+			r.applyFormatChange(ctx, nextFormat)
+		case <-sig.pace:
+			r.ackPacer.wake()
+		case <-sig.motionScale:
+			r.applyMotionScale(ctx)
+		case target := <-r.settleCh:
+			st.settle.schedule(target)
+		case <-r.opts.AnchorRequests:
+			st.triggerAnchor(ctx)
+		case <-st.settle.timer.C:
+			st.triggerSettle(ctx)
+		case <-st.timer.C:
+			st.triggerFallback(ctx)
+		}
+	}
 }

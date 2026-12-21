@@ -399,3 +399,179 @@ func TestBWELegacySenderOnlyFallback(t *testing.T) {
 		t.Fatalf("recovered fallback EstimatedKbps = %d did not rise above %d", recovered.EstimatedKbps, congested.EstimatedKbps)
 	}
 }
+
+func TestBWESenderOnly30FPSRecoversAfterCongestion(t *testing.T) {
+	clk := newVirtualClock()
+	bwe := media.NewBandwidthEstimator(media.BWEConfig{Now: clk.Now})
+
+	var congested media.BWESnapshot
+	for range 8 {
+		clk.Advance(33 * time.Millisecond)
+		congested = bwe.ObserveSend(media.SendObservation{
+			SendDuration:  120 * time.Millisecond,
+			QueuedFrames:  14,
+			QueueCapacity: 16,
+			DroppedFrames: 1,
+		})
+	}
+	if congested.LinkState != media.LinkStateCongested {
+		t.Fatalf("congested LinkState = %q, want congested", congested.LinkState)
+	}
+
+	// Sustained 30fps (33ms < 50ms min update interval) healthy sends must recover bitrate cleanly.
+	var recovered media.BWESnapshot
+	for range 120 {
+		clk.Advance(33 * time.Millisecond)
+		recovered = bwe.ObserveSend(media.SendObservation{
+			SendDuration:  3 * time.Millisecond,
+			QueuedFrames:  0,
+			QueueCapacity: 16,
+		})
+	}
+	if recovered.LinkState != media.LinkStateNormal {
+		t.Fatalf("30fps recovered LinkState = %q, want normal (snap=%+v)", recovered.LinkState, recovered)
+	}
+	if recovered.EstimatedKbps <= congested.EstimatedKbps*2 {
+		t.Fatalf("30fps recovered EstimatedKbps = %d did not recover from congested %d", recovered.EstimatedKbps, congested.EstimatedKbps)
+	}
+}
+
+func TestBWERapidFeedbackBurstsDoNotStarveGrowth(t *testing.T) {
+	clk := newVirtualClock()
+	bwe := media.NewBandwidthEstimator(media.BWEConfig{Now: clk.Now})
+	burst := 20 * time.Millisecond
+
+	bwe.ObserveFeedback(media.NetworkFeedbackObservation{
+		RTT:            5 * time.Millisecond,
+		BytesReceived:  bytesForKbps(12000, burst),
+		FramesReceived: 1,
+		Window:         burst,
+	})
+
+	// Drive down with drops and delay.
+	var congested media.BWESnapshot
+	for range 10 {
+		clk.Advance(burst)
+		congested = bwe.ObserveFeedback(media.NetworkFeedbackObservation{
+			RTT:             65 * time.Millisecond,
+			BytesReceived:   bytesForKbps(1500, burst),
+			FramesReceived:  1,
+			Window:          burst,
+			QueueDelayDelta: 15 * time.Millisecond,
+			FramesDropped:   1,
+		})
+	}
+	if congested.LinkState != media.LinkStateCongested {
+		t.Fatalf("congested LinkState = %q, want congested", congested.LinkState)
+	}
+
+	// Rapid 20ms feedback bursts (< 50ms) with clean RTT must still accumulate rate growth and recover.
+	var recovered media.BWESnapshot
+	for range 300 {
+		clk.Advance(burst)
+		recovered = bwe.ObserveFeedback(media.NetworkFeedbackObservation{
+			RTT:            5 * time.Millisecond,
+			BytesReceived:  bytesForKbps(14000, burst),
+			FramesReceived: 1,
+			Window:         burst,
+		})
+	}
+	if recovered.LinkState != media.LinkStateFast {
+		t.Fatalf("rapid-feedback recovered LinkState = %q, want fast (snap=%+v)", recovered.LinkState, recovered)
+	}
+	if recovered.EstimatedKbps < 10000 {
+		t.Fatalf("rapid-feedback recovered EstimatedKbps = %d, want >= 10000 (congested=%d)", recovered.EstimatedKbps, congested.EstimatedKbps)
+	}
+}
+
+func TestBWEViewportScaledBoundsClampSmallAndHiDPI(t *testing.T) {
+	smallMin, smallMax := media.ViewportBWEBounds(640, 360)
+	hdMin, hdMax := media.ViewportBWEBounds(1280, 720)
+	hidpiMin, hidpiMax := media.ViewportBWEBounds(2560, 1440)
+
+	if !(smallMin < hdMin && hdMin < hidpiMin) {
+		t.Fatalf("min bounds did not scale monotonically: small=%d hd=%d hidpi=%d", smallMin, hdMin, hidpiMin)
+	}
+	if !(smallMax < hdMax && hdMax < hidpiMax) {
+		t.Fatalf("max bounds did not scale monotonically: small=%d hd=%d hidpi=%d", smallMax, hdMax, hidpiMax)
+	}
+	if hidpiMax != 20000 {
+		t.Fatalf("HiDPI max bound = %d, want 20000", hidpiMax)
+	}
+
+	clk := newVirtualClock()
+	bwe := media.NewBandwidthEstimator(media.BWEConfig{
+		Width:  640,
+		Height: 360,
+		Now:    clk.Now,
+	})
+	window := 150 * time.Millisecond
+
+	// Fast LAN on small terminal clamps target at smallMax while still recognizing LinkStateFast.
+	var smallFast media.BWESnapshot
+	for range 10 {
+		clk.Advance(window)
+		smallFast = bwe.ObserveFeedback(media.NetworkFeedbackObservation{
+			RTT:            4 * time.Millisecond,
+			BytesReceived:  bytesForKbps(20000, window),
+			FramesReceived: 5,
+			Window:         window,
+		})
+	}
+	if smallFast.EstimatedKbps != smallMax {
+		t.Fatalf("small viewport fast EstimatedKbps = %d, want clamped %d", smallFast.EstimatedKbps, smallMax)
+	}
+	if smallFast.LinkState != media.LinkStateFast {
+		t.Fatalf("small viewport fast LinkState = %q, want fast", smallFast.LinkState)
+	}
+
+	// Resizing up to HiDPI raises the ceiling so healthy fast link grows past 15 Mbps up to 20 Mbps.
+	bwe.SetViewport(2560, 1440)
+	var hidpiFast media.BWESnapshot
+	for range 30 {
+		clk.Advance(window)
+		hidpiFast = bwe.ObserveFeedback(media.NetworkFeedbackObservation{
+			RTT:            4 * time.Millisecond,
+			BytesReceived:  bytesForKbps(20000, window),
+			FramesReceived: 5,
+			Window:         window,
+		})
+	}
+	if hidpiFast.EstimatedKbps < 16000 || hidpiFast.EstimatedKbps > hidpiMax {
+		t.Fatalf("HiDPI viewport fast EstimatedKbps = %d, want in [16000, %d]", hidpiFast.EstimatedKbps, hidpiMax)
+	}
+
+	// Severe congestion clamps at hidpiMin floor (never below viewport min).
+	var congested media.BWESnapshot
+	for range 30 {
+		clk.Advance(window)
+		congested = bwe.ObserveFeedback(media.NetworkFeedbackObservation{
+			RTT:             180 * time.Millisecond,
+			BytesReceived:   bytesForKbps(100, window),
+			FramesReceived:  1,
+			Window:          window,
+			QueueDelayDelta: 25 * time.Millisecond,
+			FramesDropped:   3,
+		})
+	}
+	if congested.EstimatedKbps != hidpiMin {
+		t.Fatalf("HiDPI congested EstimatedKbps = %d, want floor %d", congested.EstimatedKbps, hidpiMin)
+	}
+
+	// Resizing down to small viewport immediately clamps target to [smallMin, smallMax].
+	bwe.SetViewport(2560, 1440)
+	for range 25 {
+		clk.Advance(window)
+		bwe.ObserveFeedback(media.NetworkFeedbackObservation{
+			RTT:            4 * time.Millisecond,
+			BytesReceived:  bytesForKbps(20000, window),
+			FramesReceived: 5,
+			Window:         window,
+		})
+	}
+	bwe.SetViewport(640, 360)
+	clamped := bwe.Snapshot()
+	if clamped.EstimatedKbps > smallMax {
+		t.Fatalf("after shrink to 640x360 EstimatedKbps = %d, want <= %d", clamped.EstimatedKbps, smallMax)
+	}
+}

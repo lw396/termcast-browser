@@ -2,6 +2,7 @@ package chrome
 
 import (
 	"context"
+	"math"
 	"sync"
 	"time"
 )
@@ -10,7 +11,174 @@ const (
 	defaultMinFrameInterval         = 33 * time.Millisecond
 	defaultInteractiveFrameInterval = 22 * time.Millisecond
 	defaultInteractiveBoostWindow   = 500 * time.Millisecond
+	minMotionScale                  = 0.5
+	fullMotionScale                 = 1.0
+	motionScaleEpsilon              = 0.001
 )
+
+type CapturePacing struct {
+	MinFrameInterval   time.Duration
+	AllowInteractBoost bool
+	MotionScale        float64
+}
+
+type capturePacingState struct {
+	mu                 sync.Mutex
+	active             bool
+	minFrameInterval   time.Duration
+	allowInteractBoost bool
+	motionScale        float64
+	prevMotionScale    float64
+
+	paceWatchers  watcherHub[struct{}]
+	scaleWatchers watcherHub[struct{}]
+}
+
+func (c *Client) SetCapturePacing(policy CapturePacing) {
+	if c == nil {
+		return
+	}
+	nextScale := normalizeMotionScale(policy.MotionScale)
+
+	c.capturePacing.mu.Lock()
+	prevScale := normalizeMotionScale(c.capturePacing.motionScale)
+	prevInterval := c.capturePacing.minFrameInterval
+	prevBoost := c.capturePacing.allowInteractBoost
+	wasActive := c.capturePacing.active
+
+	c.capturePacing.active = true
+	c.capturePacing.minFrameInterval = policy.MinFrameInterval
+	c.capturePacing.allowInteractBoost = policy.AllowInteractBoost
+
+	scaleChanged := math.Abs(nextScale-prevScale) > motionScaleEpsilon
+	if scaleChanged {
+		c.capturePacing.prevMotionScale = prevScale
+		c.capturePacing.motionScale = nextScale
+	} else if !wasActive {
+		c.capturePacing.motionScale = nextScale
+		c.capturePacing.prevMotionScale = nextScale
+	}
+	paceChanged := !wasActive || prevInterval != policy.MinFrameInterval || prevBoost != policy.AllowInteractBoost
+	c.capturePacing.mu.Unlock()
+
+	if paceChanged {
+		c.capturePacing.paceWatchers.publish(struct{}{})
+	}
+	if scaleChanged {
+		c.capturePacing.scaleWatchers.publish(struct{}{})
+	}
+}
+
+func (c *Client) watchCapturePace() (<-chan struct{}, func()) {
+	return c.capturePacing.paceWatchers.subscribe()
+}
+
+func (c *Client) watchMotionScale() (<-chan struct{}, func()) {
+	return c.capturePacing.scaleWatchers.subscribe()
+}
+
+func (c *Client) currentMotionScales() (float64, float64) {
+	if c == nil {
+		return fullMotionScale, fullMotionScale
+	}
+	c.capturePacing.mu.Lock()
+	defer c.capturePacing.mu.Unlock()
+	if !c.capturePacing.active {
+		return fullMotionScale, fullMotionScale
+	}
+	return normalizeMotionScale(c.capturePacing.motionScale), normalizeMotionScale(c.capturePacing.prevMotionScale)
+}
+
+func (c *Client) currentMotionScale() float64 {
+	cur, _ := c.currentMotionScales()
+	return cur
+}
+
+func (c *Client) resolveFrameInterval(base time.Duration, now time.Time) time.Duration {
+	if c == nil {
+		return base
+	}
+	c.capturePacing.mu.Lock()
+	active := c.capturePacing.active
+	dynInterval := c.capturePacing.minFrameInterval
+	allowBoost := c.capturePacing.allowInteractBoost
+	c.capturePacing.mu.Unlock()
+
+	if !active {
+		if base > 0 && c.inInteractionBoost(now) {
+			return min(base, defaultInteractiveFrameInterval)
+		}
+		return base
+	}
+
+	effective := base
+	if dynInterval > 0 {
+		effective = dynInterval
+	}
+	if effective > 0 && allowBoost && c.inInteractionBoost(now) {
+		return min(effective, defaultInteractiveFrameInterval)
+	}
+	return effective
+}
+
+func (c *Client) matchesMotionBounds(exp expectedViewport, got pageMetrics) bool {
+	if dimsNear(got, exp.phys) || dimsNear(got, exp.css) {
+		return true
+	}
+	return c.isMotionScaledFrame(exp, got)
+}
+
+func (c *Client) isMotionScaledFrame(exp expectedViewport, got pageMetrics) bool {
+	if exp.phys.width <= 0 || exp.phys.height <= 0 || dimsNear(got, exp.phys) {
+		return false
+	}
+	curScale, prevScale := c.currentMotionScales()
+	if curScale < fullMotionScale {
+		if cur := scaledScreencastBounds(exp, curScale); cur.width > 0 && dimsNear(got, cur) {
+			return true
+		}
+	}
+	if prevScale < fullMotionScale {
+		if prev := scaledScreencastBounds(exp, prevScale); prev.width > 0 && dimsNear(got, prev) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *captureRunner) applyMotionScale(ctx context.Context) {
+	curSession, _ := r.currentSession()
+	exp := r.client.expectedUserViewport(curSession)
+	if exp.phys.width <= 0 || exp.phys.height <= 0 {
+		return
+	}
+	_ = r.client.restartScreencast(ctx, screencastRestartSpec{
+		stopSession:  curSession,
+		startSession: curSession,
+		format:       r.currentFormat(),
+	})
+}
+
+func normalizeMotionScale(scale float64) float64 {
+	if scale <= 0 || scale >= fullMotionScale {
+		return fullMotionScale
+	}
+	return max(minMotionScale, scale)
+}
+
+func scaledScreencastBounds(exp expectedViewport, scale float64) pageMetrics {
+	if exp.phys.width <= 0 || exp.phys.height <= 0 {
+		return pageMetrics{}
+	}
+	scale = normalizeMotionScale(scale)
+	if scale >= fullMotionScale {
+		return exp.phys
+	}
+	return pageMetrics{
+		width:  max(1, int(math.Round(float64(exp.phys.width)*scale))),
+		height: max(1, int(math.Round(float64(exp.phys.height)*scale))),
+	}
+}
 
 type screencastAck struct {
 	sessionID string
@@ -77,11 +245,7 @@ func (p *ackPacer) enqueue(ack screencastAck) {
 
 	p.queue = append(p.queue, ack)
 	p.mu.Unlock()
-
-	select {
-	case p.wakeCh <- struct{}{}:
-	default:
-	}
+	p.wake()
 }
 
 func (p *ackPacer) wake() {
@@ -99,10 +263,7 @@ func (p *ackPacer) reset() {
 	p.lastAckAt = time.Time{}
 	p.queue = nil
 	p.mu.Unlock()
-	select {
-	case p.wakeCh <- struct{}{}:
-	default:
-	}
+	p.wake()
 }
 
 func (p *ackPacer) run(ctx context.Context) {
@@ -195,6 +356,27 @@ func (r *captureRunner) effectiveFrameInterval(now time.Time) time.Duration {
 	return r.client.resolveFrameInterval(r.opts.MinFrameInterval, now)
 }
 
+func (r *captureRunner) waitDecodePace(ctx context.Context, timer *time.Timer, lastDecoded time.Time) bool {
+	if timer == nil || lastDecoded.IsZero() {
+		return true
+	}
+	now := time.Now()
+	wait := r.effectiveFrameInterval(now) - now.Sub(lastDecoded)
+	if wait <= 0 {
+		return true
+	}
+	stopTimer(timer)
+	timer.Reset(wait)
+	select {
+	case <-ctx.Done():
+		return false
+	case <-r.client.done:
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
 func (r *captureRunner) sendScreencastAck(ack screencastAck) {
 	ackCtx, cancel := context.WithTimeout(r.client.clientCtx, cdpOpTimeout)
 	defer cancel()
@@ -220,4 +402,39 @@ func (r *captureRunner) recordRawBase64(sessionID string, gen uint64, data strin
 	r.lastRawGen = gen
 	r.lastRawBase64 = data
 	r.mu.Unlock()
+}
+
+type latestFrameBox struct {
+	mu     sync.Mutex
+	has    bool
+	latest rawScreencastFrame
+	notify chan struct{}
+}
+
+func newLatestFrameBox() *latestFrameBox {
+	return &latestFrameBox{notify: make(chan struct{}, 1)}
+}
+
+func (b *latestFrameBox) put(frame rawScreencastFrame) {
+	b.mu.Lock()
+	b.latest = frame
+	b.has = true
+	b.mu.Unlock()
+
+	select {
+	case b.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (b *latestFrameBox) take() (rawScreencastFrame, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.has {
+		return rawScreencastFrame{}, false
+	}
+	f := b.latest
+	b.has = false
+	b.latest = rawScreencastFrame{}
+	return f, true
 }

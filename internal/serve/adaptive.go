@@ -35,24 +35,23 @@ func (s *sessionState) setQuality(preset media.QualityPreset) {
 }
 
 type adaptiveSpec struct {
-	codec           media.Codec
-	feedbackEnabled bool
-	now             func() time.Time
-	onSnapshot      func(media.BWESnapshot)
+	codec  media.Codec
+	width  int
+	height int
+	now    func() time.Time
 }
 
 type captureDiagnostics struct {
-	format      string
-	targetFPS   int
-	motionScale float64
+	format          string
+	targetFPS       int
+	motionScale     float64
+	prevMotionScale float64
 }
 
 type sessionAdaptive struct {
-	bwe             *media.BandwidthEstimator
-	now             func() time.Time
-	sessionStart    time.Time
-	feedbackEnabled bool
-	onSnapshot      func(media.BWESnapshot)
+	bwe          *media.BandwidthEstimator
+	now          func() time.Time
+	sessionStart time.Time
 
 	mu                sync.Mutex
 	hasSample         bool
@@ -72,18 +71,43 @@ func newSessionAdaptive(spec adaptiveSpec) *sessionAdaptive {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	var listeners []func(media.BWESnapshot)
-	if spec.onSnapshot != nil {
-		listeners = append(listeners, spec.onSnapshot)
-	}
 	return &sessionAdaptive{
-		bwe:               media.NewBandwidthEstimator(media.BWEConfig{Now: nowFn}),
-		now:               nowFn,
-		sessionStart:      nowFn().Add(-time.Millisecond),
-		feedbackEnabled:   spec.feedbackEnabled,
-		onSnapshot:        spec.onSnapshot,
-		snapshotListeners: listeners,
+		bwe: media.NewBandwidthEstimator(media.BWEConfig{
+			Width:  spec.width,
+			Height: spec.height,
+			Now:    nowFn,
+		}),
+		now:          nowFn,
+		sessionStart: nowFn().Add(-time.Millisecond),
+		captureDiag: captureDiagnostics{
+			motionScale:     fastLoopFullScale,
+			prevMotionScale: fastLoopFullScale,
+		},
 	}
+}
+
+func (a *sessionAdaptive) setViewport(width, height int) {
+	if a == nil || width <= 0 || height <= 0 {
+		return
+	}
+	a.bwe.SetViewport(width, height)
+}
+
+func (a *sessionAdaptive) motionScales() (float64, float64) {
+	if a == nil {
+		return fastLoopFullScale, fastLoopFullScale
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	cur := a.captureDiag.motionScale
+	if cur <= 0 {
+		cur = fastLoopFullScale
+	}
+	prev := a.captureDiag.prevMotionScale
+	if prev <= 0 {
+		prev = cur
+	}
+	return cur, prev
 }
 
 func (a *sessionAdaptive) nextPacketTimestamp() time.Duration {
@@ -218,6 +242,9 @@ func (a *sessionAdaptive) setCaptureDiagnostics(diag captureDiagnostics) {
 		a.captureDiag.targetFPS = diag.targetFPS
 	}
 	if diag.motionScale > 0 {
+		if a.captureDiag.motionScale > 0 && a.captureDiag.motionScale != diag.motionScale {
+			a.captureDiag.prevMotionScale = a.captureDiag.motionScale
+		}
 		a.captureDiag.motionScale = diag.motionScale
 	}
 	a.mu.Unlock()

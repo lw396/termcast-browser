@@ -37,6 +37,7 @@ type CapturedFrame struct {
 	Data         []byte
 	PNG          []byte
 	SourceFormat ScreencastFormat
+	MotionScaled bool
 	Timestamp    time.Duration
 	CapturedAt   time.Time
 }
@@ -68,41 +69,6 @@ type captureSignals struct {
 	viewport    <-chan struct{}
 	pace        <-chan struct{}
 	motionScale <-chan struct{}
-}
-
-type latestFrameBox struct {
-	mu     sync.Mutex
-	has    bool
-	latest rawScreencastFrame
-	notify chan struct{}
-}
-
-func newLatestFrameBox() *latestFrameBox {
-	return &latestFrameBox{notify: make(chan struct{}, 1)}
-}
-
-func (b *latestFrameBox) put(frame rawScreencastFrame) {
-	b.mu.Lock()
-	b.latest = frame
-	b.has = true
-	b.mu.Unlock()
-
-	select {
-	case b.notify <- struct{}{}:
-	default:
-	}
-}
-
-func (b *latestFrameBox) take() (rawScreencastFrame, bool) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !b.has {
-		return rawScreencastFrame{}, false
-	}
-	f := b.latest
-	b.has = false
-	b.latest = rawScreencastFrame{}
-	return f, true
 }
 
 type captureRunner struct {
@@ -245,68 +211,83 @@ func (c *Client) StartCaptureWithOptions(ctx context.Context, opts CaptureOption
 		return nil, err
 	}
 
-	normOpts := normalizeCaptureOptions(opts)
+	runner := c.newCaptureRunner(sessionID, normalizeCaptureOptions(opts))
+	subs := c.subscribeCaptureSignals(runner)
+	if err := c.startScreencastCommand(ctx, sessionID, runner.opts.Format); err != nil {
+		subs.closeAll()
+		return nil, err
+	}
+
+	runner.launch(ctx, subs)
+	return runner.out, nil
+}
+
+type captureSubscriptions struct {
+	signals  captureSignals
+	closeAll func()
+}
+
+func (c *Client) newCaptureRunner(sessionID string, opts CaptureOptions) *captureRunner {
 	runner := &captureRunner{
 		client:       c,
 		session:      sessionID,
 		gen:          1,
-		activeFormat: normOpts.Format,
-		opts:         normOpts,
-		box:      newLatestFrameBox(),
-		settleCh: make(chan settleTarget, 1),
-		out:      make(chan CapturedFrame, 1),
+		activeFormat: opts.Format,
+		opts:         opts,
+		box:          newLatestFrameBox(),
+		settleCh:     make(chan settleTarget, 1),
+		out:          make(chan CapturedFrame, 1),
 	}
 	runner.ackPacer = newAckPacer(ackPacerConfig{
 		intervalFn: runner.effectiveFrameInterval,
 		send:       runner.sendScreencastAck,
 	})
+	return runner
+}
 
+func (c *Client) subscribeCaptureSignals(runner *captureRunner) captureSubscriptions {
 	unsub := c.subscribe("Page.screencastFrame", runner.handleEvent)
 	focusCh, unsubFocus := c.watchFocus()
 	viewportCh, unsubViewport := c.watchViewport()
 	paceCh, unsubPace := c.watchCapturePace()
 	scaleCh, unsubScale := c.watchMotionScale()
-	if err := c.startScreencastCommand(ctx, sessionID, runner.opts.Format); err != nil {
-		unsubScale()
-		unsubPace()
-		unsubViewport()
-		unsubFocus()
-		unsub()
-		return nil, err
-	}
-
-	captureCtx, cancel := context.WithCancel(ctx)
-	if normOpts.MinFrameInterval > 0 {
-		runner.wg.Go(func() { runner.ackPacer.run(captureCtx) })
-	}
-	runner.wg.Go(func() { runner.decodeLoop(captureCtx) })
-	runner.wg.Go(func() {
-		runner.focusAndFallbackLoop(captureCtx, captureSignals{
+	return captureSubscriptions{
+		signals: captureSignals{
 			focus:       focusCh,
 			viewport:    viewportCh,
 			pace:        paceCh,
 			motionScale: scaleCh,
-		})
-	})
+		},
+		closeAll: func() {
+			unsubScale()
+			unsubPace()
+			unsubViewport()
+			unsubFocus()
+			unsub()
+		},
+	}
+}
+
+func (r *captureRunner) launch(ctx context.Context, subs captureSubscriptions) {
+	captureCtx, cancel := context.WithCancel(ctx)
+	if r.opts.MinFrameInterval > 0 {
+		r.wg.Go(func() { r.ackPacer.run(captureCtx) })
+	}
+	r.wg.Go(func() { r.decodeLoop(captureCtx) })
+	r.wg.Go(func() { r.focusAndFallbackLoop(captureCtx, subs.signals) })
 
 	go func() {
 		select {
 		case <-ctx.Done():
-		case <-c.done:
+		case <-r.client.done:
 		}
 		cancel()
-		unsubScale()
-		unsubPace()
-		unsubViewport()
-		unsubFocus()
-		unsub()
-		lastSession, _ := runner.currentSession()
-		c.stopScreencastBestEffort(lastSession)
-		runner.wg.Wait()
-		close(runner.out)
+		subs.closeAll()
+		lastSession, _ := r.currentSession()
+		r.client.stopScreencastBestEffort(lastSession)
+		r.wg.Wait()
+		close(r.out)
 	}()
-
-	return runner.out, nil
 }
 
 func (r *captureRunner) handleEvent(evt cdpEvent) {
@@ -374,57 +355,44 @@ func (r *captureRunner) decodeLoop(ctx context.Context) {
 			if !ok {
 				continue
 			}
-			curSession, curGen := r.currentSession()
-			if raw.sessionID != curSession || raw.gen != curGen {
-				continue
-			}
-			if r.isDuplicateRawBase64(raw.sessionID, raw.gen, raw.dataBase64) {
-				continue
-			}
-			lastDecoded = time.Now()
-			frame, err := decodeBase64Frame(raw.dataBase64, raw.timestamp)
-			if err != nil || r.isStaleFrame(raw, frame) {
-				continue
-			}
-			r.recordRawBase64(raw.sessionID, raw.gen, raw.dataBase64)
-			frame.CapturedAt = raw.receivedAt
-			if r.isDuplicateScreencast(raw.sessionID, raw.gen, frame) {
-				continue
-			}
-			seq, ok := r.markReceived(raw.sessionID, raw.gen)
-			if !ok {
-				continue
-			}
-			if raw.meta.width > 0 && raw.meta.height > 0 {
-				r.client.updateSessionMetrics(raw.sessionID, raw.meta.width, raw.meta.height)
-			}
-			ref := screencastFrameRef{sessionID: raw.sessionID, gen: raw.gen, seq: seq}
-			if r.handleScreencastSettle(ref, frame) {
-				r.publishMotionIfCurrent(ref, frame)
+			if r.processRawFrame(raw) {
+				lastDecoded = time.Now()
 			}
 		}
 	}
 }
 
-func (r *captureRunner) waitDecodePace(ctx context.Context, timer *time.Timer, lastDecoded time.Time) bool {
-	if timer == nil || lastDecoded.IsZero() {
-		return true
-	}
-	now := time.Now()
-	wait := r.effectiveFrameInterval(now) - now.Sub(lastDecoded)
-	if wait <= 0 {
-		return true
-	}
-	stopTimer(timer)
-	timer.Reset(wait)
-	select {
-	case <-ctx.Done():
+func (r *captureRunner) processRawFrame(raw rawScreencastFrame) bool {
+	curSession, curGen := r.currentSession()
+	if raw.sessionID != curSession || raw.gen != curGen {
 		return false
-	case <-r.client.done:
+	}
+	if r.isDuplicateRawBase64(raw.sessionID, raw.gen, raw.dataBase64) {
 		return false
-	case <-timer.C:
+	}
+	frame, err := decodeBase64Frame(raw.dataBase64, raw.timestamp)
+	if err != nil || r.isStaleFrame(raw, frame) {
 		return true
 	}
+	r.recordRawBase64(raw.sessionID, raw.gen, raw.dataBase64)
+	frame.CapturedAt = raw.receivedAt
+	exp := r.client.expectedUserViewport(raw.sessionID)
+	frame.MotionScaled = r.client.isMotionScaledFrame(exp, pageMetrics{width: frame.Width, height: frame.Height})
+	if r.isDuplicateScreencast(raw.sessionID, raw.gen, frame) {
+		return true
+	}
+	seq, ok := r.markReceived(raw.sessionID, raw.gen)
+	if !ok {
+		return true
+	}
+	if raw.meta.width > 0 && raw.meta.height > 0 {
+		r.client.updateSessionMetrics(raw.sessionID, raw.meta.width, raw.meta.height)
+	}
+	ref := screencastFrameRef{sessionID: raw.sessionID, gen: raw.gen, seq: seq}
+	if r.handleScreencastSettle(ref, frame) {
+		r.publishMotionIfCurrent(ref, frame)
+	}
+	return true
 }
 
 func (r *captureRunner) isStaleFrame(raw rawScreencastFrame, frame CapturedFrame) bool {
@@ -464,149 +432,6 @@ func dimsNear(got, want pageMetrics) bool {
 		dh = -dh
 	}
 	return dw <= viewportMatchTolerancePx && dh <= viewportMatchTolerancePx
-}
-
-func (r *captureRunner) focusAndFallbackLoop(ctx context.Context, sig captureSignals) {
-	timer := time.NewTimer(r.opts.FirstFrameFallback)
-	defer timer.Stop()
-	settle := newSettleLoopState()
-	defer settle.stop()
-
-	var fallbackCancel context.CancelFunc
-	cancelFallback := func() {
-		if fallbackCancel != nil {
-			fallbackCancel()
-			fallbackCancel = nil
-		}
-	}
-	defer cancelFallback()
-
-	var anchorCancel context.CancelFunc
-	cancelAnchor := func() {
-		if anchorCancel != nil {
-			anchorCancel()
-			anchorCancel = nil
-		}
-	}
-	defer cancelAnchor()
-
-	formatChanges := r.opts.FormatChanges
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-r.client.done:
-			return
-		case nextSession := <-sig.focus:
-			curSession, _ := r.currentSession()
-			if nextSession == "" || nextSession == curSession {
-				continue
-			}
-			cancelFallback()
-			cancelAnchor()
-			settle.stop()
-			prevSession := r.swapSession(nextSession)
-			baseFormat := r.resetFormatForLifecycle()
-			r.client.stopScreencastBestEffort(prevSession)
-			startCtx, startCancel := context.WithTimeout(ctx, cdpOpTimeout)
-			_ = r.client.startScreencastCommand(startCtx, nextSession, baseFormat)
-			startCancel()
-			timer.Reset(r.opts.FirstFrameFallback)
-		case <-sig.viewport:
-			cancelFallback()
-			cancelAnchor()
-			settle.stop()
-			r.bumpGeneration()
-			baseFormat := r.resetFormatForLifecycle()
-			curSession, _ := r.currentSession()
-			r.client.stopScreencastBestEffort(curSession)
-			startCtx, startCancel := context.WithTimeout(ctx, cdpOpTimeout)
-			_ = r.client.startScreencastCommand(startCtx, curSession, baseFormat)
-			startCancel()
-			timer.Reset(r.opts.FirstFrameFallback)
-		case nextFormat, ok := <-formatChanges:
-			if !ok {
-				formatChanges = nil
-				continue
-			}
-			r.applyFormatChange(ctx, nextFormat)
-		case <-sig.pace:
-			r.ackPacer.wake()
-		case <-sig.motionScale:
-			r.applyMotionScale(ctx)
-		case target := <-r.settleCh:
-			settle.schedule(target)
-		case <-r.opts.AnchorRequests:
-			if !r.opts.IdleLossless {
-				continue
-			}
-			cancelAnchor()
-			sessionID, gen := r.currentSession()
-			shotCtx, cancel := context.WithTimeout(ctx, fallbackScreenshotTimeout)
-			anchorCancel = cancel
-			r.wg.Go(func() { r.runAnchorScreenshot(shotCtx, cancel, sessionID, gen) })
-		case <-settle.timer.C:
-			if !settle.active {
-				continue
-			}
-			target := settle.target
-			settle.stop()
-			shotCtx, cancel := context.WithTimeout(ctx, fallbackScreenshotTimeout)
-			settle.cancel = cancel
-			r.wg.Go(func() { r.runSettleScreenshot(shotCtx, cancel, target) })
-		case <-timer.C:
-			if r.isCurrentReceived() {
-				continue
-			}
-			cancelFallback()
-			sessionID, gen := r.currentSession()
-			shotCtx, cancel := context.WithTimeout(ctx, fallbackScreenshotTimeout)
-			fallbackCancel = cancel
-			r.wg.Go(func() { r.runFallbackScreenshot(shotCtx, cancel, sessionID, gen) })
-		}
-	}
-}
-
-func (r *captureRunner) runFallbackScreenshot(ctx context.Context, cancel context.CancelFunc, sessionID string, gen uint64) {
-	defer cancel()
-	frame, err := r.client.captureScreenshotWithMode(ctx, sessionID, r.opts.IdleLossless)
-	if err != nil {
-		return
-	}
-	r.publishFallbackIfCurrent(sessionID, gen, frame)
-}
-
-func (c *Client) startScreencastCommand(ctx context.Context, sessionID string, format ScreencastFormat) error {
-	format = cmp.Or(format, defaultScreencastFormat)
-	params := map[string]any{
-		"format":        string(format),
-		"everyNthFrame": defaultEveryNthFrame,
-	}
-	if format == ScreencastFormatJPEG {
-		params["quality"] = defaultScreencastQuality
-	}
-	if bounds := scaledScreencastBounds(c.expectedUserViewport(sessionID), c.currentMotionScale()); bounds.width > 0 && bounds.height > 0 {
-		params["maxWidth"] = bounds.width
-		params["maxHeight"] = bounds.height
-	}
-	_, err := c.call(ctx, cdpRequest{
-		Method:    "Page.startScreencast",
-		SessionID: sessionID,
-		Params:    params,
-	})
-	if err != nil {
-		return fmt.Errorf("chrome: Page.startScreencast: %w", err)
-	}
-	return nil
-}
-
-func (c *Client) stopScreencastBestEffort(sessionID string) {
-	stopCtx, cancel := context.WithTimeout(context.Background(), cdpShutdownGrace)
-	defer cancel()
-	_ = c.sendAsync(stopCtx, cdpRequest{
-		Method:    "Page.stopScreencast",
-		SessionID: sessionID,
-	})
 }
 
 func normalizeCaptureOptions(opts CaptureOptions) CaptureOptions {

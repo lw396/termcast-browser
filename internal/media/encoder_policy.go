@@ -115,34 +115,16 @@ func (e *FFmpegEncoder) SetQuality(preset QualityPreset) {
 	if err != nil {
 		return
 	}
-
-	e.mu.Lock()
-	if e.closed {
-		e.mu.Unlock()
-		return
-	}
-	e.cfg.Quality = parsed
-	if e.profileCRF != 0 || e.vbvBufMultiplier != 0 {
-		e.profileCRF = 0
-		e.vbvBufMultiplier = 0
-		e.policyDirty = true
-	}
-	e.chromaPref = ChromaPrefDefault
-	needProbe := !e.hwProbed && !e.hwFailed && ShouldProbeHardware(e.cfg.Codec, e.cfg.HWAccel, parsed)
-	if !needProbe {
-		e.applySelectionLocked()
-		e.mu.Unlock()
-		return
-	}
-	e.mu.Unlock()
-
-	e.ensureHWProbed()
-
-	e.mu.Lock()
-	if !e.closed {
-		e.applySelectionLocked()
-	}
-	e.mu.Unlock()
+	e.updatePolicyAndProbe(func() bool {
+		e.cfg.Quality = parsed
+		if e.profileCRF != 0 || e.vbvBufMultiplier != 0 {
+			e.profileCRF = 0
+			e.vbvBufMultiplier = 0
+			e.policyDirty = true
+		}
+		e.chromaPref = ChromaPrefDefault
+		return !e.hwProbed && !e.hwFailed && ShouldProbeHardware(e.cfg.Codec, e.cfg.HWAccel, parsed)
+	})
 }
 
 func (e *FFmpegEncoder) ApplyEncoderProfile(profile EncoderProfile) {
@@ -150,24 +132,28 @@ func (e *FFmpegEncoder) ApplyEncoderProfile(profile EncoderProfile) {
 	if profile.PreferFullChroma {
 		wantPref = ChromaPref444
 	}
+	e.updatePolicyAndProbe(func() bool {
+		if profile.BitrateKbps > 0 {
+			e.cfg.BitrateKbps = profile.BitrateKbps
+		}
+		if e.profileCRF != profile.CRF || e.vbvBufMultiplier != profile.VBVBufMultiplier {
+			e.profileCRF = profile.CRF
+			e.vbvBufMultiplier = profile.VBVBufMultiplier
+			e.policyDirty = true
+		}
+		e.chromaPref = wantPref
+		return wantPref == ChromaPref420 && !e.hwProbed && !e.hwFailed &&
+			e.cfg.Codec == CodecH264 && e.cfg.HWAccel == HWAccelAuto
+	})
+}
 
+func (e *FFmpegEncoder) updatePolicyAndProbe(mutate func() bool) {
 	e.mu.Lock()
 	if e.closed {
 		e.mu.Unlock()
 		return
 	}
-	if profile.BitrateKbps > 0 {
-		e.cfg.BitrateKbps = profile.BitrateKbps
-	}
-	if e.profileCRF != profile.CRF || e.vbvBufMultiplier != profile.VBVBufMultiplier {
-		e.profileCRF = profile.CRF
-		e.vbvBufMultiplier = profile.VBVBufMultiplier
-		e.policyDirty = true
-	}
-	e.chromaPref = wantPref
-	needProbe := wantPref == ChromaPref420 && !e.hwProbed && !e.hwFailed &&
-		e.cfg.Codec == CodecH264 && e.cfg.HWAccel == HWAccelAuto
-	if !needProbe {
+	if !mutate() {
 		e.applySelectionLocked()
 		e.mu.Unlock()
 		return

@@ -104,46 +104,50 @@ func (d *Daemon) prepareSessionStream(ctx context.Context, vs *ViewingSession, c
 		return sessionStream{}, err
 	}
 
-	bitrateCtrl := newSessionBitrateController(enc, bitrateInit{width: width, height: height, quality: activeQuality})
-	adaptive := newSessionAdaptive(adaptiveSpec{codec: codec, feedbackEnabled: vs.ServerHello.NetworkFeedback})
-	attachFastLoop(adaptive, client)
-	metrics := newPipelineMetrics()
-	slowLoop := newSlowLoopController(slowLoopSpec{
-		enc: enc, bitrateCtrl: bitrateCtrl, adaptive: adaptive,
-		metrics: metrics, quality: activeQuality, width: width, height: height,
+	stream := d.buildSessionStream(sessionBuildSpec{
+		vs: vs, client: client, enc: enc, codec: codec,
+		quality: activeQuality, width: width, height: height, state: state,
 	})
-	status := newSessionStatusTracker(sessionStatusSpec{
-		sess:             vs.Session,
-		codec:            codec,
-		enc:              enc,
-		bitrateCtrl:      bitrateCtrl,
-		adaptive:         adaptive,
-		slowLoop:         slowLoop,
-		quality:          activeQuality,
-		onQualityChanged: state.setQuality,
-		cdpProxyAddr:     d.CDPProxyAddr(),
-		profileDir:       d.cfg.UserDataDir,
-		metrics:          metrics,
-	})
-	if err := status.emitInitial(ctx); err != nil {
+	if err := stream.status.emitInitial(ctx); err != nil {
 		_ = enc.Close()
 		return sessionStream{}, err
 	}
+	return stream, nil
+}
+
+type sessionBuildSpec struct {
+	vs      *ViewingSession
+	client  *chrome.Client
+	enc     media.Encoder
+	codec   media.Codec
+	quality media.QualityPreset
+	width   int
+	height  int
+	state   *sessionState
+}
+
+func (d *Daemon) buildSessionStream(spec sessionBuildSpec) sessionStream {
+	bitrateCtrl := newSessionBitrateController(spec.enc, bitrateInit{width: spec.width, height: spec.height, quality: spec.quality})
+	adaptive := newSessionAdaptive(adaptiveSpec{codec: spec.codec, width: spec.width, height: spec.height})
+	attachFastLoop(adaptive, spec.client)
+	metrics := newPipelineMetrics()
+	slowLoop := newSlowLoopController(slowLoopSpec{
+		enc: spec.enc, bitrateCtrl: bitrateCtrl, adaptive: adaptive,
+		metrics: metrics, quality: spec.quality, width: spec.width, height: spec.height,
+	})
+	status := newSessionStatusTracker(sessionStatusSpec{
+		sess: spec.vs.Session, codec: spec.codec, enc: spec.enc,
+		bitrateCtrl: bitrateCtrl, adaptive: adaptive, slowLoop: slowLoop,
+		quality: spec.quality, onQualityChanged: spec.state.setQuality,
+		cdpProxyAddr: d.CDPProxyAddr(), profileDir: d.cfg.UserDataDir, metrics: metrics,
+	})
 	return sessionStream{
-		sess:              vs.Session,
-		client:            client,
-		enc:               enc,
-		bitrateCtrl:       bitrateCtrl,
-		adaptive:          adaptive,
-		slowLoop:          slowLoop,
-		metrics:           metrics,
-		status:            status,
-		captureFormat:     captureFormatForCodec(codec),
-		idleLossless:      vs.ServerHello.IdleLossless,
-		tileDiff:          vs.ServerHello.TileDiff,
-		keyFrameRequests:  vs.KeyFrameRequests,
-		transportUpgrades: vs.TransportUpgrades,
-	}, nil
+		sess: spec.vs.Session, client: spec.client, enc: spec.enc,
+		bitrateCtrl: bitrateCtrl, adaptive: adaptive, slowLoop: slowLoop,
+		metrics: metrics, status: status, captureFormat: captureFormatForCodec(spec.codec),
+		idleLossless: spec.vs.ServerHello.IdleLossless, tileDiff: spec.vs.ServerHello.TileDiff,
+		keyFrameRequests: spec.vs.KeyFrameRequests, transportUpgrades: spec.vs.TransportUpgrades,
+	}
 }
 
 func captureFormatForCodec(codec media.Codec) chrome.ScreencastFormat {
@@ -211,6 +215,30 @@ func classifyStreamExit(ctx context.Context, in streamExitInput) error {
 	return in.ctrlErr
 }
 
+type sessionPumpWiring struct {
+	frames        <-chan chrome.CapturedFrame
+	pliCh         <-chan struct{}
+	forceKeyCh    <-chan struct{}
+	anchorReqCh   chan<- struct{}
+	captureWiring captureSourceWiring
+}
+
+func buildFramePump(stream sessionStream, wired sessionPumpWiring) framePump {
+	var onStatusCheck func(context.Context) error
+	if stream.status != nil {
+		onStatusCheck = stream.status.emitIfChanged
+	}
+	return framePump{
+		sess: stream.sess, frames: wired.frames, enc: stream.enc,
+		keyFrameRequests: stream.keyFrameRequests, transportUpgrades: stream.transportUpgrades,
+		forceKeyRequests: wired.forceKeyCh, pliRequests: wired.pliCh, anchorRequests: wired.anchorReqCh,
+		captureSource: wired.captureWiring.ctrl, captureResets: wired.captureWiring.resetCh,
+		bitrateCtrl: stream.bitrateCtrl, adaptive: stream.adaptive, slowLoop: stream.slowLoop,
+		metrics: stream.metrics, statusInterval: defaultMetricsEmitInterval,
+		tileDiff: stream.tileDiff, onStatusCheck: onStatusCheck,
+	}
+}
+
 func (d *Daemon) streamSession(ctx context.Context, stream sessionStream) error {
 	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -220,64 +248,35 @@ func (d *Daemon) streamSession(ctx context.Context, stream sessionStream) error 
 		anchorReqCh = make(chan struct{}, 1)
 	}
 	captureWiring := newCaptureSourceWiring(stream)
-
 	src, err := startSessionSources(streamCtx, stream, sessionSourceOpts{anchorReqs: anchorReqCh, capture: captureWiring})
 	if err != nil {
 		return err
 	}
 	defer src.unsubState()
 
-	pliCh := make(chan struct{}, 1)
-	forceKeyCh := make(chan struct{}, 1)
+	pliCh, forceKeyCh := make(chan struct{}, 1), make(chan struct{}, 1)
+	videoErrCh := make(chan error, 1)
 	var browserDropped atomic.Bool
 	var wg sync.WaitGroup
 	wg.Go(func() { watchBrowserDrop(streamCtx, stream.client.Done(), &browserDropped, cancel) })
 	wg.Go(func() { d.pumpWorkspaceStates(streamCtx, stream.sess, src.stateCh) })
 	wg.Go(func() { pumpClipboardEvents(streamCtx, stream.sess, src.clipboardCh) })
-
-	var onStatusCheck func(context.Context) error
-	if stream.status != nil {
-		onStatusCheck = stream.status.emitIfChanged
-	}
-	videoErrCh := make(chan error, 1)
-	wg.Go(func() {
-		defer cancel()
-		videoErrCh <- pumpCapturedFrames(streamCtx, framePump{
-			sess:              stream.sess,
-			frames:            src.frames,
-			enc:               stream.enc,
-			keyFrameRequests:  stream.keyFrameRequests,
-			transportUpgrades: stream.transportUpgrades,
-			forceKeyRequests:  forceKeyCh,
-			pliRequests:       pliCh,
-			anchorRequests:    anchorReqCh,
-			captureSource:     captureWiring.ctrl,
-			captureResets:     captureWiring.resetCh,
-			bitrateCtrl:       stream.bitrateCtrl,
-			adaptive:          stream.adaptive,
-			slowLoop:          stream.slowLoop,
-			metrics:           stream.metrics,
-			statusInterval:    defaultMetricsEmitInterval,
-			tileDiff:          stream.tileDiff,
-			onStatusCheck:     onStatusCheck,
-		})
+	pump := buildFramePump(stream, sessionPumpWiring{
+		frames: src.frames, pliCh: pliCh, forceKeyCh: forceKeyCh,
+		anchorReqCh: anchorReqCh, captureWiring: captureWiring,
 	})
+	wg.Go(func() { defer cancel(); videoErrCh <- pumpCapturedFrames(streamCtx, pump) })
 
 	ctrlErr := d.pumpControlMessages(streamCtx, stream.sess, controlHandler{
-		client:     stream.client,
-		pliCh:      pliCh,
-		forceKeyCh: forceKeyCh,
-		status:     stream.status,
-		adaptive:   stream.adaptive,
+		client: stream.client, pliCh: pliCh, forceKeyCh: forceKeyCh,
+		status: stream.status, adaptive: stream.adaptive,
 	})
 	cancel()
 	wg.Wait()
 
 	return classifyStreamExit(ctx, streamExitInput{
-		clientDone:     stream.client.Done(),
-		browserDropped: browserDropped.Load(),
-		ctrlErr:        ctrlErr,
-		videoErr:       <-videoErrCh,
+		clientDone: stream.client.Done(), browserDropped: browserDropped.Load(),
+		ctrlErr: ctrlErr, videoErr: <-videoErrCh,
 	})
 }
 

@@ -93,20 +93,9 @@ func (c *slowLoopController) onBWESnapshot(snap media.BWESnapshot) {
 	defer c.evalMu.Unlock()
 
 	c.mu.Lock()
-	w, h := c.width, c.height
+	dims := rgbaDims{width: c.width, height: c.height}
 	c.mu.Unlock()
-
-	profile, changed := c.ladder.Evaluate(media.TierInput{
-		BWE:      snap,
-		Width:    w,
-		Height:   h,
-		EncodeMs: c.metrics.encodeMs(),
-	})
-	c.adaptive.setAdaptiveTier(string(profile.Tier))
-	if !changed {
-		return
-	}
-	c.recordAndApplyProfile(profile)
+	c.evaluateAndApplyLocked(snap, dims)
 }
 
 func (c *slowLoopController) updateViewport(width, height int) {
@@ -127,18 +116,21 @@ func (c *slowLoopController) updateViewport(width, height int) {
 	c.width = width
 	c.height = height
 	c.mu.Unlock()
+	c.evaluateAndApplyLocked(c.adaptive.snapshot(), rgbaDims{width: width, height: height})
+}
 
+func (c *slowLoopController) evaluateAndApplyLocked(snap media.BWESnapshot, dims rgbaDims) {
 	profile, changed := c.ladder.Evaluate(media.TierInput{
-		BWE:      c.adaptive.snapshot(),
-		Width:    width,
-		Height:   height,
+		BWE:      snap,
+		Width:    dims.width,
+		Height:   dims.height,
 		EncodeMs: c.metrics.encodeMs(),
 	})
 	c.adaptive.setAdaptiveTier(string(profile.Tier))
 	if !changed {
 		return
 	}
-	c.recordAndApplyProfile(profile)
+	c.recordAndApplyProfile(profile, "")
 }
 
 func (c *slowLoopController) setQuality(preset media.QualityPreset) {
@@ -153,24 +145,10 @@ func (c *slowLoopController) setQuality(preset media.QualityPreset) {
 	}
 	profile, _ := c.ladder.SetQuality(preset, c.adaptive.snapshot())
 	c.adaptive.setAdaptiveTier(string(profile.Tier))
-
-	c.mu.Lock()
-	c.targetKbps = profile.BitrateKbps
-	c.mu.Unlock()
-
-	if c.profileSetter != nil {
-		c.profileSetter.ApplyEncoderProfile(profile)
-		return
-	}
-	if c.qualitySetter != nil {
-		c.qualitySetter.SetQuality(preset)
-	}
-	if c.bitrateSetter != nil && profile.BitrateKbps > 0 {
-		c.bitrateSetter.SetBitrate(profile.BitrateKbps)
-	}
+	c.recordAndApplyProfile(profile, preset)
 }
 
-func (c *slowLoopController) recordAndApplyProfile(profile media.EncoderProfile) {
+func (c *slowLoopController) recordAndApplyProfile(profile media.EncoderProfile, fallbackQuality media.QualityPreset) {
 	c.mu.Lock()
 	c.targetKbps = profile.BitrateKbps
 	c.mu.Unlock()
@@ -178,6 +156,9 @@ func (c *slowLoopController) recordAndApplyProfile(profile media.EncoderProfile)
 	if c.profileSetter != nil {
 		c.profileSetter.ApplyEncoderProfile(profile)
 		return
+	}
+	if fallbackQuality != "" && c.qualitySetter != nil {
+		c.qualitySetter.SetQuality(fallbackQuality)
 	}
 	if c.bitrateSetter != nil && profile.BitrateKbps > 0 {
 		c.bitrateSetter.SetBitrate(profile.BitrateKbps)

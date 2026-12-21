@@ -63,9 +63,8 @@ func TestDaemonHandshakeNegotiatesNetworkFeedbackAndExcludesRaw(t *testing.T) {
 func TestSessionAdaptiveHostRTTAndStalePreUpgradeEchoFiltering(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	adaptive := newSessionAdaptive(adaptiveSpec{
-		codec:           media.CodecH264,
-		feedbackEnabled: true,
-		now:             func() time.Time { return now },
+		codec: media.CodecH264,
+		now:   func() time.Time { return now },
 	})
 	if adaptive == nil {
 		t.Fatal("newSessionAdaptive(h264) = nil")
@@ -116,7 +115,7 @@ func TestSessionAdaptiveHostRTTAndStalePreUpgradeEchoFiltering(t *testing.T) {
 }
 
 func TestRawSessionSkipsBWEAndOmitsNetworkDiagnostics(t *testing.T) {
-	if got := newSessionAdaptive(adaptiveSpec{codec: media.CodecRaw, feedbackEnabled: true}); got != nil {
+	if got := newSessionAdaptive(adaptiveSpec{codec: media.CodecRaw}); got != nil {
 		t.Fatalf("newSessionAdaptive(raw) = %+v, want nil", got)
 	}
 
@@ -377,8 +376,7 @@ func TestEndToEndImpairedTransportFeedbackBWEUpgradeAndSessionStatus(t *testing.
 	viewerSess := pipe.viewerSession()
 
 	adaptive := newSessionAdaptive(adaptiveSpec{
-		codec:           media.CodecH264,
-		feedbackEnabled: true,
+		codec: media.CodecH264,
 	})
 	metrics := newPipelineMetrics()
 	enc := &sizedStubH264Encoder{packetBytes: 24 * 1024}
@@ -535,8 +533,7 @@ func TestEndToEndLegacyPeerFallbackWithoutNetworkFeedback(t *testing.T) {
 	viewerSess := pipe.viewerSession()
 
 	adaptive := newSessionAdaptive(adaptiveSpec{
-		codec:           media.CodecH264,
-		feedbackEnabled: false,
+		codec: media.CodecH264,
 	})
 	metrics := newPipelineMetrics()
 	enc := &sizedStubH264Encoder{packetBytes: 4096}

@@ -119,37 +119,43 @@ func (v *viewerRuntime) runSession(ctx context.Context) (sessionEndKind, error) 
 
 	videoErrCh := make(chan error, 1)
 	var wg sync.WaitGroup
-	wg.Go(func() {
-		err := v.renderVideoStream(loopCtx)
-		videoErrCh <- err
-		if err != nil && !errors.Is(err, errTransportClosed) {
-			cancel()
-		}
-	})
-
-	if v.resizeCh != nil {
-		wg.Go(func() { v.watchResize(loopCtx) })
-	}
-	if v.inputChunks != nil {
-		wg.Go(func() { v.pumpInput(loopCtx, cancel) })
-	}
-	if v.quicUpgrade != nil {
-		wg.Go(func() { v.quicUpgrade(loopCtx) })
-	}
-	if notifier, ok := v.sess.(transport.VideoDropNotifier); ok {
-		wg.Go(func() { v.watchVideoDrops(loopCtx, notifier.VideoDrops()) })
-	}
-	if v.networkFeedback.isEnabled() {
-		wg.Go(func() { v.networkFeedback.runLoop(loopCtx, v.sess, defaultNetworkFeedbackInterval) })
-	}
-	wg.Go(func() { v.watchModalDiagnostics(loopCtx) })
+	v.startSessionWorkers(loopCtx, cancel, &wg, videoErrCh)
 
 	_ = v.pumpControlFromServer(loopCtx)
 	cancel()
 	_ = v.sess.Close()
 	wg.Wait()
 
-	videoErr := <-videoErrCh
+	return v.classifySessionEnd(ctx, <-videoErrCh)
+}
+
+func (v *viewerRuntime) startSessionWorkers(ctx context.Context, cancel context.CancelFunc, wg *sync.WaitGroup, videoErrCh chan<- error) {
+	wg.Go(func() {
+		err := v.renderVideoStream(ctx)
+		videoErrCh <- err
+		if err != nil && !errors.Is(err, errTransportClosed) {
+			cancel()
+		}
+	})
+	if v.resizeCh != nil {
+		wg.Go(func() { v.watchResize(ctx) })
+	}
+	if v.inputChunks != nil {
+		wg.Go(func() { v.pumpInput(ctx, cancel) })
+	}
+	if v.quicUpgrade != nil {
+		wg.Go(func() { v.quicUpgrade(ctx) })
+	}
+	if notifier, ok := v.sess.(transport.VideoDropNotifier); ok {
+		wg.Go(func() { v.watchVideoDrops(ctx, notifier.VideoDrops()) })
+	}
+	if v.networkFeedback.isEnabled() {
+		wg.Go(func() { v.networkFeedback.runLoop(ctx, v.sess, defaultNetworkFeedbackInterval) })
+	}
+	wg.Go(func() { v.watchModalDiagnostics(ctx) })
+}
+
+func (v *viewerRuntime) classifySessionEnd(ctx context.Context, videoErr error) (sessionEndKind, error) {
 	if v.exitRequested.Load() || ctx.Err() != nil {
 		return sessionEndExit, nil
 	}
@@ -356,43 +362,6 @@ func (v *viewerRuntime) handleCanvasResize(physW, physH int, vp protocol.Viewpor
 	if rerender != nil {
 		_ = v.renderFrameWithTransformLocked(rerender, tr, isAgent)
 	}
-}
-
-func (v *viewerRuntime) watchVideoDrops(ctx context.Context, drops <-chan struct{}) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case _, ok := <-drops:
-			if !ok {
-				return
-			}
-			v.networkFeedback.recordDrop()
-			v.maybeSendPLI(ctx, "stream_drop")
-		}
-	}
-}
-
-func (v *viewerRuntime) maybeSendPLI(ctx context.Context, reason string) {
-	v.pliMu.Lock()
-	if time.Since(v.lastPLI) < minViewerPLIInterval {
-		v.pliMu.Unlock()
-		return
-	}
-	v.lastPLI = time.Now()
-	v.pliMu.Unlock()
-
-	_ = v.sess.SendControl(ctx, protocol.ControlMessage{
-		Type:            protocol.MessageTypeRequestKeyFrame,
-		RequestKeyFrame: &protocol.KeyFrameRequest{Reason: reason},
-	})
-}
-
-func (v *viewerRuntime) pendingVideoFrames() int {
-	if p, ok := v.sess.(transport.PendingVideoProvider); ok {
-		return p.PendingVideoFrames()
-	}
-	return 0
 }
 
 type decodedVideoResult struct {

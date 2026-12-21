@@ -18,6 +18,10 @@ const (
 const (
 	defaultBWEMinKbps        = 300
 	defaultBWEMaxKbps        = 20000
+	bweMinViewportFloorKbps  = 200
+	bweMinViewportCeilKbps   = 800
+	bweMaxViewportFloorKbps  = 4500
+	bweRefViewportMaxKbps    = 14000
 	defaultBWEInitialKbps    = 6000
 	bweColdStartFastKbps     = 16000
 	bweColdStartNormalKbps   = 5000
@@ -45,10 +49,22 @@ const (
 type BWEConfig struct {
 	MinKbps          int
 	MaxKbps          int
+	Width            int
+	Height           int
 	FastRTTThreshold time.Duration
 	SlowRTTThreshold time.Duration
 	MinRTTWindow     time.Duration
 	Now              func() time.Time
+}
+
+func ViewportBWEBounds(width, height int) (int, int) {
+	if width <= 0 || height <= 0 {
+		return defaultBWEMinKbps, defaultBWEMaxKbps
+	}
+	scale := math.Sqrt(float64(width) * float64(height) / referenceViewportPixels)
+	minKbps := clampInt(int(math.Round(float64(defaultBWEMinKbps)*scale)), bweMinViewportFloorKbps, bweMinViewportCeilKbps)
+	maxKbps := clampInt(int(math.Round(float64(bweRefViewportMaxKbps)*scale)), bweMaxViewportFloorKbps, defaultBWEMaxKbps)
+	return minKbps, maxKbps
 }
 
 type NetworkFeedbackObservation struct {
@@ -79,8 +95,10 @@ type rttSample struct {
 }
 
 type BandwidthEstimator struct {
-	mu  sync.Mutex
-	cfg BWEConfig
+	mu        sync.Mutex
+	cfg       BWEConfig
+	viewportW int
+	viewportH int
 
 	hasFeedback      bool
 	coldStartPending bool
@@ -112,6 +130,8 @@ func NewBandwidthEstimator(cfg BWEConfig) *BandwidthEstimator {
 	initKbps := clampInt(defaultBWEInitialKbps, norm.MinKbps, norm.MaxKbps)
 	return &BandwidthEstimator{
 		cfg:              norm,
+		viewportW:        norm.Width,
+		viewportH:        norm.Height,
 		coldStartPending: true,
 		delayTargetKbps:  initKbps,
 		lossTargetKbps:   initKbps,
@@ -119,9 +139,26 @@ func NewBandwidthEstimator(cfg BWEConfig) *BandwidthEstimator {
 	}
 }
 
+func (e *BandwidthEstimator) SetViewport(width, height int) {
+	if width <= 0 || height <= 0 {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if width == e.viewportW && height == e.viewportH {
+		return
+	}
+	e.viewportW = width
+	e.viewportH = height
+	e.cfg.MinKbps, e.cfg.MaxKbps = ViewportBWEBounds(width, height)
+	e.delayTargetKbps = clampInt(e.delayTargetKbps, e.cfg.MinKbps, e.cfg.MaxKbps)
+	e.lossTargetKbps = clampInt(e.lossTargetKbps, e.cfg.MinKbps, e.cfg.MaxKbps)
+}
+
 func normalizeBWEConfig(cfg BWEConfig) BWEConfig {
-	cfg.MinKbps = cmp.Or(cfg.MinKbps, defaultBWEMinKbps)
-	cfg.MaxKbps = cmp.Or(cfg.MaxKbps, defaultBWEMaxKbps)
+	defMin, defMax := ViewportBWEBounds(cfg.Width, cfg.Height)
+	cfg.MinKbps = cmp.Or(cfg.MinKbps, defMin)
+	cfg.MaxKbps = cmp.Or(cfg.MaxKbps, defMax)
 	if cfg.MaxKbps < cfg.MinKbps {
 		cfg.MaxKbps = cfg.MinKbps
 	}
@@ -155,8 +192,12 @@ func (e *BandwidthEstimator) ObserveFeedback(obs NetworkFeedbackObservation) BWE
 		coldStarted = e.observeRTTLocked(now, obs.RTT)
 	}
 
-	dt := e.elapsedRateStepLocked(now, e.lastFeedbackAt)
-	e.lastFeedbackAt = now
+	var dt time.Duration
+	if coldStarted {
+		e.lastFeedbackAt = now
+	} else {
+		dt = consumeRateStep(now, &e.lastFeedbackAt)
+	}
 
 	if obs.FramesDropped > 0 {
 		e.applyLossDropLocked(now, sampleKbps)
@@ -370,11 +411,9 @@ func (e *BandwidthEstimator) recoverLossTrackLocked(now time.Time, dt time.Durat
 }
 
 func (e *BandwidthEstimator) updateSenderOnlyLocked(now time.Time, obs SendObservation, highQueue bool) {
-	dt := e.elapsedRateStepLocked(now, e.lastSendAt)
-	e.lastSendAt = now
-
 	congested := obs.DroppedFrames > 0 || highQueue || obs.SendDuration >= defaultSlowSendThreshold
 	if congested {
+		e.lastSendAt = now
 		e.sendCongestCnt++
 		if e.sendCongestCnt >= 2 || obs.DroppedFrames > 0 {
 			e.overusing = true
@@ -391,6 +430,7 @@ func (e *BandwidthEstimator) updateSenderOnlyLocked(now time.Time, obs SendObser
 		return
 	}
 	e.overusing = false
+	dt := consumeRateStep(now, &e.lastSendAt)
 	if dt <= 0 {
 		return
 	}
@@ -401,14 +441,16 @@ func (e *BandwidthEstimator) updateSenderOnlyLocked(now time.Time, obs SendObser
 	e.recoverLossTrackLocked(now, dt)
 }
 
-func (e *BandwidthEstimator) elapsedRateStepLocked(now, prev time.Time) time.Duration {
+func consumeRateStep(now time.Time, prev *time.Time) time.Duration {
 	if prev.IsZero() {
+		*prev = now
 		return 0
 	}
-	dt := now.Sub(prev)
+	dt := now.Sub(*prev)
 	if dt < bweMinRateUpdateInterval {
 		return 0
 	}
+	*prev = now
 	return min(dt, bweMaxRateUpdateInterval)
 }
 
@@ -437,7 +479,8 @@ func (e *BandwidthEstimator) classifyLinkStateLocked(now time.Time, estKbps int)
 
 	recentOveruse := !e.lastOveruseAt.IsZero() && now.Sub(e.lastOveruseAt) < bweRecentOveruseHold
 	lowRTT := e.hasRTT && e.minRTT < e.cfg.FastRTTThreshold && e.smoothedRTT <= e.cfg.FastRTTThreshold+5*time.Millisecond
-	if e.hasFeedback && lowRTT && !recentOveruse && estKbps >= bweFastMinKbps {
+	fastMinKbps := min(bweFastMinKbps, int(math.Round(float64(e.cfg.MaxKbps)*0.75)))
+	if e.hasFeedback && lowRTT && !recentOveruse && estKbps >= fastMinKbps {
 		return LinkStateFast
 	}
 	return LinkStateNormal

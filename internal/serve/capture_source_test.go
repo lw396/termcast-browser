@@ -17,9 +17,8 @@ import (
 func TestSessionAdaptiveSetCaptureDiagnosticsMergesWithoutClobbering(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	adaptive := newSessionAdaptive(adaptiveSpec{
-		codec:           media.CodecH264,
-		feedbackEnabled: true,
-		now:             func() time.Time { return now },
+		codec: media.CodecH264,
+		now:   func() time.Time { return now },
 	})
 	adaptive.observeSend(media.SendObservation{Width: 1280, Height: 720, SendDuration: time.Millisecond})
 
@@ -55,9 +54,8 @@ func TestCaptureSourceControllerStateTransitionsAndExclusions(t *testing.T) {
 	}
 
 	adaptive := newSessionAdaptive(adaptiveSpec{
-		codec:           media.CodecH264,
-		feedbackEnabled: true,
-		now:             readClock,
+		codec: media.CodecH264,
+		now:   readClock,
 	})
 	var changes []chrome.ScreencastFormat
 	ctrl := newCaptureSourceController(captureSourceSpec{
@@ -77,15 +75,20 @@ func TestCaptureSourceControllerStateTransitionsAndExclusions(t *testing.T) {
 		t.Fatalf("anchored without fast link = %q, want jpeg", got)
 	}
 
-	// Fast feedback while anchored switches to PNG.
+	// Fast feedback while idle-anchored (no localized update yet) stays JPEG so first scroll stays JPEG.
 	ts1 := adaptive.nextPacketTimestamp()
 	now = now.Add(5 * time.Millisecond)
 	adaptive.observeFeedback(protocol.NetworkFeedback{
 		EchoTimestampNs: int64(ts1),
 		FramesReceived:  1,
 	})
-	if got := ctrl.format(); got != chrome.ScreencastFormatPNG {
-		t.Fatalf("anchored on fast link = %q, want png", got)
+	if got := ctrl.format(); got != chrome.ScreencastFormatJPEG {
+		t.Fatalf("idle-anchored without localized update = %q, want jpeg", got)
+	}
+
+	// Localized Tile Diff hit on fast anchored link switches to PNG.
+	if got := ctrl.noteLocalizedUpdate(true); got != chrome.ScreencastFormatPNG {
+		t.Fatalf("localized update on fast anchored link = %q, want png", got)
 	}
 
 	// Transport upgrade clears fast state and immediately reverts to JPEG.
@@ -95,7 +98,7 @@ func TestCaptureSourceControllerStateTransitionsAndExclusions(t *testing.T) {
 		t.Fatalf("post-upgrade format = %q, want jpeg", got)
 	}
 
-	// Post-upgrade fast feedback re-enables PNG while still anchored.
+	// Post-upgrade fast feedback re-enables PNG while still anchored and localized.
 	ts2 := adaptive.nextPacketTimestamp()
 	now = now.Add(4 * time.Millisecond)
 	adaptive.observeFeedback(protocol.NetworkFeedback{
@@ -106,20 +109,31 @@ func TestCaptureSourceControllerStateTransitionsAndExclusions(t *testing.T) {
 		t.Fatalf("post-upgrade fast format = %q, want png", got)
 	}
 
-	// Anchor invalidation reverts to JPEG immediately.
+	// Anchor invalidation reverts to JPEG immediately and clears localized state.
 	if got := ctrl.setAnchored(false); got != chrome.ScreencastFormatJPEG {
 		t.Fatalf("unanchored format = %q, want jpeg", got)
 	}
 
-	// Re-anchor on fast link -> PNG, then reset() reverts to JPEG.
-	if got := ctrl.setAnchored(true); got != chrome.ScreencastFormatPNG {
-		t.Fatalf("re-anchored fast format = %q, want png", got)
+	// Re-anchoring at idle stays JPEG until a localized update arrives; resetForLosslessRecovery preserves anchor.
+	if got := ctrl.setAnchored(true); got != chrome.ScreencastFormatJPEG {
+		t.Fatalf("re-anchored idle format = %q, want jpeg", got)
 	}
-	if got := ctrl.reset(); got != chrome.ScreencastFormatJPEG {
-		t.Fatalf("reset() format = %q, want jpeg", got)
+	if got := ctrl.noteLocalizedUpdate(true); got != chrome.ScreencastFormatPNG {
+		t.Fatalf("localized update after re-anchor = %q, want png", got)
+	}
+	if got := ctrl.resetForLosslessRecovery(true); got != chrome.ScreencastFormatJPEG || !ctrl.isAnchored() {
+		t.Fatalf("resetForLosslessRecovery(true) = (%q, anchored=%v), want (jpeg, true)", got, ctrl.isAnchored())
+	}
+	if got := ctrl.noteLocalizedUpdate(true); got != chrome.ScreencastFormatPNG {
+		t.Fatalf("localized update after lossless recovery = %q, want png", got)
+	}
+	if got := ctrl.reset(); got != chrome.ScreencastFormatJPEG || ctrl.isAnchored() {
+		t.Fatalf("reset() = (%q, anchored=%v), want (jpeg, false)", got, ctrl.isAnchored())
 	}
 
 	want := []chrome.ScreencastFormat{
+		chrome.ScreencastFormatPNG,
+		chrome.ScreencastFormatJPEG,
 		chrome.ScreencastFormatPNG,
 		chrome.ScreencastFormatJPEG,
 		chrome.ScreencastFormatPNG,
@@ -147,8 +161,7 @@ func TestCaptureSourceWiringLeavesRawAndNonTileDiffUntouched(t *testing.T) {
 	}
 
 	noTileAdaptive := newSessionAdaptive(adaptiveSpec{
-		codec:           media.CodecH264,
-		feedbackEnabled: true,
+		codec: media.CodecH264,
 	})
 	noTileWiring := newCaptureSourceWiring(sessionStream{
 		adaptive: noTileAdaptive,
@@ -201,8 +214,7 @@ func TestImpairedTransportLosslessPNGTileDiffFidelityFallbackAndResets(t *testin
 	viewerSess := pipe.viewerSession()
 
 	adaptive := newSessionAdaptive(adaptiveSpec{
-		codec:           media.CodecH264,
-		feedbackEnabled: true,
+		codec: media.CodecH264,
 	})
 	metrics := newPipelineMetrics()
 	enc := &restartSimEncoder{}
@@ -298,18 +310,20 @@ func TestImpairedTransportLosslessPNGTileDiffFidelityFallbackAndResets(t *testin
 	fullScroll := color.RGBA{R: 20, G: 110, B: 60, A: 255}
 	anchorPNG := encodeServeSolidPNG(t, size, bg)
 
-	// 1. Send PNG anchor on healthy fast link -> switches capture format to PNG.
+	// 1. Send PNG anchor on healthy fast link -> stays JPEG until a localized update confirms locality.
 	frames <- chrome.CapturedFrame{Width: 128, Height: 128, PNG: anchorPNG, SourceFormat: chrome.ScreencastFormatPNG}
 	pkt1 := recvVideoFrame(t, ctx, receivedCh)
 	if pkt1.codec != string(media.CodecPNG) {
 		t.Fatalf("pkt1 codec = %q, want png", pkt1.codec)
 	}
-	waitFormatChange(t, ctx, wiring.formatCh, chrome.ScreencastFormatPNG)
 	waitForStatusMatch(t, ctx, viewerSess, func(s protocol.SessionStatus) bool {
-		return s.LinkState == string(media.LinkStateFast) && s.Pipeline != nil && s.Pipeline.CaptureFormat == "png"
+		return s.LinkState == string(media.LinkStateFast) && s.Pipeline != nil && s.Pipeline.CaptureFormat == "jpeg"
 	})
+	if got := wiring.ctrl.format(); got != chrome.ScreencastFormatJPEG {
+		t.Fatalf("idle-anchored format before localized update = %q, want jpeg", got)
+	}
 
-	// 2. Localized text selection drag with sharp 1px colored strokes + subtle hover tint.
+	// 2. First localized update triggers PNG screencast switch; subsequent PNG localized update decodes bit-exact.
 	selected := makeServeSolidRGBA(size, bg)
 	canvas := rgbaCanvas{data: selected, width: 128}
 	paintServeRect(canvas, image.Rect(6, 6, 42, 26), selectionBlue)
@@ -317,12 +331,24 @@ func TestImpairedTransportLosslessPNGTileDiffFidelityFallbackAndResets(t *testin
 	paintServeRect(canvas, image.Rect(14, 10, 15, 22), color.RGBA{R: 255, G: 255, B: 255, A: 255})
 	paintServeRect(canvas, image.Rect(44, 6, 56, 20), subtleHover)
 
-	frames <- chrome.CapturedFrame{Width: 128, Height: 128, Data: selected, SourceFormat: chrome.ScreencastFormatPNG}
+	frames <- chrome.CapturedFrame{Width: 128, Height: 128, Data: selected, SourceFormat: chrome.ScreencastFormatJPEG}
 	pkt2 := recvVideoFrame(t, ctx, receivedCh)
 	if pkt2.codec != string(media.CodecTile) {
-		t.Fatalf("localized selection pkt codec = %q, want tile", pkt2.codec)
+		t.Fatalf("first localized selection pkt codec = %q, want tile", pkt2.codec)
 	}
-	if !bytes.Equal(pkt2.frame.Data, selected) {
+	waitFormatChange(t, ctx, wiring.formatCh, chrome.ScreencastFormatPNG)
+	waitForStatusMatch(t, ctx, viewerSess, func(s protocol.SessionStatus) bool {
+		return s.LinkState == string(media.LinkStateFast) && s.Pipeline != nil && s.Pipeline.CaptureFormat == "png"
+	})
+
+	selected2 := bytes.Clone(selected)
+	paintServeRect(rgbaCanvas{data: selected2, width: 128}, image.Rect(18, 10, 19, 22), crispRedText)
+	frames <- chrome.CapturedFrame{Width: 128, Height: 128, Data: selected2, SourceFormat: chrome.ScreencastFormatPNG}
+	pkt2b := recvVideoFrame(t, ctx, receivedCh)
+	if pkt2b.codec != string(media.CodecTile) {
+		t.Fatalf("localized PNG selection pkt codec = %q, want tile", pkt2b.codec)
+	}
+	if !bytes.Equal(pkt2b.frame.Data, selected2) {
 		t.Fatal("decoded localized PNG Tile Diff pixels did not match exact 4:4:4 RGBA source")
 	}
 	if got := enc.RestartCount(); got != 0 {
@@ -336,8 +362,7 @@ func TestImpairedTransportLosslessPNGTileDiffFidelityFallbackAndResets(t *testin
 		queueDepth:    14,
 		queueCapacity: 16,
 	})
-	// Trigger a localized update so impaired send/feedback drives BWE out of fast.
-	hover2 := bytes.Clone(selected)
+	hover2 := bytes.Clone(selected2)
 	paintServeRect(rgbaCanvas{data: hover2, width: 128}, image.Rect(6, 28, 30, 38), color.RGBA{R: 180, G: 40, B: 200, A: 255})
 	frames <- chrome.CapturedFrame{Width: 128, Height: 128, Data: hover2, SourceFormat: chrome.ScreencastFormatJPEG}
 	pkt3 := recvVideoFrame(t, ctx, receivedCh)
@@ -352,10 +377,12 @@ func TestImpairedTransportLosslessPNGTileDiffFidelityFallbackAndResets(t *testin
 		t.Fatalf("ffmpeg RestartCount after fast->congested format revert = %d, want 0", got)
 	}
 
-	// 4. Restore fast link via fresh fast feedback -> re-enables PNG, then full-viewport motion reverts to JPEG.
+	// 4. Restore fast link via fresh fast feedback -> re-anchor + localized hit enables PNG, then full-viewport motion reverts to JPEG.
 	pipe.setProfile(impairmentProfile{oneWayDelay: 2 * time.Millisecond, kbpsCap: 25000})
 	adaptive.onTransportUpgrade()
 	frames <- chrome.CapturedFrame{Width: 128, Height: 128, PNG: anchorPNG, SourceFormat: chrome.ScreencastFormatPNG}
+	_ = recvVideoFrame(t, ctx, receivedCh)
+	frames <- chrome.CapturedFrame{Width: 128, Height: 128, Data: selected, SourceFormat: chrome.ScreencastFormatJPEG}
 	_ = recvVideoFrame(t, ctx, receivedCh)
 	waitFormatChange(t, ctx, wiring.formatCh, chrome.ScreencastFormatPNG)
 
@@ -369,8 +396,10 @@ func TestImpairedTransportLosslessPNGTileDiffFidelityFallbackAndResets(t *testin
 		return s.Pipeline != nil && s.Pipeline.CaptureFormat == "jpeg"
 	})
 
-	// 5. Re-anchor -> PNG, then capture lifecycle reset (tab switch / viewport resize) resets to JPEG & invalidates anchor.
+	// 5. Re-anchor + localized hit -> PNG, then capture lifecycle reset (tab switch / viewport resize) resets to JPEG & invalidates anchor.
 	frames <- chrome.CapturedFrame{Width: 128, Height: 128, PNG: anchorPNG, SourceFormat: chrome.ScreencastFormatPNG}
+	_ = recvVideoFrame(t, ctx, receivedCh)
+	frames <- chrome.CapturedFrame{Width: 128, Height: 128, Data: selected, SourceFormat: chrome.ScreencastFormatJPEG}
 	_ = recvVideoFrame(t, ctx, receivedCh)
 	waitFormatChange(t, ctx, wiring.formatCh, chrome.ScreencastFormatPNG)
 
@@ -403,9 +432,8 @@ func TestPumpCapturedFramesPLIRecoveryResetsCaptureFormat(t *testing.T) {
 		return now
 	}
 	adaptive := newSessionAdaptive(adaptiveSpec{
-		codec:           media.CodecH264,
-		feedbackEnabled: true,
-		now:             readClock,
+		codec: media.CodecH264,
+		now:   readClock,
 	})
 	ts := adaptive.nextPacketTimestamp()
 	clockMu.Lock()
@@ -456,12 +484,18 @@ func TestPumpCapturedFramesPLIRecoveryResetsCaptureFormat(t *testing.T) {
 	bg := color.RGBA{R: 30, G: 40, B: 50, A: 255}
 	spot := color.RGBA{R: 250, G: 60, B: 80, A: 255}
 	frames <- chrome.CapturedFrame{Width: 128, Height: 128, PNG: encodeServeSolidPNG(t, size, bg), SourceFormat: chrome.ScreencastFormatPNG}
-	waitFormatChange(t, ctx, wiring.formatCh, chrome.ScreencastFormatPNG)
+	for status.snapshot().Pipeline == nil || status.snapshot().Pipeline.FramesSent < 1 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := wiring.ctrl.format(); got != chrome.ScreencastFormatJPEG {
+		t.Fatalf("format after idle PNG anchor alone = %q, want jpeg", got)
+	}
 
-	// Localized tile update keeps PNG active, then PLI recovery resets capture format to JPEG.
+	// Localized tile update switches to PNG, then PLI recovery resets capture format to JPEG.
 	small := makeServeSolidRGBA(size, bg)
 	paintServeRect(rgbaCanvas{data: small, width: 128}, image.Rect(4, 4, 24, 24), spot)
-	frames <- chrome.CapturedFrame{Width: 128, Height: 128, Data: small, SourceFormat: chrome.ScreencastFormatPNG}
+	frames <- chrome.CapturedFrame{Width: 128, Height: 128, Data: small, SourceFormat: chrome.ScreencastFormatJPEG}
+	waitFormatChange(t, ctx, wiring.formatCh, chrome.ScreencastFormatPNG)
 	for status.snapshot().Pipeline == nil || status.snapshot().Pipeline.FramesSent < 2 {
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -478,6 +512,104 @@ func TestPumpCapturedFramesPLIRecoveryResetsCaptureFormat(t *testing.T) {
 	close(frames)
 	if err := <-done; err != nil {
 		t.Fatalf("pumpCapturedFrames() error = %v", err)
+	}
+}
+
+func TestPumpCapturedFramesPLISyncsCaptureSourceAcrossImmediateLosslessAndDeferredPaths(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	adaptive := newSessionAdaptive(adaptiveSpec{
+		codec: media.CodecH264,
+		now:   func() time.Time { return now },
+	})
+	ts := adaptive.nextPacketTimestamp()
+	now = now.Add(4 * time.Millisecond)
+	adaptive.observeFeedback(protocol.NetworkFeedback{
+		EchoTimestampNs: int64(ts),
+		FramesReceived:  1,
+	})
+
+	sess := &stubVideoSession{sentCh: make(chan struct{}, 16)}
+	enc := &restartSimEncoder{}
+	wiring := newCaptureSourceWiring(sessionStream{adaptive: adaptive, tileDiff: true})
+	st := newVideoPumpState(framePump{
+		sess:          sess,
+		enc:           enc,
+		adaptive:      adaptive,
+		captureSource: wiring.ctrl,
+		tileDiff:      true,
+	})
+
+	size := image.Pt(128, 128)
+	bg := color.RGBA{R: 25, G: 35, B: 45, A: 255}
+	spot1 := color.RGBA{R: 240, G: 50, B: 70, A: 255}
+	spot2 := color.RGBA{R: 60, G: 210, B: 110, A: 255}
+	anchorPNG := encodeServeSolidPNG(t, size, bg)
+
+	// 1. Immediate PLI while lastFrame is an idle lossless PNG must keep captureSource.isAnchored() synced with tile.hasAnchor().
+	if err := st.handleCapturedFrame(ctx, chrome.CapturedFrame{Width: 128, Height: 128, PNG: anchorPNG, SourceFormat: chrome.ScreencastFormatPNG}); err != nil {
+		t.Fatalf("handleCapturedFrame(anchor) error = %v", err)
+	}
+	st.recovery.lastLosslessAt = time.Now().Add(-time.Second)
+	if err := st.handlePLI(ctx); err != nil {
+		t.Fatalf("handlePLI(idle lossless) error = %v", err)
+	}
+	if !st.tile.hasAnchor() || !wiring.ctrl.isAnchored() {
+		t.Fatalf("after idle lossless PLI: tile.hasAnchor=%v captureSource.isAnchored=%v, want both true",
+			st.tile.hasAnchor(), wiring.ctrl.isAnchored())
+	}
+	if got := wiring.ctrl.format(); got != chrome.ScreencastFormatJPEG {
+		t.Fatalf("format after idle lossless PLI = %q, want jpeg", got)
+	}
+
+	// Next localized update uses the preserved anchor and switches to PNG.
+	small1 := makeServeSolidRGBA(size, bg)
+	paintServeRect(rgbaCanvas{data: small1, width: 128}, image.Rect(8, 8, 24, 24), spot1)
+	if err := st.handleCapturedFrame(ctx, chrome.CapturedFrame{Width: 128, Height: 128, Data: small1, SourceFormat: chrome.ScreencastFormatJPEG}); err != nil {
+		t.Fatalf("handleCapturedFrame(localized) error = %v", err)
+	}
+	if got := wiring.ctrl.format(); got != chrome.ScreencastFormatPNG {
+		t.Fatalf("format after localized hit post-lossless-PLI = %q, want png", got)
+	}
+
+	// 2. Deferred recovery timer firing on a localized motion frame resets captureSource & invalidates anchor in sync.
+	st.recovery.pending = true
+	if err := st.handleRecoveryTimer(ctx); err != nil {
+		t.Fatalf("handleRecoveryTimer(motion) error = %v", err)
+	}
+	if st.tile.hasAnchor() || wiring.ctrl.isAnchored() {
+		t.Fatalf("after deferred motion recovery: tile.hasAnchor=%v captureSource.isAnchored=%v, want both false",
+			st.tile.hasAnchor(), wiring.ctrl.isAnchored())
+	}
+	if got := wiring.ctrl.format(); got != chrome.ScreencastFormatJPEG {
+		t.Fatalf("format after deferred motion recovery = %q, want jpeg", got)
+	}
+
+	// 3. Deferred recovery timer firing when lastFrame is PNG also resets format to JPEG while keeping anchor synced.
+	if err := st.handleCapturedFrame(ctx, chrome.CapturedFrame{Width: 128, Height: 128, PNG: anchorPNG, SourceFormat: chrome.ScreencastFormatPNG}); err != nil {
+		t.Fatalf("handleCapturedFrame(re-anchor) error = %v", err)
+	}
+	small2 := makeServeSolidRGBA(size, bg)
+	paintServeRect(rgbaCanvas{data: small2, width: 128}, image.Rect(10, 10, 26, 26), spot2)
+	if err := st.handleCapturedFrame(ctx, chrome.CapturedFrame{Width: 128, Height: 128, Data: small2, SourceFormat: chrome.ScreencastFormatJPEG}); err != nil {
+		t.Fatalf("handleCapturedFrame(localized 2) error = %v", err)
+	}
+	if got := wiring.ctrl.format(); got != chrome.ScreencastFormatPNG {
+		t.Fatalf("format before deferred lossless recovery = %q, want png", got)
+	}
+	st.lastFrame = &chrome.CapturedFrame{Width: 128, Height: 128, PNG: anchorPNG, SourceFormat: chrome.ScreencastFormatPNG}
+	st.recovery.pending = true
+	if err := st.handleRecoveryTimer(ctx); err != nil {
+		t.Fatalf("handleRecoveryTimer(lossless) error = %v", err)
+	}
+	if !st.tile.hasAnchor() || !wiring.ctrl.isAnchored() {
+		t.Fatalf("after deferred lossless recovery: tile.hasAnchor=%v captureSource.isAnchored=%v, want both true",
+			st.tile.hasAnchor(), wiring.ctrl.isAnchored())
+	}
+	if got := wiring.ctrl.format(); got != chrome.ScreencastFormatJPEG {
+		t.Fatalf("format after deferred lossless recovery = %q, want jpeg", got)
 	}
 }
 

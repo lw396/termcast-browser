@@ -266,3 +266,40 @@ func roundFeedbackMs(d time.Duration) float64 {
 	}
 	return math.Round(float64(d)/float64(time.Millisecond)*100) / 100
 }
+
+func (v *viewerRuntime) watchVideoDrops(ctx context.Context, drops <-chan struct{}) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case _, ok := <-drops:
+			if !ok {
+				return
+			}
+			v.networkFeedback.recordDrop()
+			v.maybeSendPLI(ctx, "stream_drop")
+		}
+	}
+}
+
+func (v *viewerRuntime) maybeSendPLI(ctx context.Context, reason string) {
+	v.pliMu.Lock()
+	if time.Since(v.lastPLI) < minViewerPLIInterval {
+		v.pliMu.Unlock()
+		return
+	}
+	v.lastPLI = time.Now()
+	v.pliMu.Unlock()
+
+	_ = v.sess.SendControl(ctx, protocol.ControlMessage{
+		Type:            protocol.MessageTypeRequestKeyFrame,
+		RequestKeyFrame: &protocol.KeyFrameRequest{Reason: reason},
+	})
+}
+
+func (v *viewerRuntime) pendingVideoFrames() int {
+	if p, ok := v.sess.(transport.PendingVideoProvider); ok {
+		return p.PendingVideoFrames()
+	}
+	return 0
+}

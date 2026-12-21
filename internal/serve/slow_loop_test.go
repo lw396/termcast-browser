@@ -136,9 +136,8 @@ func TestSlowLoopControllerAutoCPUGuardrailAndLivePresetSwitching(t *testing.T) 
 	enc := newFakeAdaptiveEncoder(true)
 	sess := &statusTestSession{ctrlCh: make(chan protocol.ControlMessage, 16)}
 	adaptive := newSessionAdaptive(adaptiveSpec{
-		codec:           media.CodecH264,
-		feedbackEnabled: true,
-		now:             readClock,
+		codec: media.CodecH264,
+		now:   readClock,
 	})
 	metrics := newPipelineMetrics()
 	bitrateCtrl := newSessionBitrateController(enc, bitrateInit{width: 2560, height: 1440, quality: media.QualityAuto})
@@ -250,8 +249,7 @@ func TestSlowLoopImpairedSessionAutoTierAdaptationAndRecovery(t *testing.T) {
 
 	enc := newFakeAdaptiveEncoder(true)
 	adaptive := newSessionAdaptive(adaptiveSpec{
-		codec:           media.CodecH264,
-		feedbackEnabled: true,
+		codec: media.CodecH264,
 	})
 	metrics := newPipelineMetrics()
 	bitrateCtrl := newSessionBitrateController(enc, bitrateInit{width: 2560, height: 1440, quality: media.QualityAuto})

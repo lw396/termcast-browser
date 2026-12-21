@@ -120,7 +120,6 @@ func runImpairedSSHProxy(args []string) int {
 		return 1
 	}
 	cmd.Stderr = os.Stderr
-
 	if err := cmd.Start(); err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "impaired ssh proxy start: %v\n", err)
 		return 1
@@ -128,23 +127,16 @@ func runImpairedSSHProxy(args []string) int {
 
 	ctrl := newImpairControl(os.Getenv(sshImpairControlEnv))
 	go func() {
-		_ = copyWithImpairment(impairStreamCopySpec{
-			dst:        childIn,
-			src:        os.Stdin,
-			ctrl:       ctrl,
-			throttleBW: false,
-		})
+		_ = copyWithImpairment(impairStreamCopySpec{dst: childIn, src: os.Stdin, ctrl: ctrl})
 		_ = childIn.Close()
 	}()
 
-	_ = copyWithImpairment(impairStreamCopySpec{
-		dst:        os.Stdout,
-		src:        childOut,
-		ctrl:       ctrl,
-		throttleBW: true,
-	})
+	_ = copyWithImpairment(impairStreamCopySpec{dst: os.Stdout, src: childOut, ctrl: ctrl, throttleBW: true})
 	_ = childIn.Close()
+	return waitImpairedChild(cmd)
+}
 
+func waitImpairedChild(cmd *exec.Cmd) int {
 	if err := cmd.Wait(); err != nil {
 		if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
 			return exitErr.ExitCode()

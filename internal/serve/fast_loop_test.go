@@ -36,9 +36,8 @@ func TestFastLoopPacingStepsDownImmediatelyOnOveruseAndRecoversPromptly(t *testi
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	spy := &spyCapturePacer{}
 	adaptive := newSessionAdaptive(adaptiveSpec{
-		codec:           media.CodecH264,
-		feedbackEnabled: true,
-		now:             func() time.Time { return now },
+		codec: media.CodecH264,
+		now:   func() time.Time { return now },
 	})
 	adaptive.setCaptureDiagnostics(captureDiagnostics{format: "png"})
 
@@ -105,9 +104,8 @@ func TestFastLoopSustainedSevereCongestionScalesMotionBoundsAndRecoversOnNormalA
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	spy := &spyCapturePacer{}
 	adaptive := newSessionAdaptive(adaptiveSpec{
-		codec:           media.CodecH264,
-		feedbackEnabled: true,
-		now:             func() time.Time { return now },
+		codec: media.CodecH264,
+		now:   func() time.Time { return now },
 	})
 	ctrl := newFastLoopController(fastLoopConfig{
 		pacer:    spy,
@@ -227,12 +225,14 @@ type restartTrackingH264Encoder struct {
 	height      int
 	bitrateKbps int
 	restarts    atomic.Uint64
+	dimRestarts atomic.Uint64
 }
 
 func (e *restartTrackingH264Encoder) Encode(frame *media.Frame) (*media.EncodedPacket, error) {
 	e.mu.Lock()
 	if e.width != 0 && (e.width != frame.Width || e.height != frame.Height) {
 		e.restarts.Add(1)
+		e.dimRestarts.Add(1)
 	}
 	e.width = frame.Width
 	e.height = frame.Height
@@ -328,8 +328,7 @@ func TestFastLoopImpairedTransportThrottlingZeroEncoderRestarts(t *testing.T) {
 	bitrateCtrl := newSessionBitrateController(enc, bitrateInit{width: 1280, height: 720, quality: media.QualityBalanced})
 	spy := &spyCapturePacer{}
 	adaptive := newSessionAdaptive(adaptiveSpec{
-		codec:           media.CodecH264,
-		feedbackEnabled: true,
+		codec: media.CodecH264,
 	})
 	fastLoop := newFastLoopController(fastLoopConfig{
 		pacer:           spy,
@@ -454,7 +453,6 @@ func TestFastLoopImpairedTransportSevereCongestionMotionScaleAndRecovery(t *test
 	pipe := newImpairedPipe(impairmentProfile{
 		oneWayDelay:   55 * time.Millisecond,
 		kbpsCap:       900,
-		dropEveryN:    2,
 		queueDepth:    14,
 		queueCapacity: 16,
 	})
@@ -462,11 +460,12 @@ func TestFastLoopImpairedTransportSevereCongestionMotionScaleAndRecovery(t *test
 	hostSess := pipe.hostSession()
 	viewerSess := pipe.viewerSession()
 
-	enc := &sizedStubH264Encoder{packetBytes: 8 * 1024}
+	enc := &restartTrackingH264Encoder{packetBytes: 8 * 1024}
 	spy := &spyCapturePacer{}
 	adaptive := newSessionAdaptive(adaptiveSpec{
-		codec:           media.CodecH264,
-		feedbackEnabled: true,
+		codec:  media.CodecH264,
+		width:  1280,
+		height: 720,
 	})
 	fastLoop := newFastLoopController(fastLoopConfig{
 		pacer:            spy,
@@ -520,18 +519,36 @@ func TestFastLoopImpairedTransportSevereCongestionMotionScaleAndRecovery(t *test
 	})
 	wg.Go(func() { startViewerFeedbackRelay(ctx, viewerSess) })
 
+	// Emit real changing dimensions matching the active MotionScale (1.0 -> 0.75 -> 0.50 -> 1.0).
+	var sawScaledDims atomic.Bool
 	frameCtx, stopFrames := context.WithCancel(ctx)
 	wg.Go(func() {
-		rgba := make([]byte, 16)
 		ticker := time.NewTicker(25 * time.Millisecond)
 		defer ticker.Stop()
+		rgba := make([]byte, 16)
 		for {
 			select {
 			case <-frameCtx.Done():
 				return
 			case <-ticker.C:
+				scale := 1.0
+				if calls := spy.snapshot(); len(calls) > 0 && calls[len(calls)-1].MotionScale > 0 {
+					scale = calls[len(calls)-1].MotionScale
+				}
+				w := int(math.Round(1280 * scale))
+				h := int(math.Round(720 * scale))
+				scaled := scale < 1.0
+				if scaled {
+					sawScaledDims.Store(true)
+				}
 				select {
-				case frames <- chrome.CapturedFrame{Width: 1280, Height: 720, Data: rgba, CapturedAt: time.Now()}:
+				case frames <- chrome.CapturedFrame{
+					Width:        w,
+					Height:       h,
+					Data:         rgba,
+					MotionScaled: scaled,
+					CapturedAt:   time.Now(),
+				}:
 				default:
 				}
 			}
@@ -554,6 +571,15 @@ func TestFastLoopImpairedTransportSevereCongestionMotionScaleAndRecovery(t *test
 	})
 	if restored.Pipeline.MotionScale != 1.0 || restored.Pipeline.TargetFPS != 30 {
 		t.Fatalf("restored status = %+v, want 30fps and 1.0 scale", restored.Pipeline)
+	}
+	if !sawScaledDims.Load() {
+		t.Fatal("test producer never emitted downscaled motion frame dimensions")
+	}
+	if gotDimRestarts := enc.dimRestarts.Load(); gotDimRestarts != 0 {
+		t.Fatalf("dimension-mismatch encoder restarts across 1.0->0.75->0.50->1.0 motion scaling = %d, want 0", gotDimRestarts)
+	}
+	if gotRestarts := enc.RestartCount(); gotRestarts != 0 {
+		t.Fatalf("encoder restarts across impaired 1.0->0.75->0.50->1.0 motion scaling = %d, want 0", gotRestarts)
 	}
 
 	stopFrames()
