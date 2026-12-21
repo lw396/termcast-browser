@@ -178,6 +178,7 @@ In canvas focus mode, almost all keys (including `Ctrl+C` and `Esc`) are forward
 | Shortcut / Action | Behavior |
 |---|---|
 | `Ctrl+Q` or `Ctrl+\` | Disconnect **Viewer** (leaves **Host Daemon** and **Personal Browser** running) |
+| `Ctrl+,` or Top bar `⚙` | Open / close the **Settings Modal** (live runtime status & persisted Viewer preferences) |
 | `Ctrl+Shift+L` or click address bar | Focus address bar (supports native terminal fonts & CJK IME; `Enter` navigates, `Esc` returns to canvas) |
 | `Ctrl+Shift+T` or click `+` | Open a new tab in **User Space** |
 | `Ctrl+Shift+W` or click `×` | Close the current **Focused Page** |
@@ -188,6 +189,52 @@ In canvas focus mode, almost all keys (including `Ctrl+C` and `Esc`) are forward
 | Top bar `◀` / `▶` / `↻` | Back / Forward / Reload |
 | Terminal paste (Bracketed Paste) | Sent as a single `paste` message via CDP `Input.insertText` (or inserts into address bar when focused) |
 | Webpage copy (`Ctrl+C` / Copy button) | Synced back to local clipboard via OSC 52 with a `Copied` toast |
+
+---
+
+## Settings Modal & Persistent Configuration
+
+Press **`Ctrl+,`** or click the **`⚙`** button on the right side of the Top Bar to open the centered pure-ANSI **Settings Modal** without disturbing the **Personal Browser** or triggering a viewport resize. Navigate with `↑`/`↓` (or `j`/`k`), adjust with `←`/`→` (or `h`/`l`, `Enter`, `Space`, or mouse clicks), reset a row with `0`/`Backspace`, and close with `Esc`, `Ctrl+,`, `[×]`, or clicking outside the card.
+
+### Live Runtime Status
+
+The top section displays live, read-only session telemetry that refreshes automatically (including live `SSH` → `QUIC` transitions and encoder/bitrate changes):
+
+- **Transport & Target**: `LOCAL`, `SSH (<host>)`, or `QUIC (<host>)`
+- **Codec, Encoder & Bitrate**: Active codec (`raw`, `h264`, `vp8`), hardware/software encoder (e.g. `h264_videotoolbox`, `h264_nvenc`, `h264_vaapi`, `libx264`, `libvpx`), and live target bitrate (or `uncompressed` for `raw`)
+- **Canvas, Viewport & DPR**: Physical canvas pixel size, CSS viewport dimensions, and effective DPR
+- **Graphics, CDP Proxy, Data Dir & Workspace**: Active Kitty Graphics mode (`shm`/`file`/`inline`), Host Daemon CDP proxy address, Personal Browser profile directory, and active Workspace
+
+### Interactive Controls
+
+- **Hot controls (no reconnect)**:
+  - **Page Zoom**: Step zoom in/out or reset to `100%` on **User Space** tabs (read-only on **Agent Space** tabs)
+  - **DPR (`auto`, `1`, `1.5`, `2`, `3`)**: Immediately resizes the browser viewport and persists `dpr`
+  - **Video Quality (`low`, `balanced`, `high`)**: Immediately updates Host Daemon bitrate targets on compressed streams and persists `quality`
+  - **Kitty Graphics (`auto`, `shm`, `file`, `inline`)**: Immediately switches terminal image transfer mode (`auto` restores the startup-probed mode) and persists `graphics_mode`
+- **Session-negotiated controls (immediate zero-backoff reconnect)**:
+  - **Preferred Codec (`auto`, `raw`, `h264`, `vp8`)**: Persists `codec` and reconnects the **Viewing Session** immediately whenever the effective codec (`auto` → `raw` locally, `h264` over SSH) changes, keeping the **Host Daemon**, tabs, and **Focused Page** intact
+  - **QUIC Acceleration (`on`, `off`)**: Persists `quic`; immediately reconnects remote SSH sessions with QUIC enabled or disabled (updating live status between `SSH` and `QUIC`), and saves without reconnecting in local mode
+- **Reset to Defaults**: Atomically resets all persisted preferences to defaults, applies hot controls immediately, and reconnects only if the effective codec or remote QUIC state changed.
+
+### Configuration File & Precedence
+
+Viewer preferences are stored locally in a versioned JSON file (atomic writes, `0600` permissions):
+
+- **Default path**: `$XDG_CONFIG_HOME/termcast-browser/config.json` (fallback: `~/.config/termcast-browser/config.json`)
+- **Path override**: `--config <path>` flag or `TERMCAST_CONFIG` environment variable (`--config` > `TERMCAST_CONFIG` > XDG default)
+- **Setting precedence**: Explicit CLI flags (`--dpr`, `--codec`) > config file > built-in defaults
+
+```json
+{
+  "version": 1,
+  "dpr": "auto",
+  "codec": "auto",
+  "quality": "balanced",
+  "quic": true,
+  "graphics_mode": "auto"
+}
+```
 
 ---
 

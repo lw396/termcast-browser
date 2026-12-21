@@ -232,6 +232,9 @@ func TestSettingsModalInteractiveItemsKeyboardAndMouse(t *testing.T) {
 	if act := m.HandleKey(protocol.KeyEvent{Action: protocol.KeyDown, Key: "Enter"}); act != (term.SettingsAction{Kind: term.SettingsActionActivate, ItemID: "quic"}) {
 		t.Fatalf("Enter on quic = %+v, want Activate quic", act)
 	}
+	if act := m.HandleKey(protocol.KeyEvent{Action: protocol.KeyDown, Key: "0"}); act != (term.SettingsAction{Kind: term.SettingsActionReset, ItemID: "quic"}) {
+		t.Fatalf("0 on quic = %+v, want Reset quic", act)
+	}
 	if act := m.HandleKey(protocol.KeyEvent{Action: protocol.KeyDown, Key: "ArrowDown"}); act.ItemID != "disabled_zoom" {
 		t.Fatalf("ArrowDown -> %+v, want disabled_zoom", act)
 	}

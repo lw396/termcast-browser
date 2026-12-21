@@ -458,9 +458,9 @@ func TestAttachSettingsModalCustomDPRAndUpDownNavigation(t *testing.T) {
 		wants:  []string{"DPR", "‹ 2.5 ›", "320×176 (2.5x)"},
 	})
 
-	// Wrap up with k (Page Zoom -> Kitty Graphics), then ArrowUp twice (Kitty Graphics -> Video Quality -> DPR), step 2.5 -> 3.
+	// Wrap up with k (Page Zoom -> Reset to Defaults), then ArrowUp 5 times to DPR, step 2.5 -> 3.
 	stepUpOff := out.Len()
-	_, _ = io.WriteString(inW, "k\x1b[A\x1b[A\x1b[C")
+	_, _ = io.WriteString(inW, "k\x1b[A\x1b[A\x1b[A\x1b[A\x1b[A\x1b[C")
 	assertResizeAndSavedDPR(t, resizeDPRCheck{
 		ctrlCh: ctrlCh, out: out, offset: stepUpOff, cfgPath: cfgPath,
 		wantDPR: "3", wantVP: protocol.Viewport{Width: 267, Height: 147, DeviceScaleFactor: 3},

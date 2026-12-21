@@ -85,6 +85,7 @@ const (
 	sessionEndExit sessionEndKind = iota
 	sessionEndPreempted
 	sessionEndDisconnected
+	sessionEndSettingsReconnect
 	sessionEndFatal
 )
 
@@ -96,7 +97,27 @@ const (
 )
 
 func (v *viewerRuntime) reconnectLoop(ctx context.Context) bool {
+	return v.reconnectLoopWithPrevPage(ctx, v.currentFocusedPageID())
+}
+
+func (v *viewerRuntime) reconnectForSettings(ctx context.Context) bool {
 	prevPageID := v.currentFocusedPageID()
+	policy := v.reconnectPolicy.normalized()
+	dialedVP := v.currentViewport()
+
+	next, action := v.dialReconnect(ctx, dialedVP, policy.DialTimeout)
+	if action == reconnectAbort {
+		return false
+	}
+	if next != nil {
+		v.applyReconnectedSession(ctx, *next, prevPageID, dialedVP)
+		v.refreshSettingsModal()
+		return true
+	}
+	return v.reconnectLoopWithPrevPage(ctx, prevPageID)
+}
+
+func (v *viewerRuntime) reconnectLoopWithPrevPage(ctx context.Context, prevPageID string) bool {
 	v.closeSettingsModalForDisconnect()
 	v.exitAddressFocusIfNeeded()
 	policy := v.reconnectPolicy.normalized()

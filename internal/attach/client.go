@@ -302,6 +302,8 @@ func (c *Client) buildViewerRuntime(uiCtx context.Context, setup runtimeSetup) *
 		probedGraphicsMode: cmp.Or(setup.probeRes.Mode, term.GraphicsModeInline),
 		onDPRChanged:       c.updateDPR,
 		onQualityChanged:   c.updateQuality,
+		onCodecChanged:     c.updateCodec,
+		onQUICChanged:      c.updateDisableQUIC,
 		transportMode:      baseTransport,
 		negotiatedCodec:    codec,
 		winSize:            setup.initialWS,
@@ -409,7 +411,7 @@ func (c *Client) newDecoder() (media.Decoder, error) {
 }
 
 func (c *Client) newDecoderForCodec(negotiated string) (media.Decoder, error) {
-	codec := media.Codec(cmp.Or(negotiated, string(c.cfg.Codec)))
+	codec := media.Codec(cmp.Or(negotiated, string(c.mutableSettings().codec)))
 	return media.NewDecoder(media.DecoderConfig{
 		Codec:     codec,
 		FFmpegBin: c.cfg.FFmpegBin,

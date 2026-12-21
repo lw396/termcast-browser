@@ -160,6 +160,8 @@ type viewerRuntime struct {
 	probedGraphicsMode   term.GraphicsMode
 	onDPRChanged         func(float64, protocol.Viewport)
 	onQualityChanged     func(string)
+	onCodecChanged       func(media.Codec)
+	onQUICChanged        func(bool)
 	quicUpgrade          func(context.Context)
 	sessCancel           context.CancelFunc
 	reconnect            reconnectFunc
@@ -167,6 +169,7 @@ type viewerRuntime struct {
 	reconnectPolicy      ReconnectPolicy
 	exitRequested        atomic.Bool
 	preempted            atomic.Bool
+	settingsReconnect    atomic.Bool
 	suppressModalMouseUp atomic.Bool
 
 	renderMu sync.Mutex
@@ -211,6 +214,13 @@ func (v *viewerRuntime) run(ctx context.Context) error {
 			return nil
 		case sessionEndFatal:
 			return err
+		case sessionEndSettingsReconnect:
+			if v.reconnect == nil || ctx.Err() != nil {
+				return nil
+			}
+			if !v.reconnectForSettings(ctx) {
+				return nil
+			}
 		case sessionEndDisconnected:
 			if v.reconnect == nil || ctx.Err() != nil {
 				return nil
@@ -267,13 +277,17 @@ func (v *viewerRuntime) runSession(ctx context.Context) (sessionEndKind, error) 
 	_ = v.sess.Close()
 	wg.Wait()
 
+	videoErr := <-videoErrCh
 	if v.exitRequested.Load() || ctx.Err() != nil {
 		return sessionEndExit, nil
+	}
+	if v.settingsReconnect.Swap(false) {
+		return sessionEndSettingsReconnect, nil
 	}
 	if v.preempted.Load() {
 		return sessionEndPreempted, nil
 	}
-	if videoErr := <-videoErrCh; videoErr != nil && !errors.Is(videoErr, errTransportClosed) {
+	if videoErr != nil && !errors.Is(videoErr, errTransportClosed) {
 		return sessionEndFatal, videoErr
 	}
 	return sessionEndDisconnected, nil

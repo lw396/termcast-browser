@@ -57,6 +57,12 @@ func (v *viewerRuntime) applySettingsAction(ctx context.Context, act term.Settin
 		v.handleQualitySettingsAction(ctx, act.Kind)
 	case settingsItemGraphics:
 		v.handleGraphicsModeSettingsAction(act.Kind)
+	case settingsItemCodec:
+		v.handleCodecSettingsAction(act.Kind)
+	case settingsItemQUIC:
+		v.handleQUICSettingsAction(act.Kind)
+	case settingsItemReset:
+		v.handleResetSettingsAction(ctx)
 	}
 }
 
@@ -169,6 +175,9 @@ func (v *viewerRuntime) settingsItemsLocked() []term.SettingsItem {
 		dprSettingsItem(v.prefs, dpr),
 		qualitySettingsItem(v.prefs, codec),
 		graphicsModeSettingsItem(v.prefs, v.renderer.Mode()),
+		codecSettingsItem(v.prefs, v.isLocalSession()),
+		quicSettingsItem(v.prefs, v.isLocalSession()),
+		resetSettingsItem(),
 	}
 }
 

@@ -206,7 +206,7 @@ func (m *SettingsModal) handleItemKeyLocked(evt protocol.KeyEvent) SettingsActio
 		}
 		return SettingsAction{Kind: SettingsActionActivate, ItemID: item.ID}
 	case "0", "Backspace":
-		if item.Kind == SettingsItemStepper {
+		if item.Kind == SettingsItemStepper || item.Kind == SettingsItemToggle {
 			return SettingsAction{Kind: SettingsActionReset, ItemID: item.ID}
 		}
 	}
