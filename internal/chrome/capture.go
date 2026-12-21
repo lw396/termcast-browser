@@ -46,6 +46,8 @@ type CaptureOptions struct {
 	HiDPIBurstWindow   time.Duration
 	IdleLossless       bool
 	IdleLosslessDelay  time.Duration
+	MinFrameInterval   time.Duration
+	AnchorRequests     <-chan struct{}
 	Format             ScreencastFormat
 }
 
@@ -109,12 +111,16 @@ type captureRunner struct {
 	settledSession   string
 	settledGen       uint64
 	burstPending     bool
+	lastRawSession   string
+	lastRawGen       uint64
+	lastRawBase64    string
 	lastFrameSession string
 	lastFrameGen     uint64
 	lastFrameW       int
 	lastFrameH       int
 	lastFrameData    []byte
 	opts             CaptureOptions
+	ackPacer         *ackPacer
 	box              *latestFrameBox
 	settleCh         chan settleTarget
 	out              chan CapturedFrame
@@ -134,9 +140,13 @@ func (r *captureRunner) swapSession(next string) string {
 	r.gen++
 	r.settled = false
 	r.burstPending = false
+	r.lastRawBase64 = ""
 	r.lastFrameData = nil
 	drainChannel(r.out)
 	r.mu.Unlock()
+	if r.ackPacer != nil {
+		r.ackPacer.reset()
+	}
 	return prev
 }
 
@@ -145,9 +155,13 @@ func (r *captureRunner) bumpGeneration() {
 	r.gen++
 	r.settled = false
 	r.burstPending = false
+	r.lastRawBase64 = ""
 	r.lastFrameData = nil
 	drainChannel(r.out)
 	r.mu.Unlock()
+	if r.ackPacer != nil {
+		r.ackPacer.reset()
+	}
 }
 
 func (r *captureRunner) markReceived(sessionID string, gen uint64) (uint64, bool) {
@@ -225,15 +239,17 @@ func (c *Client) StartCaptureWithOptions(ctx context.Context, opts CaptureOption
 		return nil, err
 	}
 
+	normOpts := normalizeCaptureOptions(opts)
 	runner := &captureRunner{
 		client:   c,
 		session:  sessionID,
 		gen:      1,
-		opts:     normalizeCaptureOptions(opts),
+		opts:     normOpts,
 		box:      newLatestFrameBox(),
 		settleCh: make(chan settleTarget, 1),
 		out:      make(chan CapturedFrame, 1),
 	}
+	runner.ackPacer = newAckPacer(normOpts.MinFrameInterval, nil, runner.sendScreencastAck)
 
 	unsub := c.subscribe("Page.screencastFrame", runner.handleEvent)
 	focusCh, unsubFocus := c.watchFocus()
@@ -246,6 +262,9 @@ func (c *Client) StartCaptureWithOptions(ctx context.Context, opts CaptureOption
 	}
 
 	captureCtx, cancel := context.WithCancel(ctx)
+	if normOpts.MinFrameInterval > 0 {
+		runner.wg.Go(func() { runner.ackPacer.run(captureCtx) })
+	}
 	runner.wg.Go(func() { runner.decodeLoop(captureCtx) })
 	runner.wg.Go(func() {
 		runner.focusAndFallbackLoop(captureCtx, captureSignals{
@@ -291,14 +310,8 @@ func (r *captureRunner) handleEvent(evt cdpEvent) {
 		return
 	}
 
-	// Ack before any base64 or image decoding so Chromium can pipeline the next frame immediately.
-	ackCtx, cancel := context.WithTimeout(r.client.clientCtx, cdpOpTimeout)
-	_ = r.client.sendAsync(ackCtx, cdpRequest{
-		Method:    "Page.screencastFrameAck",
-		SessionID: curSession,
-		Params:    map[string]any{"sessionId": payload.SessionID},
-	})
-	cancel()
+	// Pace screencast acks to the target frame interval while sending idle/first frames immediately.
+	r.ackPacer.enqueue(screencastAck{sessionID: curSession, frameID: payload.SessionID})
 
 	meta := pageMetrics{
 		width:  int(math.Round(payload.Metadata.DeviceWidth)),
@@ -319,6 +332,16 @@ func (r *captureRunner) handleEvent(evt cdpEvent) {
 }
 
 func (r *captureRunner) decodeLoop(ctx context.Context) {
+	var (
+		lastDecoded time.Time
+		paceTimer   *time.Timer
+	)
+	if r.opts.MinFrameInterval > 0 {
+		paceTimer = time.NewTimer(time.Hour)
+		paceTimer.Stop()
+		defer stopTimer(paceTimer)
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -326,6 +349,9 @@ func (r *captureRunner) decodeLoop(ctx context.Context) {
 		case <-r.client.done:
 			return
 		case <-r.box.notify:
+			if !r.waitDecodePace(ctx, paceTimer, lastDecoded) {
+				return
+			}
 			raw, ok := r.box.take()
 			if !ok {
 				continue
@@ -334,10 +360,15 @@ func (r *captureRunner) decodeLoop(ctx context.Context) {
 			if raw.sessionID != curSession || raw.gen != curGen {
 				continue
 			}
+			if r.isDuplicateRawBase64(raw.sessionID, raw.gen, raw.dataBase64) {
+				continue
+			}
+			lastDecoded = time.Now()
 			frame, err := decodeBase64Frame(raw.dataBase64, raw.timestamp)
 			if err != nil || r.isStaleFrame(raw, frame) {
 				continue
 			}
+			r.recordRawBase64(raw.sessionID, raw.gen, raw.dataBase64)
 			frame.CapturedAt = raw.receivedAt
 			if r.isDuplicateScreencast(raw.sessionID, raw.gen, frame) {
 				continue
@@ -354,6 +385,26 @@ func (r *captureRunner) decodeLoop(ctx context.Context) {
 				r.publishMotionIfCurrent(ref, frame)
 			}
 		}
+	}
+}
+
+func (r *captureRunner) waitDecodePace(ctx context.Context, timer *time.Timer, lastDecoded time.Time) bool {
+	if timer == nil || lastDecoded.IsZero() {
+		return true
+	}
+	wait := r.opts.MinFrameInterval - time.Since(lastDecoded)
+	if wait <= 0 {
+		return true
+	}
+	stopTimer(timer)
+	timer.Reset(wait)
+	select {
+	case <-ctx.Done():
+		return false
+	case <-r.client.done:
+		return false
+	case <-timer.C:
+		return true
 	}
 }
 
@@ -412,6 +463,15 @@ func (r *captureRunner) focusAndFallbackLoop(ctx context.Context, sig captureSig
 	}
 	defer cancelFallback()
 
+	var anchorCancel context.CancelFunc
+	cancelAnchor := func() {
+		if anchorCancel != nil {
+			anchorCancel()
+			anchorCancel = nil
+		}
+	}
+	defer cancelAnchor()
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -424,6 +484,7 @@ func (r *captureRunner) focusAndFallbackLoop(ctx context.Context, sig captureSig
 				continue
 			}
 			cancelFallback()
+			cancelAnchor()
 			settle.stop()
 			prevSession := r.swapSession(nextSession)
 			r.client.stopScreencastBestEffort(prevSession)
@@ -433,11 +494,21 @@ func (r *captureRunner) focusAndFallbackLoop(ctx context.Context, sig captureSig
 			timer.Reset(r.opts.FirstFrameFallback)
 		case <-sig.viewport:
 			cancelFallback()
+			cancelAnchor()
 			settle.stop()
 			r.bumpGeneration()
 			timer.Reset(r.opts.FirstFrameFallback)
 		case target := <-r.settleCh:
 			settle.schedule(target)
+		case <-r.opts.AnchorRequests:
+			if !r.opts.IdleLossless {
+				continue
+			}
+			cancelAnchor()
+			sessionID, gen := r.currentSession()
+			shotCtx, cancel := context.WithTimeout(ctx, fallbackScreenshotTimeout)
+			anchorCancel = cancel
+			r.wg.Go(func() { r.runAnchorScreenshot(shotCtx, cancel, sessionID, gen) })
 		case <-settle.timer.C:
 			if !settle.active {
 				continue
@@ -503,6 +574,9 @@ func normalizeCaptureOptions(opts CaptureOptions) CaptureOptions {
 	opts.HiDPISettleDelay = cmp.Or(opts.HiDPISettleDelay, defaultHiDPISettleDelay)
 	opts.HiDPIBurstWindow = cmp.Or(opts.HiDPIBurstWindow, defaultHiDPIBurstWindow)
 	opts.IdleLosslessDelay = cmp.Or(opts.IdleLosslessDelay, defaultIdleLosslessDelay)
+	if opts.MinFrameInterval == 0 {
+		opts.MinFrameInterval = defaultMinFrameInterval
+	}
 	opts.Format = cmp.Or(opts.Format, defaultScreencastFormat)
 	return opts
 }

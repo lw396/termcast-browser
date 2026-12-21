@@ -232,6 +232,23 @@ func (r *captureRunner) publishBurstFallbackIfCurrent(target settleTarget) {
 	r.mu.Unlock()
 }
 
+func (r *captureRunner) publishAnchorIfCurrent(sessionID string, gen uint64, frame CapturedFrame) {
+	r.mu.Lock()
+	if r.session == sessionID && r.gen == gen {
+		publishLatest(r.out, frame)
+	}
+	r.mu.Unlock()
+}
+
+func (r *captureRunner) runAnchorScreenshot(ctx context.Context, cancel context.CancelFunc, sessionID string, gen uint64) {
+	defer cancel()
+	frame, err := r.client.captureScreenshotPNGForSession(ctx, sessionID)
+	if err != nil {
+		return
+	}
+	r.publishAnchorIfCurrent(sessionID, gen, frame)
+}
+
 func (r *captureRunner) runSettleScreenshot(ctx context.Context, cancel context.CancelFunc, target settleTarget) {
 	defer cancel()
 	frame, err := r.client.captureScreenshotWithMode(ctx, target.sessionID, target.losslessPNG)

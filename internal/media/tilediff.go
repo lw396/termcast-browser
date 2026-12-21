@@ -306,6 +306,54 @@ func computeTileRect(coord tileCoord, hdr tilePacketHeader) tileRect {
 	}
 }
 
+func TileDiffWithinThreshold(prev, cur *Frame, cfg TileDiffConfig) (int, bool) {
+	if prev == nil || cur == nil || prev.Width != cur.Width || prev.Height != cur.Height {
+		return 0, false
+	}
+	if err := validateTileFrameDims(cur.Width, cur.Height); err != nil {
+		return 0, false
+	}
+	prevStride, err := validateRGBAFrame(prev, prev.Width, prev.Height)
+	if err != nil {
+		return 0, false
+	}
+	curStride, err := validateRGBAFrame(cur, cur.Width, cur.Height)
+	if err != nil {
+		return 0, false
+	}
+	norm := normalizeTileDiffConfig(cfg)
+	spec := tileDiffSpec{
+		ref: tileFrameView{width: prev.Width, height: prev.Height, stride: prevStride, data: prev.Data},
+		cur: tileFrameView{width: cur.Width, height: cur.Height, stride: curStride, data: cur.Data},
+		tol: norm.ChannelTolerance,
+	}
+	cols, rows := tileGridDims(cur.Width, cur.Height, norm.TileSize)
+	total := cols * rows
+	maxDirty := int(math.Floor(norm.MotionThreshold * float64(total)))
+	dirty, exceeded := countDirtyTilesLimited(spec, norm.TileSize, maxDirty)
+	if exceeded {
+		return dirty, false
+	}
+	return dirty, true
+}
+
+func countDirtyTilesLimited(spec tileDiffSpec, tileSize, maxDirty int) (int, bool) {
+	cols, rows := tileGridDims(spec.cur.width, spec.cur.height, tileSize)
+	hdr := tilePacketHeader{width: spec.cur.width, height: spec.cur.height, tileSize: tileSize}
+	dirty := 0
+	for ty := range rows {
+		for tx := range cols {
+			if tileDiffers(spec, computeTileRect(tileCoord{x: tx, y: ty}, hdr)) {
+				dirty++
+				if dirty > maxDirty {
+					return dirty, true
+				}
+			}
+		}
+	}
+	return dirty, false
+}
+
 func findDirtyTiles(spec tileDiffSpec, tileSize int) ([]tileCoord, int) {
 	cols, rows := tileGridDims(spec.cur.width, spec.cur.height, tileSize)
 	hdr := tilePacketHeader{width: spec.cur.width, height: spec.cur.height, tileSize: tileSize}
@@ -326,11 +374,16 @@ func tileDiffers(spec tileDiffSpec, rect tileRect) bool {
 		return tileDiffersExact(spec, rect)
 	}
 	tol := int(spec.tol)
+	rowBytes := rect.w * 4
 	for dy := range rect.h {
 		y := rect.y0 + dy
-		refRow := spec.ref.data[y*spec.ref.stride+rect.x0*4:]
-		curRow := spec.cur.data[y*spec.cur.stride+rect.x0*4:]
-		rowBytes := rect.w * 4
+		refOff := y*spec.ref.stride + rect.x0*4
+		curOff := y*spec.cur.stride + rect.x0*4
+		refRow := spec.ref.data[refOff : refOff+rowBytes]
+		curRow := spec.cur.data[curOff : curOff+rowBytes]
+		if bytes.Equal(refRow, curRow) {
+			continue
+		}
 		for i := range rowBytes {
 			diff := int(refRow[i]) - int(curRow[i])
 			if diff > tol || diff < -tol {

@@ -16,6 +16,7 @@ type framePump struct {
 	keyFrameRequests <-chan struct{}
 	forceKeyRequests <-chan struct{}
 	pliRequests      <-chan struct{}
+	anchorRequests   chan<- struct{}
 	bitrateCtrl      *media.BitrateController
 	metrics          *pipelineMetrics
 	statusInterval   time.Duration
@@ -224,6 +225,9 @@ func (s *videoPumpState) sendCapturedFrame(ctx context.Context, captured chrome.
 
 	frameCopy := captured
 	s.lastFrame = &frameCopy
+	if s.pump.anchorRequests != nil && s.tile.shouldRequestAnchor(captured) {
+		signalNonBlocking(s.pump.anchorRequests)
+	}
 	if decision.needVideoKey && s.keyRequester != nil {
 		s.recovery.forceKeyFrame(s.keyRequester)
 	}
@@ -314,6 +318,7 @@ func (s *videoPumpState) recoverLosslessFrame(ctx context.Context, mandatory boo
 
 func (s *videoPumpState) recoverMotionKeyFrame(ctx context.Context) error {
 	s.tile.invalidate()
+	s.recovery.noteMotionRecovery()
 	s.recovery.forceKeyFrame(s.keyRequester)
 	s.syncViewportBitrate(*s.lastFrame)
 	outcome, err := s.encodeAndSendFrame(ctx, *s.lastFrame)

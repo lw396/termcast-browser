@@ -248,3 +248,58 @@ func TestTileDiffDecoderAwaitingAnchorAndCorruptPacketIsolation(t *testing.T) {
 		t.Fatal("anchor was corrupted by failed decode")
 	}
 }
+
+func TestTileDiffWithinThreshold(t *testing.T) {
+	size := image.Pt(128, 128)
+	bg := color.RGBA{R: 30, G: 60, B: 90, A: 255}
+	fg := color.RGBA{R: 250, G: 100, B: 50, A: 255}
+	prev := makeSolidRGBAFrame(size, bg, time.Millisecond)
+
+	small := makeSolidRGBAFrame(size, bg, 2*time.Millisecond)
+	fillFrameRect(small, image.Rect(0, 0, 16, 16), fg)
+	dirty, ok := media.TileDiffWithinThreshold(prev, small, media.TileDiffConfig{TileSize: 64, MotionThreshold: 0.35})
+	if !ok || dirty != 1 {
+		t.Fatalf("TileDiffWithinThreshold(small) = (%d, %v), want (1, true)", dirty, ok)
+	}
+
+	large := makeSolidRGBAFrame(size, fg, 3*time.Millisecond)
+	if _, ok := media.TileDiffWithinThreshold(prev, large, media.TileDiffConfig{TileSize: 64, MotionThreshold: 0.35}); ok {
+		t.Fatal("TileDiffWithinThreshold(large) = true, want false")
+	}
+
+	mismatch := makeSolidRGBAFrame(image.Pt(64, 64), bg, 4*time.Millisecond)
+	if _, ok := media.TileDiffWithinThreshold(prev, mismatch, media.TileDiffConfig{TileSize: 64, MotionThreshold: 0.35}); ok {
+		t.Fatal("TileDiffWithinThreshold(mismatch) = true, want false")
+	}
+}
+
+func BenchmarkTileDiffEncodeSmallChange(b *testing.B) {
+	size := image.Pt(1564, 840)
+	bg := color.RGBA{R: 34, G: 34, B: 34, A: 255}
+	fgA := color.RGBA{R: 220, G: 220, B: 220, A: 255}
+	fgB := color.RGBA{R: 250, G: 120, B: 60, A: 255}
+
+	anchor := makeSolidRGBAFrame(size, bg, time.Millisecond)
+	frameA := makeSolidRGBAFrame(size, bg, 2*time.Millisecond)
+	fillFrameRect(frameA, image.Rect(10, 10, 90, 50), fgA)
+	frameB := makeSolidRGBAFrame(size, bg, 3*time.Millisecond)
+	fillFrameRect(frameB, image.Rect(10, 10, 90, 50), fgB)
+
+	enc := media.NewTileDiffEncoder(media.DefaultTileDiffConfig())
+	if err := enc.SetAnchor(anchor); err != nil {
+		b.Fatalf("SetAnchor() error = %v", err)
+	}
+
+	b.ResetTimer()
+	for i := range b.N {
+		f := frameA
+		if i&1 == 1 {
+			f = frameB
+		}
+		res, err := enc.Encode(f)
+		if err != nil || res.Outcome != media.TileDiffEncoded {
+			b.Fatalf("Encode() = (%+v, %v)", res, err)
+		}
+	}
+}
+

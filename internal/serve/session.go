@@ -182,10 +182,11 @@ type sessionSources struct {
 	unsubState  func()
 }
 
-func startSessionSources(ctx context.Context, stream sessionStream) (sessionSources, error) {
+func startSessionSources(ctx context.Context, stream sessionStream, anchorReqs <-chan struct{}) (sessionSources, error) {
 	frames, err := stream.client.StartCaptureWithOptions(ctx, chrome.CaptureOptions{
-		Format:       stream.captureFormat,
-		IdleLossless: stream.idleLossless,
+		Format:         stream.captureFormat,
+		IdleLossless:   stream.idleLossless,
+		AnchorRequests: anchorReqs,
 	})
 	if err != nil {
 		return sessionSources{}, fmt.Errorf("%w: %w", errBrowserDisconnected, err)
@@ -229,7 +230,12 @@ func (d *Daemon) streamSession(ctx context.Context, stream sessionStream) error 
 	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	src, err := startSessionSources(streamCtx, stream)
+	var anchorReqCh chan struct{}
+	if stream.tileDiff && stream.idleLossless {
+		anchorReqCh = make(chan struct{}, 1)
+	}
+
+	src, err := startSessionSources(streamCtx, stream, anchorReqCh)
 	if err != nil {
 		return err
 	}
@@ -257,6 +263,7 @@ func (d *Daemon) streamSession(ctx context.Context, stream sessionStream) error 
 			keyFrameRequests: stream.keyFrameRequests,
 			forceKeyRequests: forceKeyCh,
 			pliRequests:      pliCh,
+			anchorRequests:   anchorReqCh,
 			bitrateCtrl:      stream.bitrateCtrl,
 			metrics:          stream.metrics,
 			statusInterval:   defaultMetricsEmitInterval,

@@ -127,3 +127,44 @@ func TestVideoRecoveryStateDropPreservedAcrossSuppressedPLIAndArmOnce(t *testing
 		t.Fatalf("armKeyFrameOnce after keyframe called RequestKeyFrame %d times, want 2", got)
 	}
 }
+
+func TestVideoRecoveryStateBackoffUnderRepeatedMotionRestarts(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	rec := newVideoRecoveryState(recoveryConfig{
+		now:              func() time.Time { return now },
+		minPLIInterval:   160 * time.Millisecond,
+		dropRecoverDelay: 120 * time.Millisecond,
+		maxPLIBackoff:    2 * time.Second,
+		calmWindow:       3 * time.Second,
+	})
+	defer rec.close()
+
+	// First motion recovery still keeps base 160ms interval for fast single-drop retry.
+	rec.noteMotionRecovery()
+	rec.noteKeyFrameSent()
+	now = now.Add(200 * time.Millisecond)
+	if got := rec.requestPLI(false); got != recoveryNow {
+		t.Fatalf("second PLI after 200ms = %v, want recoveryNow", got)
+	}
+
+	// Second consecutive motion recovery inside calmWindow doubles cooldown to 320ms.
+	rec.noteMotionRecovery()
+	rec.noteKeyFrameSent()
+	now = now.Add(200 * time.Millisecond)
+	if got := rec.requestPLI(false); got != recoverySuppressed {
+		t.Fatalf("third PLI after 200ms during backoff = %v, want recoverySuppressed", got)
+	}
+	now = now.Add(150 * time.Millisecond) // 350ms >= 320ms
+	if got := rec.requestPLI(false); got != recoveryNow {
+		t.Fatalf("third PLI after 350ms = %v, want recoveryNow", got)
+	}
+
+	// Calm period resets backoff back to base 160ms.
+	rec.noteMotionRecovery()
+	rec.noteKeyFrameSent()
+	now = now.Add(3100 * time.Millisecond)
+	if got := rec.effectiveMotionCooldown(now); got != 160*time.Millisecond {
+		t.Fatalf("cooldown after calm window = %v, want 160ms", got)
+	}
+}
+

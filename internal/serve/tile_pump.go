@@ -7,8 +7,18 @@ import (
 	"github.com/lw396/termcast-browser/internal/media"
 )
 
+const (
+	smallMotionAnchorStreak = 3
+	anchorRequestCooldown   = 1500 * time.Millisecond
+)
+
 type tilePump struct {
-	enc *media.TileDiffEncoder
+	enc           *media.TileDiffEncoder
+	cfg           media.TileDiffConfig
+	now           func() time.Time
+	prevProbe     *media.Frame
+	smallStreak   int
+	lastAnchorReq time.Time
 }
 
 type tilePumpDecision struct {
@@ -22,8 +32,11 @@ func newTilePump(enabled bool) *tilePump {
 	if !enabled {
 		return nil
 	}
+	cfg := media.DefaultTileDiffConfig()
 	return &tilePump{
-		enc: media.NewTileDiffEncoder(media.DefaultTileDiffConfig()),
+		enc: media.NewTileDiffEncoder(cfg),
+		cfg: cfg,
+		now: time.Now,
 	}
 }
 
@@ -31,6 +44,8 @@ func (p *tilePump) onPNGAnchor(pngData []byte) {
 	if p == nil || len(pngData) == 0 {
 		return
 	}
+	p.prevProbe = nil
+	p.smallStreak = 0
 	if err := p.enc.SetAnchorPNG(pngData); err != nil {
 		p.enc.Invalidate()
 	}
@@ -40,7 +55,47 @@ func (p *tilePump) invalidate() {
 	if p == nil {
 		return
 	}
+	p.prevProbe = nil
+	p.smallStreak = 0
 	p.enc.Invalidate()
+}
+
+func (p *tilePump) shouldRequestAnchor(captured chrome.CapturedFrame) bool {
+	if p == nil || p.enc.HasAnchor() || len(captured.Data) == 0 {
+		return false
+	}
+	cur := &media.Frame{
+		Width:  captured.Width,
+		Height: captured.Height,
+		Stride: captured.Width * 4,
+		Format: media.PixelFormatRGBA,
+		Data:   captured.Data,
+	}
+	prev := p.prevProbe
+	p.prevProbe = cur
+	if prev == nil || prev.Width != cur.Width || prev.Height != cur.Height {
+		p.smallStreak = 0
+		return false
+	}
+	dirty, ok := media.TileDiffWithinThreshold(prev, cur, p.cfg)
+	if !ok {
+		p.smallStreak = 0
+		return false
+	}
+	if dirty == 0 {
+		return false
+	}
+	p.smallStreak++
+	if p.smallStreak < smallMotionAnchorStreak {
+		return false
+	}
+	now := p.now()
+	if !p.lastAnchorReq.IsZero() && now.Sub(p.lastAnchorReq) < anchorRequestCooldown {
+		return false
+	}
+	p.smallStreak = 0
+	p.lastAnchorReq = now
+	return true
 }
 
 func (p *tilePump) tryEncodeFrame(captured chrome.CapturedFrame) tilePumpDecision {

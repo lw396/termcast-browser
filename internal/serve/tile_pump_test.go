@@ -367,3 +367,60 @@ func TestPumpCapturedFramesTileDropInvalidatesAnchorAndRecoversWithKeyFrame(t *t
 		t.Fatalf("drop recovery packet = {Codec:%q KeyFrame:%v}, want h264 keyframe", sent[2].Codec, sent[2].KeyFrame)
 	}
 }
+
+func TestPumpCapturedFramesRequestsAnchorOnSustainedSmallMotion(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	sess := &stubVideoSession{sentCh: make(chan struct{}, 16)}
+	enc := &countingLossyEncoder{}
+	frames := make(chan chrome.CapturedFrame)
+	anchorReqs := make(chan struct{}, 4)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- pumpCapturedFrames(ctx, framePump{
+			sess:           sess,
+			frames:         frames,
+			enc:            enc,
+			anchorRequests: anchorReqs,
+			tileDiff:       true,
+		})
+	}()
+
+	size := image.Pt(128, 128)
+	bg := color.RGBA{R: 30, G: 60, B: 90, A: 255}
+
+	// Large motion frames must not request an anchor.
+	for i := range 4 {
+		c := color.RGBA{R: uint8(40 + i*50), G: 80, B: 120, A: 255}
+		frames <- chrome.CapturedFrame{Width: 128, Height: 128, Data: makeServeSolidRGBA(size, c), Timestamp: time.Duration(i+1) * time.Millisecond}
+		<-sess.sentCh
+	}
+	select {
+	case <-anchorReqs:
+		t.Fatal("unexpected anchor request during large full-frame motion")
+	default:
+	}
+
+	// Sustained localized small changes (1 of 4 tiles = 25% <= 35%) trigger an anchor request.
+	frames <- chrome.CapturedFrame{Width: 128, Height: 128, Data: makeServeSolidRGBA(size, bg), Timestamp: 10 * time.Millisecond}
+	<-sess.sentCh
+	for i := range 3 {
+		small := makeServeSolidRGBA(size, bg)
+		paintServeRect(rgbaCanvas{data: small, width: 128}, image.Rect(4, 4, 20, 20), color.RGBA{R: uint8(100 + i*40), G: 20, B: 20, A: 255})
+		frames <- chrome.CapturedFrame{Width: 128, Height: 128, Data: small, Timestamp: time.Duration(20+i) * time.Millisecond}
+		<-sess.sentCh
+	}
+	select {
+	case <-anchorReqs:
+	case <-time.After(time.Second):
+		t.Fatal("expected anchor request after sustained small-area motion")
+	}
+
+	close(frames)
+	if err := <-done; err != nil {
+		t.Fatalf("pumpCapturedFrames() error = %v", err)
+	}
+}
+

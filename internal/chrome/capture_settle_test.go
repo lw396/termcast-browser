@@ -444,3 +444,59 @@ func TestScreencastIdleLosslessCancelsStaleScreenshotOnFocusSwitchAndResize(t *t
 		})
 	}
 }
+
+func TestScreencastAnchorRequestEmitsPNGDuringContinuousMotion(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	anchorPNG := encodeSolidPNG(t, image.Pt(320, 240), color.RGBA{R: 12, G: 180, B: 220, A: 255})
+	fake := newFakeCDPServer(t, color.RGBA{R: 10, G: 20, B: 30, A: 255})
+	fake.screenshotPNG = anchorPNG
+
+	client := chrome.NewClient(fake.srv.URL)
+	t.Cleanup(func() { _ = client.Close() })
+	if err := client.Connect(ctx); err != nil {
+		t.Fatalf("Connect() error = %v", err)
+	}
+
+	anchorReqs := make(chan struct{}, 1)
+	frames, err := client.StartCaptureWithOptions(ctx, chrome.CaptureOptions{
+		FirstFrameFallback: 2 * time.Second,
+		IdleLossless:       true,
+		IdleLosslessDelay:  5 * time.Second,
+		MinFrameInterval:   -1,
+		AnchorRequests:     anchorReqs,
+	})
+	if err != nil {
+		t.Fatalf("StartCaptureWithOptions() error = %v", err)
+	}
+	<-fake.startCh
+
+	fake.sendSizedScreencastFrame(t, ctx, fakeScreencastSpec{
+		seq: 1, imgSize: image.Pt(320, 240), metaSize: image.Pt(320, 240),
+		fillColor: color.RGBA{R: 50, G: 60, B: 70, A: 255},
+	})
+	<-fake.ackCh
+	<-frames
+
+	anchorReqs <- struct{}{}
+	// Even if motion frames arrive while anchor is requested, the PNG anchor publishes for the same generation.
+	fake.sendSizedScreencastFrame(t, ctx, fakeScreencastSpec{
+		seq: 2, imgSize: image.Pt(320, 240), metaSize: image.Pt(320, 240),
+		fillColor: color.RGBA{R: 60, G: 70, B: 80, A: 255},
+	})
+	<-fake.ackCh
+
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case f := <-frames:
+			if bytes.Equal(f.PNG, anchorPNG) {
+				return
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for on-demand PNG anchor during continuous motion")
+		}
+	}
+}
+
