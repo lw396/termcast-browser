@@ -7,8 +7,9 @@ import (
 )
 
 const (
-	appDirName = "termcast-browser"
-	socketName = "termcast-browser.sock"
+	appDirName     = "termcast-browser"
+	socketName     = "termcast-browser.sock"
+	configFileName = "config.json"
 )
 
 func DataDir() string {
@@ -31,6 +32,14 @@ func ConfigDir() string {
 		return filepath.Join(os.TempDir(), fmt.Sprintf("%s-%d-config", appDirName, os.Getuid()))
 	}
 	return filepath.Join(homeDir, ".config")
+}
+
+func AppConfigDir() string {
+	return filepath.Join(ConfigDir(), appDirName)
+}
+
+func ConfigFilePath() string {
+	return filepath.Join(AppConfigDir(), configFileName)
 }
 
 func BrowsersDir() string {

@@ -40,12 +40,24 @@ func TestConfigDirAndSocketPath(t *testing.T) {
 	if got := paths.ConfigDir(); got != xdgCfg {
 		t.Fatalf("ConfigDir() = %q, want %q", got, xdgCfg)
 	}
+	if got, want := paths.AppConfigDir(), filepath.Join(xdgCfg, "termcast-browser"); got != want {
+		t.Fatalf("AppConfigDir() = %q, want %q", got, want)
+	}
+	if got, want := paths.ConfigFilePath(), filepath.Join(xdgCfg, "termcast-browser", "config.json"); got != want {
+		t.Fatalf("ConfigFilePath() = %q, want %q", got, want)
+	}
 
 	home := filepath.Join(t.TempDir(), "home")
 	t.Setenv("XDG_CONFIG_HOME", "")
 	t.Setenv("HOME", home)
 	if got, want := paths.ConfigDir(), filepath.Join(home, ".config"); got != want {
 		t.Fatalf("ConfigDir() fallback = %q, want %q", got, want)
+	}
+	if got, want := paths.AppConfigDir(), filepath.Join(home, ".config", "termcast-browser"); got != want {
+		t.Fatalf("AppConfigDir() fallback = %q, want %q", got, want)
+	}
+	if got, want := paths.ConfigFilePath(), filepath.Join(home, ".config", "termcast-browser", "config.json"); got != want {
+		t.Fatalf("ConfigFilePath() fallback = %q, want %q", got, want)
 	}
 
 	runtimeDir := filepath.Join(t.TempDir(), "run")
