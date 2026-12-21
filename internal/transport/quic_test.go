@@ -236,3 +236,77 @@ func listenTestQUIC(t *testing.T, cert QUICCertificate) (*quic.Listener, string)
 	t.Cleanup(func() { _ = listener.Close() })
 	return listener, pc.LocalAddr().String()
 }
+
+type mtuCappedPacketConn struct {
+	net.PacketConn
+	maxUDPPayload int
+}
+
+func (c *mtuCappedPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if len(p) > c.maxUDPPayload {
+		// Simulate an intermediate router (e.g. Tailscale Subnet Router with MTU 1280)
+		// silently dropping oversized DF packets after the local 1500-MTU NIC accepts them.
+		return len(p), nil
+	}
+	return c.PacketConn.WriteTo(p, addr)
+}
+
+func TestQUICHandshakeSucceedsOver1280ByteMTUPath(t *testing.T) {
+	if got := DefaultQUICConfig().InitialPacketSize; got != 1200 {
+		t.Fatalf("DefaultQUICConfig().InitialPacketSize = %d, want 1200 (RFC 9000 minimum for 1280-MTU tunnels)", got)
+	}
+
+	cert, err := GenerateQUICCertificate()
+	if err != nil {
+		t.Fatalf("GenerateQUICCertificate() error = %v", err)
+	}
+	rawPC, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP() error = %v", err)
+	}
+	t.Cleanup(func() { _ = rawPC.Close() })
+
+	// 1280-byte IPv4 tunnel MTU minus 20-byte IPv4 header and 8-byte UDP header = 1252-byte max UDP payload.
+	cappedPC := &mtuCappedPacketConn{PacketConn: rawPC, maxUDPPayload: 1252}
+	listener, err := quic.Listen(cappedPC, ServerQUICTLSConfig(cert.TLSCert), DefaultQUICConfig())
+	if err != nil {
+		t.Fatalf("quic.Listen() error = %v", err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+
+	go func() {
+		conn, acceptErr := listener.Accept(ctx)
+		if acceptErr != nil {
+			return
+		}
+		_ = AcceptQUICAuth(ctx, conn, func(token string) (QUICUpgradeHooks, error) {
+			if token != "mtu-tok" {
+				return QUICUpgradeHooks{}, errors.New("bad token")
+			}
+			return QUICUpgradeHooks{
+				Commit: func(sess *QUICSession) error {
+					<-ctx.Done()
+					_ = sess.Close()
+					return nil
+				},
+			}, nil
+		})
+	}()
+
+	pending, err := DialQUIC(ctx, QUICDialConfig{
+		Addr:       rawPC.LocalAddr().String(),
+		SPKISHA256: cert.SPKISHA256,
+		Token:      "mtu-tok",
+	})
+	if err != nil {
+		t.Fatalf("DialQUIC() over 1280-MTU path failed: %v", err)
+	}
+	sess, err := pending.Commit(ctx)
+	if err != nil {
+		t.Fatalf("Commit() over 1280-MTU path failed: %v", err)
+	}
+	_ = sess.Close()
+}

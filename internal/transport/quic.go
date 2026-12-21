@@ -35,6 +35,7 @@ const (
 	quicMaxIncomingStreams    = 16
 	quicKeepAlivePeriod       = 5 * time.Second
 	quicMaxIdleTimeout        = 30 * time.Second
+	quicInitialPacketSize     = 1200
 	defaultQUICDialTimeout    = 300 * time.Millisecond
 	quicCommitTimeout         = 2 * time.Second
 )
@@ -71,6 +72,10 @@ func DefaultQUICConfig() *quic.Config {
 		MaxIncomingStreams:    quicMaxIncomingStreams,
 		KeepAlivePeriod:       quicKeepAlivePeriod,
 		MaxIdleTimeout:        quicMaxIdleTimeout,
+		// Start at RFC 9000's 1200-byte UDP floor so handshake packets fit through
+		// 1280-MTU tunnels (e.g. Tailscale/WireGuard Subnet Routers behind 1500-MTU LAN NICs);
+		// DPLPMTUD then probes up to the actual path MTU after handshake.
+		InitialPacketSize: quicInitialPacketSize,
 	}
 }
 
