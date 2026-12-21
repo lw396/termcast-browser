@@ -118,7 +118,6 @@ func (p *ackPacer) run(ctx context.Context) {
 		case <-p.wakeCh:
 			armed = p.armTimer(timer)
 		case <-timerCh:
-			armed = false
 			if ack, ok := p.popNext(); ok {
 				p.send(ack)
 			}
