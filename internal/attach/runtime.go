@@ -142,28 +142,37 @@ func (t *toastController) stop() {
 }
 
 type viewerRuntime struct {
-	sess            transport.Session
-	dec             media.Decoder
-	renderer        *term.Renderer
-	topBar          *term.TopBar
-	toast           *toastController
-	parser          *term.InputParser
-	inputChunks     <-chan inputChunk
-	resizeCh        <-chan term.WinSize
-	out             io.Writer
-	dprOverride     float64
-	quicUpgrade     func(context.Context)
-	sessCancel      context.CancelFunc
-	reconnect       reconnectFunc
-	acceptSession   func(*transport.SwitchableSession, protocol.ServerHello)
-	reconnectPolicy ReconnectPolicy
-	exitRequested   atomic.Bool
-	preempted       atomic.Bool
+	sess                 transport.Session
+	dec                  media.Decoder
+	renderer             *term.Renderer
+	topBar               *term.TopBar
+	settingsModal        *term.SettingsModal
+	theme                term.Theme
+	toast                *toastController
+	parser               *term.InputParser
+	inputChunks          <-chan inputChunk
+	resizeCh             <-chan term.WinSize
+	out                  io.Writer
+	baseTransport        string
+	targetHost           string
+	quicUpgrade          func(context.Context)
+	sessCancel           context.CancelFunc
+	reconnect            reconnectFunc
+	acceptSession        func(*transport.SwitchableSession, protocol.ServerHello)
+	reconnectPolicy      ReconnectPolicy
+	exitRequested        atomic.Bool
+	preempted            atomic.Bool
+	suppressModalMouseUp atomic.Bool
 
 	renderMu sync.Mutex
 	scaleBuf []byte
 
 	stateMu              sync.Mutex
+	winSize              term.WinSize
+	dprOverride          float64
+	settingsOpen         bool
+	transportMode        string
+	negotiatedCodec      string
 	canvasW              int
 	canvasH              int
 	viewport             protocol.Viewport
@@ -307,7 +316,11 @@ func (v *viewerRuntime) applyWorkspaceState(state protocol.WorkspaceState) {
 		srcW, srcH = v.lastFrame.Width, v.lastFrame.Height
 	}
 	v.parser.SetCanvasTransform(v.currentTransformLocked(srcW, srcH))
+	open := v.settingsOpen
 	v.stateMu.Unlock()
+	if open {
+		v.refreshSettingsModalLocked()
+	}
 	v.renderMu.Unlock()
 
 	if zoomToast != "" {
@@ -397,10 +410,18 @@ func (v *viewerRuntime) applyWinSize(ws term.WinSize) protocol.Viewport {
 	cols, rows := ws.CanvasCells(term.TopBarRows)
 	v.renderer.SetCanvasCells(cols, rows)
 	_ = v.topBar.Render()
+
+	v.stateMu.Lock()
+	v.winSize = ws
+	dprOverride := v.dprOverride
+	v.stateMu.Unlock()
+
 	physW, physH := ws.CanvasPhysicalSize(term.TopBarRows)
-	vp := ws.CanvasViewportWithDPR(term.TopBarRows, v.dprOverride)
+	vp := ws.CanvasViewportWithDPR(term.TopBarRows, dprOverride)
 	if vp.Width > 0 && vp.Height > 0 {
 		v.handleCanvasResize(physW, physH, vp)
+	} else {
+		v.refreshSettingsModal()
 	}
 	return vp
 }
@@ -413,12 +434,13 @@ func (v *viewerRuntime) handleCanvasResize(physW, physH int, vp protocol.Viewpor
 	v.canvasW = cmp.Or(physW, vp.Width)
 	v.canvasH = cmp.Or(physH, vp.Height)
 	v.viewport = vp
+	open := v.settingsOpen
 	var rerender *media.Frame
 	srcW, srcH := 0, 0
 	isAgent := v.focusedPage.Kind == protocol.WorkspaceAgent
 	if v.lastFrame != nil {
 		srcW, srcH = v.lastFrame.Width, v.lastFrame.Height
-		if isAgent {
+		if isAgent && !open {
 			rerender = v.lastFrame
 		}
 	}
@@ -426,6 +448,10 @@ func (v *viewerRuntime) handleCanvasResize(physW, physH int, vp protocol.Viewpor
 	v.parser.SetCanvasTransform(tr)
 	v.stateMu.Unlock()
 
+	if open {
+		v.refreshSettingsModalLocked()
+		return
+	}
 	if rerender != nil {
 		_ = v.renderFrameWithTransformLocked(rerender, tr, isAgent)
 	}
@@ -498,8 +524,12 @@ func (v *viewerRuntime) renderDecodedFrame(frame *media.Frame) error {
 	isAgent := v.focusedPage.Kind == protocol.WorkspaceAgent
 	tr := v.currentTransformLocked(frame.Width, frame.Height)
 	v.parser.SetCanvasTransform(tr)
+	open := v.settingsOpen
 	v.stateMu.Unlock()
 
+	if open {
+		return nil
+	}
 	return v.renderFrameWithTransformLocked(frame, tr, isAgent)
 }
 

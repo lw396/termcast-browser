@@ -190,6 +190,9 @@ func matchLocalShortcut(cps kittyCodepoints, mods protocol.Modifiers) ShortcutKi
 	if sc := matchZoomShortcut(cps, mods); sc != ShortcutNone {
 		return sc
 	}
+	if mods&protocol.ModShift == 0 && (cps.key == ',' || cps.base == ',') {
+		return ShortcutOpenSettings
+	}
 	if mods&protocol.ModShift == 0 {
 		return ShortcutNone
 	}

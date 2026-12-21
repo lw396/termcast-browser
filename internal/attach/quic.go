@@ -10,10 +10,11 @@ import (
 )
 
 type quicUpgradeParams struct {
-	sw      *transport.SwitchableSession
-	offer   *protocol.QUICBootstrap
-	host    string
-	timeout time.Duration
+	sw         *transport.SwitchableSession
+	offer      *protocol.QUICBootstrap
+	host       string
+	timeout    time.Duration
+	onUpgraded func()
 }
 
 func runQUICHotUpgrade(ctx context.Context, params quicUpgradeParams) {
@@ -29,5 +30,6 @@ func runQUICHotUpgrade(ctx context.Context, params quicUpgradeParams) {
 		Offer:        params.offer,
 		DialTimeout:  params.timeout,
 		ResolveAddrs: resolveAddrs,
+		OnUpgraded:   params.onUpgraded,
 	})
 }

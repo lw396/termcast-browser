@@ -211,23 +211,29 @@ func (b *TopBar) renderNavButtonLocked(row *navRowWriter, spec navButtonSpec) {
 func (b *TopBar) renderAddressEditModeLocked(buf *bytes.Buffer, startCol, width int) {
 	avail := width - startCol
 	toast := b.toastPillLocked()
-	toastW := displayWidth(toast.label)
-	cancelW := displayWidth(cancelAddrLabel)
+	toastW, cancelW, settingsW := displayWidth(toast.label), displayWidth(cancelAddrLabel), displayWidth(settingsBtnLabel)
 
 	showCancel := avail >= cancelW+8
-	showToast := toast.label != "" && avail >= toastW+cancelW+10
 	rightW := 0
-	if showToast {
-		rightW += toastW + 1
-	}
 	if showCancel {
 		rightW += cancelW + 1
 	}
+	showSettings := showCancel && avail >= rightW+settingsW+8
+	if showSettings {
+		rightW += settingsW + 1
+	}
+	showToast := toast.label != "" && avail >= rightW+toastW+8
+	if showToast {
+		rightW += toastW + 1
+	}
 
-	addrEnd := width - rightW
-	b.renderAddressEditFieldLocked(buf, startCol, addrEnd)
+	b.renderAddressEditFieldLocked(buf, startCol, width-rightW)
 	if showToast {
 		b.writeToastPillLocked(buf, toast)
+	}
+	if showSettings {
+		end := width - cancelW - 1
+		b.writeSettingsButtonLocked(buf, end-settingsW+1, end)
 	}
 	if !showCancel {
 		return
@@ -235,11 +241,10 @@ func (b *TopBar) renderAddressEditModeLocked(buf *bytes.Buffer, startCol, width 
 
 	buf.WriteString(b.theme.BarStyle(b.theme.Muted))
 	buf.WriteByte(' ')
-	cancelStart := width - cancelW + 1
 	buf.WriteString(cancelAddrLabel)
 	b.addHitLocked(hitRegion{
 		row:      2,
-		startCol: cancelStart,
+		startCol: width - cancelW + 1,
 		endCol:   width,
 		action:   TopBarAction{Kind: TopBarActionCancelAddress},
 	})
@@ -296,41 +301,58 @@ func (b *TopBar) renderAddressBrowseModeLocked(buf *bytes.Buffer, startCol, widt
 	toast := b.toastPillLocked()
 	badge := b.agentPauseBadgeLocked()
 
-	toastW := displayWidth(toast.label)
-	badgeW := displayWidth(badge.label)
-	showToast := toast.label != "" && avail >= toastW+8
-	showBadge := badge.label != "" && avail >= badgeW+8
-	if showToast && showBadge && avail < toastW+badgeW+10 {
-		showBadge = false
-	}
-
+	toastW, badgeW, settingsW := displayWidth(toast.label), displayWidth(badge.label), displayWidth(settingsBtnLabel)
+	showSettings := avail >= settingsW+4
 	rightW := 0
+	if showSettings {
+		rightW += settingsW + 1
+	}
+	showToast := toast.label != "" && avail >= rightW+toastW+8
 	if showToast {
 		rightW += toastW + 1
 	}
+	showBadge := badge.label != "" && avail >= rightW+badgeW+8
 	if showBadge {
 		rightW += badgeW + 1
 	}
 
-	addrEnd := width - rightW
-	b.renderAddressBrowseFieldLocked(buf, startCol, addrEnd)
+	b.renderAddressBrowseFieldLocked(buf, startCol, width-rightW)
 	if showToast {
 		b.writeToastPillLocked(buf, toast)
 	}
-	if !showBadge {
-		return
+	if showBadge {
+		badgeEnd := width
+		if showSettings {
+			badgeEnd -= settingsW + 1
+		}
+		buf.WriteString(b.theme.BarStyle(b.theme.Muted))
+		buf.WriteByte(' ')
+		buf.WriteString(badge.style)
+		buf.WriteString(badge.label)
+		b.addHitLocked(hitRegion{
+			row:      2,
+			startCol: badgeEnd - badgeW + 1,
+			endCol:   badgeEnd,
+			action:   TopBarAction{Kind: TopBarActionTogglePause, Space: badge.space},
+		})
 	}
+	if showSettings {
+		b.writeSettingsButtonLocked(buf, width-settingsW+1, width)
+	}
+}
 
+func (b *TopBar) writeSettingsButtonLocked(buf *bytes.Buffer, startCol, endCol int) {
 	buf.WriteString(b.theme.BarStyle(b.theme.Muted))
 	buf.WriteByte(' ')
-	badgeStart := width - badgeW + 1
-	buf.WriteString(badge.style)
-	buf.WriteString(badge.label)
+	if b.focus == FocusSettings {
+		buf.WriteString(b.theme.FillStyle(b.theme.FG, b.theme.SurfaceActive, true))
+	}
+	buf.WriteString(settingsBtnLabel)
 	b.addHitLocked(hitRegion{
 		row:      2,
-		startCol: badgeStart,
-		endCol:   width,
-		action:   TopBarAction{Kind: TopBarActionTogglePause, Space: badge.space},
+		startCol: startCol,
+		endCol:   endCol,
+		action:   TopBarAction{Kind: TopBarActionToggleSettings},
 	})
 }
 

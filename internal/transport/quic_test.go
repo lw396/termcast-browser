@@ -161,6 +161,66 @@ func TestQUICAuthAbortDoesNotInvokeServerCommit(t *testing.T) {
 	}
 }
 
+func TestUpgradeSessionToQUICInvokesOnUpgradedCallback(t *testing.T) {
+	cert, err := GenerateQUICCertificate()
+	if err != nil {
+		t.Fatalf("GenerateQUICCertificate() error = %v", err)
+	}
+	listener, addr := listenTestQUIC(t, cert)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	go func() {
+		for {
+			conn, err := listener.Accept(ctx)
+			if err != nil {
+				return
+			}
+			go func() {
+				_ = AcceptQUICAuth(ctx, conn, func(token string) (QUICUpgradeHooks, error) {
+					if token != "valid-tok" {
+						return QUICUpgradeHooks{}, errors.New("bad token")
+					}
+					return QUICUpgradeHooks{
+						Commit: func(sess *QUICSession) error {
+							<-ctx.Done()
+							_ = sess.Close()
+							return nil
+						},
+					}, nil
+				})
+			}()
+		}
+	}()
+
+	c1, c2 := net.Pipe()
+	t.Cleanup(func() { _ = c1.Close(); _ = c2.Close() })
+	sw := NewSwitchableSession(NewStreamSession(c1))
+	t.Cleanup(func() { _ = sw.Close() })
+
+	var failCalls int
+	UpgradeSessionToQUIC(ctx, QUICUpgradeConfig{
+		Session:     sw,
+		Offer:       &protocol.QUICBootstrap{Addrs: []string{addr}, SPKISHA256: cert.SPKISHA256, Token: "wrong-tok"},
+		DialTimeout: 200 * time.Millisecond,
+		OnUpgraded:  func() { failCalls++ },
+	})
+	if failCalls != 0 {
+		t.Fatalf("OnUpgraded called %d times on failed auth, want 0", failCalls)
+	}
+
+	var okCalls int
+	UpgradeSessionToQUIC(ctx, QUICUpgradeConfig{
+		Session:     sw,
+		Offer:       &protocol.QUICBootstrap{Addrs: []string{addr}, SPKISHA256: cert.SPKISHA256, Token: "valid-tok"},
+		DialTimeout: 500 * time.Millisecond,
+		OnUpgraded:  func() { okCalls++ },
+	})
+	if okCalls != 1 {
+		t.Fatalf("OnUpgraded called %d times on commit, want 1", okCalls)
+	}
+}
+
 func listenTestQUIC(t *testing.T, cert QUICCertificate) (*quic.Listener, string) {
 	t.Helper()
 	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})

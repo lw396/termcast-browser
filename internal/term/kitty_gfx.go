@@ -174,6 +174,28 @@ func (r *Renderer) RenderRGBA(width, height int, rgba []byte) error {
 	return nil
 }
 
+func (r *Renderer) Clear() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.closed || r.out == nil {
+		return nil
+	}
+	activeID := r.activeImageID
+	r.activeImageID = 0
+
+	var buf bytes.Buffer
+	buf.WriteString(syncOutputBegin)
+	if activeID != 0 {
+		writeKittyDeleteID(&buf, activeID)
+	} else {
+		buf.WriteString(kittyClearAll)
+	}
+	buf.WriteString(syncOutputEnd)
+	_, err := r.out.Write(buf.Bytes())
+	return err
+}
+
 func (r *Renderer) Close() error {
 	r.mu.Lock()
 	if r.closed {

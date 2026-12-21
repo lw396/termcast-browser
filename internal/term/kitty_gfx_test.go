@@ -341,6 +341,72 @@ func TestRendererSetCanvasCellsEmitsPlacementColumnsAndRows(t *testing.T) {
 	}
 }
 
+func TestRendererClearDeletesActivePlacementWithoutClosingResources(t *testing.T) {
+	t.Run("FileModePreservesTempDirAndResumes", func(t *testing.T) {
+		var out bytes.Buffer
+		r := term.NewRenderer(&out)
+		r.SetMode(term.GraphicsModeFile)
+		t.Cleanup(func() { _ = r.Close() })
+
+		rgba1 := makePatternRGBA(4, 3, 21)
+		if err := r.RenderRGBA(4, 3, rgba1); err != nil {
+			t.Fatalf("first RenderRGBA() error = %v", err)
+		}
+		firstPath := verifyRenderedTempFileFrame(t, out.String(), rgba1)
+		tempDir := filepath.Dir(firstPath)
+
+		out.Reset()
+		if err := r.Clear(); err != nil {
+			t.Fatalf("Clear() error = %v", err)
+		}
+		raw := out.String()
+		if !strings.HasPrefix(raw, "\x1b[?2026h") || !strings.HasSuffix(raw, "\x1b[?2026l") {
+			t.Fatalf("Clear() missing sync wrapper: %q", raw)
+		}
+		chunks := extractKittyAPCs(t, raw)
+		if len(chunks) != 1 || chunks[0].params["a"] != "d" {
+			t.Fatalf("Clear() chunks = %+v, want single Kitty delete sequence", chunks)
+		}
+		if _, err := os.Stat(tempDir); err != nil {
+			t.Fatalf("tempDir %s torn down by Clear(): %v", tempDir, err)
+		}
+
+		out.Reset()
+		rgba2 := makePatternRGBA(4, 3, 42)
+		if err := r.RenderRGBA(4, 3, rgba2); err != nil {
+			t.Fatalf("RenderRGBA() after Clear() error = %v", err)
+		}
+		secondPath := verifyRenderedTempFileFrame(t, out.String(), rgba2)
+		if filepath.Dir(secondPath) != tempDir {
+			t.Fatalf("second frame tempDir = %s, want reused %s", filepath.Dir(secondPath), tempDir)
+		}
+		if chunks := extractKittyAPCs(t, out.String()); len(chunks) != 1 {
+			t.Fatalf("post-Clear frame chunks = %d, want 1 (no redundant delete of already-cleared id)", len(chunks))
+		}
+	})
+
+	t.Run("ClearWithoutActiveImageAndAfterClose", func(t *testing.T) {
+		var out bytes.Buffer
+		r := term.NewRenderer(&out)
+		if err := r.Clear(); err != nil {
+			t.Fatalf("Clear() with no active image error = %v", err)
+		}
+		if !strings.Contains(out.String(), "\x1b_Ga=d,") {
+			t.Fatalf("Clear() output = %q, want Kitty delete sequence", out.String())
+		}
+		if err := r.Close(); err != nil {
+			t.Fatalf("Close() error = %v", err)
+		}
+		out.Reset()
+		if err := r.Clear(); err != nil {
+			t.Fatalf("Clear() after Close() error = %v", err)
+		}
+		if out.Len() != 0 {
+			t.Fatalf("Clear() after Close() wrote %q, want no-op", out.String())
+		}
+	})
+}
+
 func makePatternRGBA(width, height int, seed byte) []byte {
 	rgba := make([]byte, width*height*4)
 	for i := 0; i < len(rgba); i += 4 {

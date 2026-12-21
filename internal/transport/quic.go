@@ -243,10 +243,11 @@ func AcceptQUICAuth(
 }
 
 type QUICUpgradeConfig struct {
-	Session       *SwitchableSession
-	Offer         *protocol.QUICBootstrap
-	DialTimeout   time.Duration
-	ResolveAddrs  func(ctx context.Context) []string
+	Session      *SwitchableSession
+	Offer        *protocol.QUICBootstrap
+	DialTimeout  time.Duration
+	ResolveAddrs func(ctx context.Context) []string
+	OnUpgraded   func()
 }
 
 func UpgradeSessionToQUIC(ctx context.Context, cfg QUICUpgradeConfig) {
@@ -277,7 +278,9 @@ func UpgradeSessionToQUIC(ctx context.Context, cfg QUICUpgradeConfig) {
 		return
 	}
 
-	_ = pending.Commit(quicSess)
+	if err := pending.Commit(quicSess); err == nil && cfg.OnUpgraded != nil {
+		cfg.OnUpgraded()
+	}
 }
 
 func raceQUICCandidates(

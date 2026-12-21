@@ -41,6 +41,7 @@ const (
 	ShortcutZoomIn
 	ShortcutZoomOut
 	ShortcutZoomReset
+	ShortcutOpenSettings
 )
 
 type MouseCellEvent struct {
@@ -64,6 +65,7 @@ type InputParser struct {
 	winSize         WinSize
 	topBarRows      int
 	canvasTransform CanvasTransform
+	modalMode       bool
 	inPaste         bool
 	pasteBuf        bytes.Buffer
 }
@@ -94,6 +96,12 @@ func (p *InputParser) SetTopBarRows(rows int) {
 func (p *InputParser) SetCanvasTransform(tr CanvasTransform) {
 	p.mu.Lock()
 	p.canvasTransform = tr
+	p.mu.Unlock()
+}
+
+func (p *InputParser) SetModalMode(active bool) {
+	p.mu.Lock()
+	p.modalMode = active
 	p.mu.Unlock()
 }
 
@@ -137,6 +145,7 @@ func mergeMouseInputEvent(prev *InputEvent, next InputEvent) bool {
 		}
 		cloned := *nm
 		prev.Control = &protocol.ControlMessage{Type: protocol.MessageTypeMouse, Mouse: &cloned}
+		prev.Mouse = next.Mouse
 		return true
 	case protocol.MouseWheel:
 		merged := *pm
@@ -144,6 +153,7 @@ func mergeMouseInputEvent(prev *InputEvent, next InputEvent) bool {
 		merged.DeltaX += nm.DeltaX
 		merged.DeltaY += nm.DeltaY
 		prev.Control = &protocol.ControlMessage{Type: protocol.MessageTypeMouse, Mouse: &merged}
+		prev.Mouse = next.Mouse
 		return true
 	default:
 		return false
@@ -314,9 +324,13 @@ func (p *InputParser) parseSGRMouse(consumed int, body string, final byte) parse
 
 	x, y := p.cellToCoords(px, py)
 	evt := buildMouseEvent(sgrMouseInput{pb: pb, final: final, x: x, y: y})
+	cell := &MouseCellEvent{Col: px, Row: py, Action: evt.Action, Button: evt.Button}
 	if p.canvasTransform.Active() {
 		pt := p.canvasTransform.CanvasToPage(evt.X, evt.Y)
 		if !pt.Inside && (evt.Action == protocol.MouseDown || evt.Action == protocol.MouseWheel) {
+			if p.modalMode {
+				return parseResult{consumed: consumed, event: &InputEvent{Kind: InputEventControl, Mouse: cell}}
+			}
 			return parseResult{consumed: consumed}
 		}
 		evt.X = pt.X
@@ -327,6 +341,7 @@ func (p *InputParser) parseSGRMouse(consumed int, body string, final byte) parse
 		event: &InputEvent{
 			Kind:    InputEventControl,
 			Control: &protocol.ControlMessage{Type: protocol.MessageTypeMouse, Mouse: &evt},
+			Mouse:   cell,
 		},
 	}
 }

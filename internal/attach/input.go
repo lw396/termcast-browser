@@ -63,9 +63,19 @@ func (v *viewerRuntime) handleInputEvent(ctx context.Context, ev term.InputEvent
 	case term.InputEventShortcut:
 		return v.handleShortcut(ctx, ev.Shortcut)
 	case term.InputEventPaste:
+		if v.isSettingsOpen() {
+			return nil
+		}
 		return v.handlePaste(ctx, ev.Paste)
 	case term.InputEventControl:
+		if v.isSettingsOpen() {
+			v.handleSettingsInputEvent(ctx, ev)
+			return nil
+		}
 		if ev.Control == nil {
+			return nil
+		}
+		if v.shouldSwallowModalMouseUp(*ev.Control) {
 			return nil
 		}
 		return v.handleControlInput(ctx, *ev.Control)
@@ -79,6 +89,13 @@ func (v *viewerRuntime) handleTopBarMouse(ctx context.Context, m term.MouseCellE
 		return nil
 	}
 	act := v.topBar.HitTest(m.Col, m.Row)
+	if act.Kind == term.TopBarActionToggleSettings {
+		v.toggleSettingsModal(ctx)
+		return nil
+	}
+	if v.isSettingsOpen() {
+		return nil
+	}
 	switch act.Kind {
 	case term.TopBarActionFocusAddress:
 		v.topBar.SetFocus(term.FocusAddressBar)
@@ -115,6 +132,13 @@ func (v *viewerRuntime) handleTopBarMouse(ctx context.Context, m term.MouseCellE
 }
 
 func (v *viewerRuntime) handleShortcut(ctx context.Context, sc term.ShortcutKind) error {
+	if sc == term.ShortcutOpenSettings {
+		v.toggleSettingsModal(ctx)
+		return nil
+	}
+	if v.isSettingsOpen() {
+		return nil
+	}
 	if sc == term.ShortcutFocusAddressBar {
 		v.topBar.SetFocus(term.FocusAddressBar)
 		_ = v.topBar.Render()

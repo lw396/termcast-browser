@@ -72,7 +72,12 @@ type reconnectedSession struct {
 	cancel      context.CancelFunc
 }
 
-type reconnectFunc func(ctx context.Context, vp protocol.Viewport) (reconnectedSession, error)
+type reconnectRequest struct {
+	viewport   protocol.Viewport
+	onUpgraded func()
+}
+
+type reconnectFunc func(ctx context.Context, req reconnectRequest) (reconnectedSession, error)
 
 type sessionEndKind uint8
 
@@ -92,6 +97,7 @@ const (
 
 func (v *viewerRuntime) reconnectLoop(ctx context.Context) bool {
 	prevPageID := v.currentFocusedPageID()
+	v.closeSettingsModalForDisconnect()
 	v.exitAddressFocusIfNeeded()
 	policy := v.reconnectPolicy.normalized()
 
@@ -166,7 +172,10 @@ func (v *viewerRuntime) dialReconnect(ctx context.Context, vp protocol.Viewport,
 
 	resCh := make(chan dialReconnectResult, 1)
 	go func() {
-		next, err := v.reconnect(connCtx, vp)
+		next, err := v.reconnect(connCtx, reconnectRequest{
+			viewport:   vp,
+			onUpgraded: v.onQUICUpgraded,
+		})
 		resCh <- dialReconnectResult{next: next, err: err}
 	}()
 
@@ -273,6 +282,8 @@ func (v *viewerRuntime) applyReconnectedSession(ctx context.Context, next reconn
 	v.pendingRestorePageID = prevPageID
 	v.lastFrame = nil
 	v.lastZoom = 0
+	v.transportMode = v.baseTransport
+	v.negotiatedCodec = next.hello.Codec
 	curVP := v.viewport
 	v.stateMu.Unlock()
 

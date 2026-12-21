@@ -244,10 +244,15 @@ func (c *Client) buildViewerRuntime(uiCtx context.Context, setup runtimeSetup) *
 	parser.SetWinSize(setup.initialWS)
 	parser.SetTopBarRows(term.TopBarRows)
 
+	theme := term.NewTheme(setup.probeRes.Colors)
 	topBar := term.NewTopBar(setup.out)
 	topBar.SetWidth(setup.initialWS.Cols)
-	topBar.SetTheme(term.NewTheme(setup.probeRes.Colors))
+	topBar.SetTheme(theme)
 	setup.renderer.SetCursorRestore(topBar.CursorSequence)
+
+	settingsModal := term.NewSettingsModal(setup.out)
+	settingsModal.SetTheme(theme)
+	settingsModal.SetWinSize(setup.initialWS)
 
 	var inputChunks <-chan inputChunk
 	if setup.probeRes.Input != nil {
@@ -260,7 +265,15 @@ func (c *Client) buildViewerRuntime(uiCtx context.Context, setup runtimeSetup) *
 
 	c.mu.Lock()
 	vp := c.cfg.Viewport
+	codec := c.serverHello.Codec
 	c.mu.Unlock()
+
+	baseTransport := transportModeSSH
+	targetHost := c.cfg.Host
+	if c.isLocal() {
+		baseTransport = transportModeLocal
+		targetHost = localTargetLabel
+	}
 
 	physW, physH := setup.initialWS.CanvasPhysicalSize(term.TopBarRows)
 	if physW <= 0 || physH <= 0 {
@@ -271,20 +284,27 @@ func (c *Client) buildViewerRuntime(uiCtx context.Context, setup runtimeSetup) *
 		dec:             setup.dec,
 		renderer:        setup.renderer,
 		topBar:          topBar,
+		settingsModal:   settingsModal,
+		theme:           theme,
 		toast:           newToastController(topBar),
 		parser:          parser,
 		inputChunks:     inputChunks,
 		resizeCh:        resizeCh,
 		out:             setup.out,
+		baseTransport:   baseTransport,
+		targetHost:      targetHost,
+		transportMode:   baseTransport,
+		negotiatedCodec: codec,
+		winSize:         setup.initialWS,
 		dprOverride:     c.cfg.DPR,
 		canvasW:         physW,
 		canvasH:         physH,
 		viewport:        vp,
-		quicUpgrade:     c.quicUpgradeFunc(),
 		reconnect:       c.reconnectSession,
 		acceptSession:   c.setActiveSession,
 		reconnectPolicy: c.cfg.Reconnect,
 	}
+	rt.quicUpgrade = c.quicUpgradeFunc(rt.onQUICUpgraded)
 	rt.syncInputTransform()
 	return rt
 }
@@ -295,8 +315,8 @@ func (c *Client) disableLiveStderr() {
 	c.mu.Unlock()
 }
 
-func (c *Client) reconnectSession(ctx context.Context, vp protocol.Viewport) (reconnectedSession, error) {
-	dialed, err := c.dialSession(ctx, vp)
+func (c *Client) reconnectSession(ctx context.Context, req reconnectRequest) (reconnectedSession, error) {
+	dialed, err := c.dialSession(ctx, req.viewport)
 	if err != nil {
 		return reconnectedSession{}, err
 	}
@@ -309,7 +329,7 @@ func (c *Client) reconnectSession(ctx context.Context, vp protocol.Viewport) (re
 		sw:          dialed.sw,
 		hello:       dialed.hello,
 		dec:         dec,
-		quicUpgrade: c.quicUpgradeFuncFor(dialed.sw, dialed.hello.QUIC),
+		quicUpgrade: c.quicUpgradeFuncFor(dialed.sw, dialed.hello.QUIC, req.onUpgraded),
 	}, nil
 }
 
@@ -347,23 +367,24 @@ func (c *Client) Close() error {
 	return nil
 }
 
-func (c *Client) quicUpgradeFunc() func(context.Context) {
+func (c *Client) quicUpgradeFunc(onUpgraded func()) func(context.Context) {
 	c.mu.Lock()
 	sw := c.switchable
 	offer := c.serverHello.QUIC
 	c.mu.Unlock()
-	return c.quicUpgradeFuncFor(sw, offer)
+	return c.quicUpgradeFuncFor(sw, offer, onUpgraded)
 }
 
-func (c *Client) quicUpgradeFuncFor(sw *transport.SwitchableSession, offer *protocol.QUICBootstrap) func(context.Context) {
+func (c *Client) quicUpgradeFuncFor(sw *transport.SwitchableSession, offer *protocol.QUICBootstrap, onUpgraded func()) func(context.Context) {
 	if c.isLocal() || c.cfg.DisableQUIC || sw == nil || offer == nil {
 		return nil
 	}
 	params := quicUpgradeParams{
-		sw:      sw,
-		offer:   offer,
-		host:    c.cfg.Host,
-		timeout: c.cfg.QUICDialTimeout,
+		sw:         sw,
+		offer:      offer,
+		host:       c.cfg.Host,
+		timeout:    c.cfg.QUICDialTimeout,
+		onUpgraded: onUpgraded,
 	}
 	return func(ctx context.Context) {
 		runQUICHotUpgrade(ctx, params)

@@ -256,3 +256,60 @@ func feedControlMessages(p *term.InputParser, data []byte) ([]protocol.ControlMe
 	}
 	return msgs, err
 }
+
+func TestInputParserSettingsShortcutAndModalMouseCells(t *testing.T) {
+	p := term.NewInputParser()
+	p.SetWinSize(term.WinSize{Cols: 80, Rows: 24, WidthPx: 800, HeightPx: 480})
+	p.SetTopBarRows(term.TopBarRows)
+
+	for _, seq := range []string{"\x1b[44;5u", "\x1b[27;5;44~"} {
+		events, err := p.FeedEvents([]byte(seq))
+		if err != nil {
+			t.Fatalf("FeedEvents(%q) error = %v", seq, err)
+		}
+		if len(events) != 1 || events[0].Kind != term.InputEventShortcut || events[0].Shortcut != term.ShortcutOpenSettings {
+			t.Fatalf("FeedEvents(%q) = %+v, want ShortcutOpenSettings", seq, events)
+		}
+	}
+
+	// Key repeat and release for Ctrl+, must not double-toggle.
+	for _, seq := range []string{"\x1b[44;5:2u", "\x1b[44;5:3u"} {
+		events, err := p.FeedEvents([]byte(seq))
+		if err != nil || len(events) != 0 {
+			t.Fatalf("FeedEvents(%q) = (%+v, %v), want ignored", seq, events, err)
+		}
+	}
+
+	// Letterboxed Agent Space transform: outside-content click dropped normally,
+	// but preserved with cell coords when modal mode is enabled.
+	p.SetCanvasTransform(term.CanvasTransform{
+		CanvasWidth:  800,
+		CanvasHeight: 440,
+		ContentX:     200,
+		ContentY:     0,
+		ContentW:     400,
+		ContentH:     440,
+		PageWidth:    400,
+		PageHeight:   440,
+	})
+
+	normalEvents, err := p.FeedEvents([]byte("\x1b[<0;2;5M"))
+	if err != nil {
+		t.Fatalf("FeedEvents(letterbox normal) error = %v", err)
+	}
+	if len(normalEvents) != 0 {
+		t.Fatalf("normal letterbox click emitted %+v, want dropped", normalEvents)
+	}
+
+	p.SetModalMode(true)
+	modalEvents, err := p.FeedEvents([]byte("\x1b[<0;2;5M"))
+	if err != nil {
+		t.Fatalf("FeedEvents(letterbox modal) error = %v", err)
+	}
+	if len(modalEvents) != 1 || modalEvents[0].Mouse == nil {
+		t.Fatalf("modal letterbox click = %+v, want 1 event with Mouse cell coords", modalEvents)
+	}
+	if got := *modalEvents[0].Mouse; got.Col != 2 || got.Row != 5 || got.Action != protocol.MouseDown || got.Button != protocol.MouseButtonLeft {
+		t.Fatalf("modal mouse = %+v, want col=2 row=5 left down", got)
+	}
+}

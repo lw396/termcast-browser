@@ -243,3 +243,98 @@ func TestTopBarHitTestInvalidatesOnStateChangeAndCursorSequence(t *testing.T) {
 		t.Fatalf("CursorSequence() in FocusAddressBar = %q, want row-2 cursor show sequence", seq)
 	}
 }
+
+func TestTopBarSettingsButtonBrowseEditAndFocusSettings(t *testing.T) {
+	var out bytes.Buffer
+	bar := term.NewTopBar(&out)
+	bar.SetWidth(80)
+	bar.SetState(protocol.WorkspaceState{
+		FocusedPageID: "u1",
+		Pages: []protocol.PageSummary{
+			{PageID: "u1", Space: protocol.UserSpace, Kind: protocol.WorkspaceUser, Title: "Home", URL: "https://home.test"},
+		},
+	})
+	if err := bar.Render(); err != nil {
+		t.Fatalf("Render() error = %v", err)
+	}
+
+	rendered := out.String()
+	if !strings.Contains(rendered, "⚙") {
+		t.Fatalf("browse mode TopBar missing ⚙ button: %q", rendered)
+	}
+	if strings.Contains(rendered, "LOCAL") || strings.Contains(rendered, "SSH") || strings.Contains(rendered, "QUIC") {
+		t.Fatalf("TopBar must not render permanent transport badge: %q", rendered)
+	}
+	if got := bar.HitTest(79, 2); got.Kind != term.TopBarActionToggleSettings {
+		t.Fatalf("HitTest(79, 2) = %+v, want TopBarActionToggleSettings", got)
+	}
+	for _, tc := range []struct {
+		col  int
+		want term.TopBarActionKind
+	}{
+		{2, term.TopBarActionBack},
+		{5, term.TopBarActionForward},
+		{8, term.TopBarActionReload},
+		{40, term.TopBarActionFocusAddress},
+	} {
+		if got := bar.HitTest(tc.col, 2); got.Kind != tc.want {
+			t.Fatalf("HitTest(%d, 2) = %+v, want %v", tc.col, got, tc.want)
+		}
+	}
+
+	// Agent space pause badge coexists with right-aligned ⚙ button.
+	bar.SetState(protocol.WorkspaceState{
+		FocusedPageID: "a1",
+		Pages: []protocol.PageSummary{
+			{PageID: "a1", Space: "research", Kind: protocol.WorkspaceAgent, Title: "Docs", URL: "https://docs.test", AgentPaused: true},
+		},
+	})
+	var foundPause, foundSettings bool
+	for col := 1; col <= 80; col++ {
+		switch act := bar.HitTest(col, 2); act.Kind {
+		case term.TopBarActionTogglePause:
+			foundPause = foundPause || act.Space == "research"
+		case term.TopBarActionToggleSettings:
+			foundSettings = true
+		}
+	}
+	if !foundPause || !foundSettings {
+		t.Fatalf("agent browse row 2 hit regions: pause=%v settings=%v, want both", foundPause, foundSettings)
+	}
+
+	// Edit mode keeps CancelAddress at col 78 while exposing clickable ⚙ button.
+	bar.SetFocus(term.FocusAddressBar)
+	bar.InsertText("partial-edit")
+	if got := bar.HitTest(78, 2); got.Kind != term.TopBarActionCancelAddress {
+		t.Fatalf("edit mode HitTest(78, 2) = %+v, want TopBarActionCancelAddress", got)
+	}
+	var editSettingsCol int
+	for col := 1; col <= 80; col++ {
+		if bar.HitTest(col, 2).Kind == term.TopBarActionToggleSettings {
+			editSettingsCol = col
+			break
+		}
+	}
+	if editSettingsCol == 0 {
+		t.Fatal("edit mode row 2 missing clickable TopBarActionToggleSettings hit region")
+	}
+
+	// Switching to FocusSettings cancels edit buffer and hides cursor.
+	out.Reset()
+	bar.SetFocus(term.FocusSettings)
+	if bar.Focus() != term.FocusSettings {
+		t.Fatalf("Focus() = %v, want FocusSettings", bar.Focus())
+	}
+	if bar.EditText() != "https://docs.test" {
+		t.Fatalf("EditText() after FocusSettings = %q, want reset to focused URL", bar.EditText())
+	}
+	if err := bar.Render(); err != nil {
+		t.Fatalf("Render(FocusSettings) error = %v", err)
+	}
+	if seq := bar.CursorSequence(); seq != "" {
+		t.Fatalf("CursorSequence() in FocusSettings = %q, want empty", seq)
+	}
+	if !strings.Contains(out.String(), "\x1b[?25l") {
+		t.Fatalf("Render(FocusSettings) missing hide cursor sequence: %q", out.String())
+	}
+}

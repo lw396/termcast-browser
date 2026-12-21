@@ -23,6 +23,7 @@ const (
 	reloadBtnLabel      = " ↻ "
 	newTabBtnLabel      = " + "
 	cancelAddrLabel     = " Esc "
+	settingsBtnLabel    = " ⚙ "
 	defaultWindowTitle  = "termcast-browser"
 	newTabTitle         = "New Tab"
 	aboutBlankURL       = "about:blank"
@@ -34,6 +35,7 @@ type FocusMode uint8
 const (
 	FocusCanvas FocusMode = iota
 	FocusAddressBar
+	FocusSettings
 )
 
 type TopBarActionKind uint8
@@ -49,6 +51,7 @@ const (
 	TopBarActionFocusAddress
 	TopBarActionCancelAddress
 	TopBarActionTogglePause
+	TopBarActionToggleSettings
 )
 
 type TopBarAction struct {
