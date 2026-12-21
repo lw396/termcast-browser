@@ -346,7 +346,14 @@ func (h controlHandler) handle(ctx context.Context, msg protocol.ControlMessage)
 		if msg.StreamSettings == nil || h.status == nil {
 			return nil
 		}
-		return h.status.applyStreamSettings(ctx, *msg.StreamSettings)
+		changed, err := h.status.applyStreamSettings(ctx, *msg.StreamSettings)
+		if err == nil && changed {
+			select {
+			case h.pliCh <- struct{}{}:
+			default:
+			}
+		}
+		return err
 	default:
 		return nil
 	}

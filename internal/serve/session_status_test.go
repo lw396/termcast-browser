@@ -62,7 +62,7 @@ func TestSessionStatusTracksAttachFallbackAdaptiveBitrateAndStreamSettings(t *te
 		t.Fatalf("emitInitial() error = %v", err)
 	}
 	first := recvStatusMessage(t, sess.ctrlCh)
-	if first.Codec != "h264" || first.Encoder != "h264_vaapi" || first.BitrateKbps != 2500 ||
+	if first.Codec != "h264" || first.Encoder != "h264_vaapi" || first.Chroma != "4:2:0" || first.BitrateKbps != 2500 ||
 		first.Quality != "balanced" || first.CDPProxyAddr != "127.0.0.1:9222" || first.ProfileDir != "/tmp/profile" {
 		t.Fatalf("initial session_status = %+v", first)
 	}
@@ -85,8 +85,8 @@ func TestSessionStatusTracksAttachFallbackAdaptiveBitrateAndStreamSettings(t *te
 	enc.fallbackOnNextEncode("libx264")
 	frames <- chrome.CapturedFrame{Width: 1280, Height: 720, Data: rgba}
 	fallbackStatus := recvStatusMessage(t, sess.ctrlCh)
-	if fallbackStatus.Encoder != "libx264" || fallbackStatus.BitrateKbps != 2500 {
-		t.Fatalf("fallback session_status = %+v, want encoder=libx264 bitrate=2500", fallbackStatus)
+	if fallbackStatus.Encoder != "libx264" || fallbackStatus.Chroma != "4:4:4" || fallbackStatus.BitrateKbps != 2500 {
+		t.Fatalf("fallback session_status = %+v, want encoder=libx264 chroma=4:4:4 bitrate=2500", fallbackStatus)
 	}
 
 	// Sustained congestion steps adaptive bitrate down: must emit updated bitrate_kbps.
@@ -100,20 +100,23 @@ func TestSessionStatusTracksAttachFallbackAdaptiveBitrateAndStreamSettings(t *te
 		t.Fatalf("congested session_status bitrate = %d, want step-down in [400, 2500)", congestedStatus.BitrateKbps)
 	}
 
-	// Applying stream_settings(high) updates controller, encoder bitrate, and emits refreshed status.
-	if err := tracker.applyStreamSettings(ctx, protocol.StreamSettings{Quality: "high"}); err != nil {
+	// Applying stream_settings(high) updates controller, encoder quality/bitrate, and emits refreshed status.
+	if _, err := tracker.applyStreamSettings(ctx, protocol.StreamSettings{Quality: "high"}); err != nil {
 		t.Fatalf("applyStreamSettings(high) error = %v", err)
 	}
 	highStatus := recvStatusMessage(t, sess.ctrlCh)
-	if highStatus.Quality != "high" || highStatus.BitrateKbps != 4000 {
-		t.Fatalf("high session_status = %+v, want quality=high bitrate=4000", highStatus)
+	if highStatus.Quality != "high" || highStatus.Chroma != "4:4:4" || highStatus.BitrateKbps != 4000 {
+		t.Fatalf("high session_status = %+v, want quality=high chroma=4:4:4 bitrate=4000", highStatus)
 	}
 	if got := enc.lastBitrate(); got != 4000 {
 		t.Fatalf("encoder SetBitrate() = %d, want 4000", got)
 	}
+	if got := enc.lastQuality(); got != media.QualityHigh {
+		t.Fatalf("encoder SetQuality() = %q, want high", got)
+	}
 
 	// Applying invalid quality is ignored safely without emitting or mutating state.
-	if err := tracker.applyStreamSettings(ctx, protocol.StreamSettings{Quality: "bogus"}); err != nil {
+	if _, err := tracker.applyStreamSettings(ctx, protocol.StreamSettings{Quality: "bogus"}); err != nil {
 		t.Fatalf("applyStreamSettings(bogus) error = %v", err)
 	}
 	select {
@@ -207,8 +210,8 @@ exec %q "$@"
 	initStatus := waitForSessionStatus(t, ctx, sess, func(s protocol.SessionStatus) bool {
 		return s.Codec == "h264"
 	})
-	if initStatus.Encoder != "libx264" {
-		t.Fatalf("initial Encoder = %q, want libx264 after HW fallback", initStatus.Encoder)
+	if initStatus.Encoder != "libx264" || initStatus.Chroma != "4:4:4" {
+		t.Fatalf("initial Encoder/Chroma = (%q, %q), want (libx264, 4:4:4)", initStatus.Encoder, initStatus.Chroma)
 	}
 	if initStatus.Quality != "high" || initStatus.BitrateKbps != wantHigh {
 		t.Fatalf("initial status (quality=%q, bitrate=%d), want (high, %d)", initStatus.Quality, initStatus.BitrateKbps, wantHigh)
@@ -402,7 +405,7 @@ func TestDaemonRawSessionStatusReportsUncompressedAndHandlesStreamSettings(t *te
 	initStatus := waitForSessionStatus(t, ctx, sess, func(s protocol.SessionStatus) bool {
 		return s.Codec == "raw"
 	})
-	if initStatus.Encoder != "raw" || initStatus.BitrateKbps != 0 || initStatus.Quality != "balanced" ||
+	if initStatus.Encoder != "raw" || initStatus.Chroma != "" || initStatus.BitrateKbps != 0 || initStatus.Quality != "balanced" ||
 		initStatus.CDPProxyAddr != daemon.CDPProxyAddr() || initStatus.ProfileDir != profileDir {
 		t.Fatalf("raw initial session_status = %+v", initStatus)
 	}
@@ -475,12 +478,34 @@ type statusTestEncoder struct {
 	activeEnc    string
 	nextFallback string
 	bitrateKbps  int
+	quality      media.QualityPreset
 }
 
 func (e *statusTestEncoder) ActiveEncoder() string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.activeEnc
+}
+
+func (e *statusTestEncoder) ActiveChroma() media.ChromaSubsampling {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return media.ChromaForEncoder(e.activeEnc)
+}
+
+func (e *statusTestEncoder) SetQuality(preset media.QualityPreset) {
+	e.mu.Lock()
+	e.quality = preset
+	if preset == media.QualityHigh {
+		e.activeEnc = "libx264"
+	}
+	e.mu.Unlock()
+}
+
+func (e *statusTestEncoder) lastQuality() media.QualityPreset {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.quality
 }
 
 func (e *statusTestEncoder) fallbackOnNextEncode(encName string) {
@@ -563,3 +588,130 @@ func (s *statusTestSession) RecvControl(ctx context.Context) (protocol.ControlMe
 }
 
 func (s *statusTestSession) Close() error { return nil }
+
+func TestDaemonLiveQualitySwitchTogglesFullChromaAndHWWithoutReconnect(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real Chrome + ffmpeg live quality policy test in short mode")
+	}
+	realFFmpeg, err := media.DiscoverFFmpeg()
+	if err != nil {
+		t.Skipf("real ffmpeg unavailable: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 35*time.Second)
+	defer cancel()
+
+	logFile := filepath.Join(t.TempDir(), "ffmpeg-live-policy.log")
+	fakeFFmpeg := filepath.Join(t.TempDir(), "fake-hw-ffmpeg")
+	script := fmt.Sprintf(`#!/bin/sh
+echo "$@" >> %q
+case " $* " in
+  *" -c:v h264_nvenc "*|*" -c:v h264_videotoolbox "*)
+    size="640x360"
+    prev=""
+    for arg in "$@"; do
+      if [ "$prev" = "-s" ]; then
+        size="$arg"
+      fi
+      prev="$arg"
+    done
+    case " $* " in
+      *" -frames:v 1 "*)
+        exec %q -hide_banner -loglevel error -f rawvideo -pix_fmt rgba -s "$size" -r 30 -i pipe:0 -frames:v 1 -c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p -f flv pipe:1
+        ;;
+      *)
+        exec %q -hide_banner -loglevel error -f rawvideo -pix_fmt rgba -s "$size" -r 30 -i pipe:0 -c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p -f flv pipe:1
+        ;;
+    esac
+    ;;
+esac
+exec %q "$@"
+`, logFile, realFFmpeg, realFFmpeg, realFFmpeg)
+	if err := os.WriteFile(fakeFFmpeg, []byte(script), 0o755); err != nil {
+		t.Fatalf("WriteFile(fake-hw-ffmpeg) error = %v", err)
+	}
+
+	pageSrv := startSolidColorPage(t, "#2060c0")
+	sockPath := filepath.Join(t.TempDir(), "live-policy.sock")
+	startStatusTestDaemon(t, ctx, DaemonConfig{
+		SocketPath:    sockPath,
+		CDPProxyAddr:  "127.0.0.1:0",
+		QUICAddr:      QUICAddrOff,
+		UserDataDir:   filepath.Join(t.TempDir(), "profile"),
+		FFmpegBin:     fakeFFmpeg,
+		HWAccel:       media.HWAccelAuto,
+		InitialURL:    pageSrv.URL,
+		InitialWidth:  640,
+		InitialHeight: 360,
+		Codec:         media.CodecH264,
+	})
+
+	conn, err := DialSocket(ctx, sockPath)
+	if err != nil {
+		t.Fatalf("DialSocket() error = %v", err)
+	}
+	if _, err := transport.ClientHandshake(ctx, conn, protocol.ClientHello{
+		Version:  protocol.Version,
+		Viewport: protocol.Viewport{Width: 640, Height: 360},
+		Codecs:   []string{"h264"},
+		Quality:  string(media.QualityHigh),
+	}); err != nil {
+		_ = conn.Close()
+		t.Fatalf("ClientHandshake() error = %v", err)
+	}
+	sess := transport.NewStreamSession(conn)
+	defer sess.Close()
+
+	initStatus := waitForSessionStatus(t, ctx, sess, func(s protocol.SessionStatus) bool {
+		return s.Codec == "h264"
+	})
+	if initStatus.Encoder != "libx264" || initStatus.Chroma != "4:4:4" || initStatus.Quality != "high" {
+		t.Fatalf("initial high status = %+v, want encoder=libx264 chroma=4:4:4 quality=high", initStatus)
+	}
+
+	dec, err := media.NewFFmpegDecoder(media.DecoderConfig{Codec: media.CodecH264, FFmpegBin: realFFmpeg})
+	if err != nil {
+		t.Fatalf("NewFFmpegDecoder() error = %v", err)
+	}
+	defer dec.Close()
+	waitForDecodedFrameSize(t, ctx, decodedStream{sess: sess, dec: dec}, frameSize{640, 360})
+
+	initialLog, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatalf("ReadFile(%s) error = %v", logFile, err)
+	}
+	if !strings.Contains(string(initialLog), "-c:v libx264") || !strings.Contains(string(initialLog), "-pix_fmt yuv444p") {
+		t.Fatalf("initial high log missing libx264 yuv444p:\n%s", initialLog)
+	}
+	if strings.Contains(string(initialLog), "-c:v h264_") {
+		t.Fatalf("initial high log unexpectedly probed/used HW encoder:\n%s", initialLog)
+	}
+
+	// Switch live from high -> balanced: selects verified 4:2:0 HW encoder immediately without reconnect.
+	mustSendControl(t, ctx, sess, protocol.ControlMessage{
+		Type:           protocol.MessageTypeStreamSettings,
+		StreamSettings: &protocol.StreamSettings{Quality: string(media.QualityBalanced)},
+	})
+	balStatus := waitForSessionStatus(t, ctx, sess, func(s protocol.SessionStatus) bool {
+		return s.Quality == "balanced"
+	})
+	if balStatus.Encoder == "libx264" || balStatus.Chroma != "4:2:0" {
+		t.Fatalf("balanced status = %+v, want HW encoder with chroma=4:2:0", balStatus)
+	}
+	waitForDecodedFrameSize(t, ctx, decodedStream{sess: sess, dec: dec}, frameSize{640, 360})
+	waitForLogContains(t, ctx, logFile, []string{"-c:v " + balStatus.Encoder})
+
+	// Switch live back balanced -> high: returns to libx264 4:4:4 without reconnect.
+	time.Sleep(180 * time.Millisecond)
+	mustSendControl(t, ctx, sess, protocol.ControlMessage{
+		Type:           protocol.MessageTypeStreamSettings,
+		StreamSettings: &protocol.StreamSettings{Quality: string(media.QualityHigh)},
+	})
+	highStatus := waitForSessionStatus(t, ctx, sess, func(s protocol.SessionStatus) bool {
+		return s.Quality == "high" && s.Chroma == "4:4:4"
+	})
+	if highStatus.Encoder != "libx264" {
+		t.Fatalf("high2 status = %+v, want encoder=libx264 chroma=4:4:4", highStatus)
+	}
+	waitForDecodedFrameSize(t, ctx, decodedStream{sess: sess, dec: dec}, frameSize{640, 360})
+}
