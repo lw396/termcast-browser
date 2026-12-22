@@ -140,12 +140,6 @@ func (c *mouseMoveCoalescer) stopTimer() {
 	}
 }
 
-func isCanvasMouseMove(msg protocol.ControlMessage) bool {
-	return msg.Type == protocol.MessageTypeMouse &&
-		msg.Mouse != nil &&
-		msg.Mouse.Action == protocol.MouseMove
-}
-
 func isCoalescableCanvasMouse(msg protocol.ControlMessage) bool {
 	return msg.Type == protocol.MessageTypeMouse &&
 		msg.Mouse != nil &&

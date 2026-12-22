@@ -489,10 +489,10 @@ func TestBWEViewportScaledBoundsClampSmallAndHiDPI(t *testing.T) {
 	hdMin, hdMax := media.ViewportBWEBounds(1280, 720)
 	hidpiMin, hidpiMax := media.ViewportBWEBounds(2560, 1440)
 
-	if !(smallMin < hdMin && hdMin < hidpiMin) {
+	if smallMin >= hdMin || hdMin >= hidpiMin {
 		t.Fatalf("min bounds did not scale monotonically: small=%d hd=%d hidpi=%d", smallMin, hdMin, hidpiMin)
 	}
-	if !(smallMax < hdMax && hdMax < hidpiMax) {
+	if smallMax >= hdMax || hdMax >= hidpiMax {
 		t.Fatalf("max bounds did not scale monotonically: small=%d hd=%d hidpi=%d", smallMax, hdMax, hidpiMax)
 	}
 	if hidpiMax != 20000 {

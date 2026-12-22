@@ -210,7 +210,6 @@ func waitForAdaptiveModalDiag(t *testing.T, want adaptiveDiagExpect) ParsedAdapt
 	}
 	var matched ParsedAdaptiveDiag
 	var last ParsedAdaptiveDiag
-	var lastErr error
 	waitForCondition(t, timeout, func() error {
 		out := want.viewer.Output()
 		if len(out) < want.offset {
@@ -219,7 +218,6 @@ func waitForAdaptiveModalDiag(t *testing.T, want adaptiveDiagExpect) ParsedAdapt
 		plain := stripDiagnosticsANSI(out[want.offset:])
 		parsed, err := parseAdaptiveModalDiag(plain)
 		if err != nil {
-			lastErr = err
 			return fmt.Errorf("waiting for %s: %w", want.label, err)
 		}
 		last = parsed
@@ -227,8 +225,8 @@ func waitForAdaptiveModalDiag(t *testing.T, want adaptiveDiagExpect) ParsedAdapt
 			matched = parsed
 			return nil
 		}
-		return fmt.Errorf("waiting for %s: got link=%q rtt=%.1fms minRTT=%.1fms bwe=%.0fkbps bitrate=%dkbps tier=%q capture=%s@%dfps (parseErr=%v)",
-			want.label, last.LinkState, last.RTTMs, last.MinRTTMs, last.EstimatedKbps, last.BitrateKbps, last.AdaptiveTier, last.CaptureFormat, last.TargetFPS, lastErr)
+		return fmt.Errorf("waiting for %s: got link=%q rtt=%.1fms minRTT=%.1fms bwe=%.0fkbps bitrate=%dkbps tier=%q capture=%s@%dfps",
+			want.label, last.LinkState, last.RTTMs, last.MinRTTMs, last.EstimatedKbps, last.BitrateKbps, last.AdaptiveTier, last.CaptureFormat, last.TargetFPS)
 	})
 	return matched
 }
